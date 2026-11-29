@@ -58,23 +58,14 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
             if let v = try? container.decode(String.self) { self = .string(v); return }
             if let v = try? container.decode(Data.self) { self = .data(v); return }
             if let dict = try? container.decode([String: BlazeDocumentField].self) {
-                self = .dictionary(dict)
+                self = Self.vector(fromTaggedJSONObject: dict) ?? .dictionary(dict)
                 return
             }
             if let arr = try? container.decode([BlazeDocumentField].self) {
-                var doubles: [Double] = []
-                var isNumericVector = true
-                for item in arr {
-                    if case .double(let d) = item {
-                        doubles.append(d)
-                    } else if case .int(let i) = item {
-                        doubles.append(Double(i))
-                    } else {
-                        isNumericVector = false
-                        break
-                    }
-                }
-                self = isNumericVector ? .vector(doubles) : .array(arr)
+                // A JSON array is an array. Promoting every numeric array to
+                // `.vector` turned `[]` and integer lists into vectors and
+                // rounded integers that do not fit in a Double.
+                self = .array(arr)
                 return
             }
         }
@@ -102,14 +93,12 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                     dict[key.stringValue] = .string(stringValue)
                 }
             }
-            self = .dictionary(dict)
+            self = Self.vector(fromTaggedJSONObject: dict) ?? .dictionary(dict)
             return
         }
 
         if var unkeyed = try? decoder.unkeyedContainer() {
             var values: [BlazeDocumentField] = []
-            var doubles: [Double] = []
-            var isNumericVector = true
 
             while !unkeyed.isAtEnd {
                 let nested: BlazeDocumentField
@@ -129,16 +118,9 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                     nested = .null
                 }
                 values.append(nested)
-                if case .double(let d) = nested {
-                    doubles.append(d)
-                } else if case .int(let i) = nested {
-                    doubles.append(Double(i))
-                } else {
-                    isNumericVector = false
-                }
             }
 
-            self = isNumericVector ? .vector(doubles) : .array(values)
+            self = .array(values)
             return
         }
 
@@ -152,6 +134,14 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
     }
     
     public func encode(to encoder: Encoder) throws {
+        // JSON has no vector type. A bare number array is an array, so vectors
+        // use a single reserved key. Binary storage is unchanged.
+        if case .vector(let components) = self {
+            var container = encoder.container(keyedBy: BlazeJSONVectorKey.self)
+            try container.encode(components, forKey: .blazeVector)
+            return
+        }
+
         var container = encoder.singleValueContainer()
         switch self {
         case .string(let v): try container.encode(v)
@@ -163,10 +153,38 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
         case .data(let v): try container.encode(v)
         case .array(let v): try container.encode(v)
         case .dictionary(let v): try container.encode(v)
-        case .vector(let v): try container.encode(v)
+        case .vector:
+            break
         case .null: try container.encodeNil()
         }
     }
+
+    /// JSON object `{"__blazeVector":[...]}` produced by ``encode(to:)``.
+    /// Any other object, including a one-key dictionary with a non-numeric
+    /// array, stays a dictionary.
+    private static func vector(fromTaggedJSONObject dict: [String: BlazeDocumentField]) -> BlazeDocumentField? {
+        guard dict.count == 1, let tagged = dict[BlazeJSONVectorKey.blazeVector.rawValue] else {
+            return nil
+        }
+        guard case .array(let items) = tagged else { return nil }
+        var components: [Double] = []
+        components.reserveCapacity(items.count)
+        for item in items {
+            switch item {
+            case .double(let value):
+                components.append(value)
+            case .int(let value):
+                components.append(Double(value))
+            default:
+                return nil
+            }
+        }
+        return .vector(components)
+    }
+}
+
+private enum BlazeJSONVectorKey: String, CodingKey {
+    case blazeVector = "__blazeVector"
 }
 
 public extension BlazeDocumentField {
