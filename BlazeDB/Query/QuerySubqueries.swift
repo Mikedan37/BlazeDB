@@ -70,6 +70,16 @@ extension QueryBuilder {
         
         // Convert to UUID set for efficient lookup
         let idSet = Set(subqueryIDs)
+
+        // The ID set is the predicate. Without a descriptor, generateCacheKey()
+        // treats every whereIDInSubquery (and an unfiltered query) as the same
+        // entry, and execute(withCache:) returns the first query's rows.
+        filterFields.insert("id")
+        filterDescriptors.append(FilterDescriptor(
+            field: "id",
+            operation: "idin",
+            values: subqueryIDs.map { .uuid($0) }
+        ))
         
         // Add as filter
         filters.append { record in
@@ -87,6 +97,15 @@ extension QueryBuilder {
         
         let subqueryValues = try subquery.executeForValues()
         let valueSet = Set(subqueryValues)
+
+        // Membership is the predicate. A missing descriptor makes this share a
+        // cache entry with every other NOT IN subquery and with an unfiltered query.
+        filterFields.insert(field)
+        filterDescriptors.append(FilterDescriptor(
+            field: field,
+            operation: "notin",
+            values: subqueryValues
+        ))
         
         filters.append { record in
             guard let fieldValue = record.storage[field] else { return true }
