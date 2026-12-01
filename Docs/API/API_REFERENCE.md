@@ -449,6 +449,8 @@ func first() async throws -> BlazeDataRecord?
 
 ### Current practical status
 
+- Calling `enableRLS()` enables evaluation. Until you install a policy, inserts and reads still succeed.
+- Install the intended policies and set a security context before relying on a guarded operation. With policies installed and no context, guarded inserts are rejected and guarded reads return no rows.
 - Policy engine and security-context types exist in core source.
 - Some specialized/internal paths can apply policy checks.
 - Default public `BlazeDBClient` CRUD/query operations are the canonical supported path and should **not** be assumed to enforce RLS universally in this release.
