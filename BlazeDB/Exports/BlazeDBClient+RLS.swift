@@ -278,6 +278,9 @@ extension BlazeDBClient {
     // MARK: - Public RLS Management (safe wrappers)
 
     /// Enable Row-Level Security evaluation for this database client.
+    ///
+    /// Enforcement starts when at least one policy is installed. With no
+    /// policies, enabling RLS alone still permits inserts and reads.
     public func enableRLS() {
         rls.enable()
     }
