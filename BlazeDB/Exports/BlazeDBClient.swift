@@ -1550,8 +1550,8 @@ public final class BlazeDBClient: @unchecked Sendable {
             // Execute enhanced triggers
             try executeEnhancedTriggers(for: .beforeDelete, record: existingRecord, modifiedRecord: &modifiedRecord, collection: collection, collectionName: name)
             
-            // Handle foreign key constraints (CASCADE, SET NULL, RESTRICT)
-            // Note: foreignKeyManager is private, use ForeignKeys.validateForeignKeys instead
+            // The foreign key lives on this referencing row. ON DELETE runs
+            // when the referenced row is removed, which this call does not do.
             try validateForeignKeys(for: existingRecord, operation: "delete")
             
             // OPTIMIZATION: Pass record to avoid double-fetch in collection.delete()

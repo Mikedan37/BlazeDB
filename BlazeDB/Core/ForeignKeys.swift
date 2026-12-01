@@ -153,19 +153,15 @@ extension BlazeDBClient {
                 continue
             }
             
-            // Check if referenced record exists
-            // NOTE: Multi-collection foreign key validation is intentionally not implemented.
-            // Foreign keys currently validate UUID format only. Full referential integrity
-            // across collections requires application-level validation or future multi-collection support.
+            // ON DELETE / ON UPDATE apply when the referenced row changes.
+            // This function sees the referencing row. Rejecting that row's own
+            // delete made every stored foreign-key value undeletable via
+            // `delete(id:)`, while `deleteMany` never called this check.
+            // Cross-collection referential actions are still not implemented.
             if let referencedID = fieldValue.uuidValue {
-                // Verify it's a valid UUID format (full validation requires multi-collection support)
-                BlazeLogger.trace("🔗 Foreign key '\(fk.name)': \(fk.field) = \(referencedID)")
-            }
-            
-            if operation == "delete" && fk.onDelete != .noAction {
-                throw BlazeDBError.invalidData(
-                    reason: "Foreign key action '\(fk.onDelete)' for '\(fk.name)' is not implemented for delete validation. Use application-level relationship handling."
-                )
+                BlazeLogger.trace("🔗 Foreign key '\(fk.name)' during \(operation): \(fk.field) = \(referencedID)")
+            } else {
+                BlazeLogger.trace("🔗 Foreign key '\(fk.name)' during \(operation): \(fk.field) is not a UUID")
             }
         }
     }
