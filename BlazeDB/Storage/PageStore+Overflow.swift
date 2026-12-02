@@ -25,13 +25,18 @@ import Android
 struct OverflowPageHeader {
     static let magic: UInt32 = 0x4F564552  // "OVER" in ASCII
     static let version: UInt8 = 0x03       // Version 0x03 = overflow page
+    /// Byte 5. Distinguishes "the next overflow page is page 0" from "end of chain".
+    /// Page index 0 is a real page, and a zero next-page field is also the terminator.
+    static let nextPageIsZeroFlag: UInt8 = 0x01
     
-    let nextPageIndex: UInt32  // 0 = end of chain, >0 = next overflow page
+    let nextPageIndex: UInt32  // 0 = end of chain, unless nextIsPageZero
     let dataLength: UInt32     // Bytes of data in this page
+    let nextIsPageZero: Bool
     
-    init(nextPageIndex: UInt32, dataLength: UInt32) {
+    init(nextPageIndex: UInt32, dataLength: UInt32, nextIsPageZero: Bool = false) {
         self.nextPageIndex = nextPageIndex
         self.dataLength = dataLength
+        self.nextIsPageZero = nextIsPageZero && nextPageIndex == 0
     }
     
     /// Encode header to Data (16 bytes)
@@ -41,8 +46,9 @@ struct OverflowPageHeader {
         data.append(Data(bytes: &magic, count: 4))
         data.append(OverflowPageHeader.version)
         
-        // 3 bytes padding (reserved for future use)
-        data.append(Data(repeating: 0, count: 3))
+        // Byte 5 flags the sentinel collision. Bytes 6-7 stay reserved.
+        data.append(nextIsPageZero ? Self.nextPageIsZeroFlag : 0)
+        data.append(Data(repeating: 0, count: 2))
         
         var nextPage = nextPageIndex.bigEndian
         data.append(Data(bytes: &nextPage, count: 4))
@@ -96,8 +102,13 @@ struct OverflowPageHeader {
             ])
         }
         let dataLength = (UInt32(data[12]) << 24) | (UInt32(data[13]) << 16) | (UInt32(data[14]) << 8) | UInt32(data[15])
+        let nextIsPageZero = data[5] == OverflowPageHeader.nextPageIsZeroFlag && nextPageIndex == 0
         
-        return OverflowPageHeader(nextPageIndex: nextPageIndex, dataLength: dataLength)
+        return OverflowPageHeader(
+            nextPageIndex: nextPageIndex,
+            dataLength: dataLength,
+            nextIsPageZero: nextIsPageZero
+        )
     }
 }
 
@@ -306,14 +317,22 @@ extension PageStore {
         // First pass: allocate all overflow pages and determine the chain structure
         var overflowPages: [(index: Int, data: Data, nextIndex: UInt32)] = []
         var tempCurrentData = remainingData
+        var capturedFirstOverflow = false
         
         while !tempCurrentData.isEmpty {
             let overflowPageIndex = try allocatePage()
+            guard overflowPageIndex >= 0, let overflowPageIndexU32 = UInt32(exactly: overflowPageIndex) else {
+                throw NSError(domain: "PageStore", code: 4016, userInfo: [
+                    NSLocalizedDescriptionKey: "Overflow page index \(overflowPageIndex) is outside UInt32 range"
+                ])
+            }
             pageIndices.append(overflowPageIndex)
             
-            // Store first overflow index
-            if firstOverflowIndex == 0 {
-                firstOverflowIndex = UInt32(overflowPageIndex)
+            // Page 0 is a valid overflow page. Do not treat it as "not yet captured":
+            // the field starts at 0, which is also the end-of-chain sentinel.
+            if !capturedFirstOverflow {
+                firstOverflowIndex = overflowPageIndexU32
+                capturedFirstOverflow = true
             }
             
             // Determine how much data fits in this overflow page
@@ -332,13 +351,18 @@ extension PageStore {
         // Second pass: write overflow pages with correct next pointers
         BlazeLogger.debug("📝 [writePageWithOverflow] Writing \(overflowPages.count) overflow pages for \(plaintext.count) bytes total")
         for i in 0..<overflowPages.count {
-            let nextIndex: UInt32 = (i + 1 < overflowPages.count) ? UInt32(overflowPages[i + 1].index) : 0
             let isLastPage = (i + 1 == overflowPages.count)
-            BlazeLogger.debug("📝 [writePageWithOverflow] Writing overflow page \(i+1)/\(overflowPages.count) at index \(overflowPages[i].index): \(overflowPages[i].data.count) bytes, nextPageIndex: \(nextIndex) \(isLastPage ? "(last page)" : "(points to page \(overflowPages[i + 1].index)")")
+            let nextPage = isLastPage ? nil : overflowPages[i + 1].index
+            // A zero next-page field means end of chain. Page 0 needs an explicit flag.
+            let nextIsPageZero = nextPage == 0
+            let nextIndex = (nextPage != nil && nextPage! > 0) ? UInt32(nextPage!) : 0
+            let nextDescription = nextPage.map { "points to page \($0)" } ?? "last page"
+            BlazeLogger.debug("📝 [writePageWithOverflow] Writing overflow page \(i+1)/\(overflowPages.count) at index \(overflowPages[i].index): \(overflowPages[i].data.count) bytes, nextPageIndex: \(nextIndex) (\(nextDescription))")
             try _writeOverflowPage(
                 index: overflowPages[i].index,
                 data: overflowPages[i].data,
-                nextPageIndex: nextIndex
+                nextPageIndex: nextIndex,
+                nextIsPageZero: nextIsPageZero
             )
             if i == 0 {
                 Self.triggerOverflowCrashIfNeeded(.afterFirstOverflowPageWrite)
@@ -572,13 +596,16 @@ extension PageStore {
             // Prefer explicit v2 reference trailer; only fall back to legacy pointer heuristic.
             var completeData = mainPageData
             var currentOverflowIndex: UInt32 = 0
+            var pendingPageZero = false
             var expectedTotalBytes: Int?
             var expectedChecksum: UInt64?
             var expectedChainPages: Int?
             var mainPayloadBytes = mainPageData.count
             var usingLegacyOverflowReference = false
+            var decodedV2Reference = false
 
             if let ref = OverflowReferenceV2.decodeIfPresent(from: mainPageData, maxDataPerPage: maxDataPerPage) {
+                decodedV2Reference = true
                 guard (ref.flags & OverflowReferenceV2.committedFlag) != 0 else {
                     registerOverflowCorruptionIncident(
                         mainPageIndex: index,
@@ -603,7 +630,14 @@ extension PageStore {
 
                 mainPayloadBytes = maxDataPerPage - OverflowReferenceV2.encodedSize
                 completeData = Data(mainPageData.prefix(mainPayloadBytes))
-                currentOverflowIndex = ref.firstOverflowPageIndex
+                // Page 0 is a real overflow page. A v2 trailer with a zero first index
+                // and a non-zero chain length means the chain starts at page 0. A zero
+                // index with no chain is not written: single-page records have no trailer.
+                if ref.firstOverflowPageIndex == 0 && ref.chainPageCount > 0 {
+                    pendingPageZero = true
+                } else {
+                    currentOverflowIndex = ref.firstOverflowPageIndex
+                }
                 expectedTotalBytes = Int(ref.logicalPayloadLength)
                 expectedChecksum = ref.payloadChecksum
                 expectedChainPages = Int(ref.chainPageCount)
@@ -615,6 +649,8 @@ extension PageStore {
             // the potential pointer points to a valid overflow page (has "OVER" magic bytes)
             BlazeLogger.debug("📖 [readPageWithOverflow] Main page data size: \(mainPageData.count), maxDataPerPage: \(maxDataPerPage)")
             if currentOverflowIndex == 0
+                && !pendingPageZero
+                && !decodedV2Reference
                 && legacyOverflowPointerHeuristicCompatibilityMode
                 && mainPageData.count == maxDataPerPage
                 && mainPageData.count >= 4
@@ -676,32 +712,38 @@ extension PageStore {
             // Read overflow chain with loop detection
             var visitedPages = Set<Int>()
             let initialOverflowIndex = currentOverflowIndex
+            let expectsOverflowChain = initialOverflowIndex > 0 || pendingPageZero
             // CRITICAL: Limit chain length to prevent infinite loops from corrupted data
             let maxChainLength = 10_000  // Allow up to 10,000 pages (~40MB)
             var chainLength = 0
             var detectedCircularReference = false
             
-            if initialOverflowIndex > 0 {
-                BlazeLogger.debug("📖 [readPageWithOverflow] Starting overflow chain read from page \(index), initial overflow index: \(initialOverflowIndex), main page data: \(completeData.count) bytes")
+            if expectsOverflowChain {
+                let startDescription = pendingPageZero ? "0" : "\(initialOverflowIndex)"
+                BlazeLogger.debug("📖 [readPageWithOverflow] Starting overflow chain read from page \(index), initial overflow index: \(startDescription), main page data: \(completeData.count) bytes")
             } else {
                 BlazeLogger.debug("📖 [readPageWithOverflow] No overflow chain for page \(index), returning main page data: \(completeData.count) bytes")
             }
             
-            while currentOverflowIndex > 0 && chainLength < maxChainLength {
-                BlazeLogger.debug("📖 [readPageWithOverflow] Chain iteration \(chainLength + 1): reading overflow page at index \(currentOverflowIndex)")
-                chainLength += 1
-                
-                // CRITICAL: Validate UInt32 can be safely converted to Int
-                // On 64-bit systems, any UInt32 fits in Int. On 32-bit systems, we need to check.
-                if Int.max < UInt32.max {
-                    // 32-bit system: need to check
-                    guard currentOverflowIndex <= UInt32(Int.max) else {
-                        BlazeLogger.error("Overflow pointer \(currentOverflowIndex) exceeds Int.max, cannot read chain")
-                        break
+            while (pendingPageZero || currentOverflowIndex > 0) && chainLength < maxChainLength {
+                let currentIndex: Int
+                if pendingPageZero {
+                    currentIndex = 0
+                    pendingPageZero = false
+                } else {
+                    // CRITICAL: Validate UInt32 can be safely converted to Int
+                    // On 64-bit systems, any UInt32 fits in Int. On 32-bit systems, we need to check.
+                    if Int.max < UInt32.max {
+                        // 32-bit system: need to check
+                        guard currentOverflowIndex <= UInt32(Int.max) else {
+                            BlazeLogger.error("Overflow pointer \(currentOverflowIndex) exceeds Int.max, cannot read chain")
+                            break
+                        }
                     }
+                    currentIndex = Int(currentOverflowIndex)
                 }
-                // On 64-bit systems, any UInt32 fits in Int, so no check needed
-                let currentIndex = Int(currentOverflowIndex)
+                BlazeLogger.debug("📖 [readPageWithOverflow] Chain iteration \(chainLength + 1): reading overflow page at index \(currentIndex)")
+                chainLength += 1
                 // CRITICAL: Validate page index is non-negative
                 guard currentIndex >= 0 else {
                     BlazeLogger.error("Invalid page index \(currentIndex) from overflow pointer \(currentOverflowIndex)")
@@ -755,18 +797,29 @@ extension PageStore {
                     
                     // CRITICAL: Validate nextPageIndex before following it
                     // Prevent circular references by checking if we've already visited the next page
-                    let nextIndex = Int(overflowData.nextPageIndex)
-                    if nextIndex > 0 && visitedPages.contains(nextIndex) {
-                        BlazeLogger.error("Overflow page \(currentIndex) points to already-visited page \(nextIndex) - breaking chain to prevent circular reference")
-                        detectedCircularReference = true
-                        break
-                    }
-                    
-                    currentOverflowIndex = overflowData.nextPageIndex
-                    if currentOverflowIndex == 0 {
-                        BlazeLogger.debug("📖 [readPageWithOverflow] ✅ Reached end of overflow chain at page \(currentIndex), total data: \(completeData.count) bytes")
+                    if overflowData.nextIsPageZero {
+                        if visitedPages.contains(0) {
+                            BlazeLogger.error("Overflow page \(currentIndex) points back to page 0, which was already visited")
+                            detectedCircularReference = true
+                            break
+                        }
+                        pendingPageZero = true
+                        currentOverflowIndex = 0
+                        BlazeLogger.debug("📖 [readPageWithOverflow] Chain continues to page 0, total data so far: \(completeData.count) bytes")
                     } else {
-                        BlazeLogger.debug("📖 [readPageWithOverflow] Chain continues to page \(currentOverflowIndex), total data so far: \(completeData.count) bytes")
+                        let nextIndex = Int(overflowData.nextPageIndex)
+                        if nextIndex > 0 && visitedPages.contains(nextIndex) {
+                            BlazeLogger.error("Overflow page \(currentIndex) points to already-visited page \(nextIndex) - breaking chain to prevent circular reference")
+                            detectedCircularReference = true
+                            break
+                        }
+                        pendingPageZero = false
+                        currentOverflowIndex = overflowData.nextPageIndex
+                        if currentOverflowIndex == 0 {
+                            BlazeLogger.debug("📖 [readPageWithOverflow] ✅ Reached end of overflow chain at page \(currentIndex), total data: \(completeData.count) bytes")
+                        } else {
+                            BlazeLogger.debug("📖 [readPageWithOverflow] Chain continues to page \(currentOverflowIndex), total data so far: \(completeData.count) bytes")
+                        }
                     }
                 } catch {
                     // CRITICAL: Errors during overflow page reads might be transient (file handle position issues)
@@ -806,7 +859,7 @@ extension PageStore {
             }
             
             // If chain length limit was hit, also return nil for safety
-            if chainLength >= maxChainLength && currentOverflowIndex > 0 {
+            if chainLength >= maxChainLength && (currentOverflowIndex > 0 || pendingPageZero) {
                 registerOverflowCorruptionIncident(
                     mainPageIndex: index,
                     reason: "overflow chain length limit reached (\(maxChainLength))"
@@ -825,7 +878,7 @@ extension PageStore {
             // 1. No overflow chain was expected (initialOverflowIndex == 0), OR
             // 2. Overflow chain was expected and we reached the end (currentOverflowIndex == 0)
             // If we expected a chain but currentOverflowIndex > 0, the chain is incomplete
-            if initialOverflowIndex > 0 && currentOverflowIndex > 0 && !detectedCircularReference {
+            if expectsOverflowChain && (currentOverflowIndex > 0 || pendingPageZero) && !detectedCircularReference {
                 // We expected an overflow chain but didn't reach the end (currentOverflowIndex > 0 means more pages expected)
                 // This indicates an incomplete chain - return nil to allow retry
                 registerOverflowCorruptionIncident(
@@ -841,7 +894,7 @@ extension PageStore {
             // CRITICAL: If we expected an overflow chain but got incomplete data, validate the size
             // For a 10KB record, we should have at least main page + overflow pages
             // If we expected an overflow chain but chainLength is 0, we likely didn't read the chain
-            if initialOverflowIndex > 0 && currentOverflowIndex == 0 && chainLength == 0 {
+            if expectsOverflowChain && !pendingPageZero && currentOverflowIndex == 0 && chainLength == 0 {
                 // We expected an overflow chain but didn't read any overflow pages
                 // This means the chain read failed - return nil to allow retry
                 registerOverflowCorruptionIncident(
@@ -857,7 +910,7 @@ extension PageStore {
             // CRITICAL: Additional validation - overflow chain must contribute at least one byte.
             // We intentionally DO NOT require a full overflow-page worth of data. Valid records
             // can spill only a few bytes beyond the main page.
-            if initialOverflowIndex > 0 && chainLength > 0 {
+            if expectsOverflowChain && chainLength > 0 {
                 let overflowDataSize = completeData.count - mainPayloadBytes
                 if overflowDataSize <= 0 {
                     registerOverflowCorruptionIncident(
@@ -872,7 +925,7 @@ extension PageStore {
             }
 
             // v2 contract validations: length, checksum, and chain page count.
-            if let expectedPages = expectedChainPages, initialOverflowIndex > 0, chainLength != expectedPages {
+            if let expectedPages = expectedChainPages, expectsOverflowChain, chainLength != expectedPages {
                 registerOverflowCorruptionIncident(
                     mainPageIndex: index,
                     reason: "overflowRefV2 chain page count mismatch expected=\(expectedPages), actual=\(chainLength)"
@@ -956,7 +1009,8 @@ extension PageStore {
     private func _writeOverflowPage(
         index: Int,
         data: Data,
-        nextPageIndex: UInt32
+        nextPageIndex: UInt32,
+        nextIsPageZero: Bool = false
     ) throws {
         // Invalidate cache
         pageCache.remove(index)
@@ -964,7 +1018,8 @@ extension PageStore {
         // Create overflow header
         let header = OverflowPageHeader(
             nextPageIndex: nextPageIndex,
-            dataLength: UInt32(data.count)
+            dataLength: UInt32(data.count),
+            nextIsPageZero: nextIsPageZero
         )
         let headerData = header.encode()
         
@@ -990,6 +1045,10 @@ extension PageStore {
             ])
         }
         
+        // Record the image before the main-file write. Checkpoint replays older WAL
+        // images for this page index and would otherwise erase the overflow page.
+        try _noteMainFilePageImageLocked(index: index, buffer: buffer)
+
         // Write to disk
         // CRITICAL: Cast to UInt64 before multiplying to prevent integer overflow
         // NOTE: This method is called from _writePageWithOverflowLocked which is already
@@ -1002,7 +1061,7 @@ extension PageStore {
     }
     
     /// Read an overflow page
-    private func _readOverflowPage(index: Int) throws -> (data: Data, nextPageIndex: UInt32)? {
+    private func _readOverflowPage(index: Int) throws -> (data: Data, nextPageIndex: UInt32, nextIsPageZero: Bool)? {
         BlazeLogger.debug("📄 [_readOverflowPage] Starting read for overflow page \(index)")
         // Check cache first
         if pageCache.get(index) != nil {
@@ -1103,7 +1162,7 @@ extension PageStore {
         let plaintext = try AES.GCM.open(sealedBox, using: key)
         BlazeLogger.debug("📄 [_readOverflowPage] ✅ Successfully decrypted page \(index): \(plaintext.count) bytes, nextPageIndex: \(header.nextPageIndex)")
         
-        return (data: plaintext, nextPageIndex: header.nextPageIndex)
+        return (data: plaintext, nextPageIndex: header.nextPageIndex, nextIsPageZero: header.nextIsPageZero)
     }
     
     /// Get overflow page index from main page
@@ -1206,6 +1265,7 @@ extension PageStore {
         }
 
         var pointer: UInt32 = 0
+        var pendingValidationPageZero = false
         var bytesRead = mainData.count
         var expectedBytes: Int?
         var expectedChecksum: UInt64?
@@ -1215,7 +1275,11 @@ extension PageStore {
             guard (ref.flags & OverflowReferenceV2.committedFlag) != 0 else {
                 return .truncatedChain(expectedBytes: Int(ref.logicalPayloadLength), actualBytes: 0)
             }
-            pointer = ref.firstOverflowPageIndex
+            if ref.firstOverflowPageIndex == 0 && ref.chainPageCount > 0 {
+                pendingValidationPageZero = true
+            } else {
+                pointer = ref.firstOverflowPageIndex
+            }
             bytesRead = maxDataPerPage - OverflowReferenceV2.encodedSize
             expectedBytes = Int(ref.logicalPayloadLength)
             expectedChecksum = ref.payloadChecksum
@@ -1238,11 +1302,17 @@ extension PageStore {
         var chainLength = 0
         var completeData = Data(mainData.prefix(bytesRead))
         let maxChainHops = 10_000
-        while current > 0 {
+        while pendingValidationPageZero || current > 0 {
             if chainLength >= maxChainHops {
                 return .truncatedChain(expectedBytes: bytesRead + 1, actualBytes: bytesRead)
             }
-            let index = Int(current)
+            let index: Int
+            if pendingValidationPageZero {
+                index = 0
+                pendingValidationPageZero = false
+            } else {
+                index = Int(current)
+            }
             if visited.contains(index) {
                 return .cycleDetected(index)
             }
@@ -1254,7 +1324,12 @@ extension PageStore {
                 }
                 bytesRead += next.data.count
                 completeData.append(next.data)
-                current = next.nextPageIndex
+                if next.nextIsPageZero {
+                    pendingValidationPageZero = true
+                    current = 0
+                } else {
+                    current = next.nextPageIndex
+                }
             } catch {
                 return .truncatedChain(expectedBytes: bytesRead + 1, actualBytes: bytesRead)
             }
@@ -1303,8 +1378,13 @@ extension PageStore {
             guard let main = (try? readPage(index: root)) ?? nil else { continue }
 
             var pointer: UInt32 = 0
+            var orphanPendingPageZero = false
             if let ref = OverflowReferenceV2.decodeIfPresent(from: main, maxDataPerPage: maxDataPerPage) {
-                pointer = ref.firstOverflowPageIndex
+                if ref.firstOverflowPageIndex == 0 && ref.chainPageCount > 0 {
+                    orphanPendingPageZero = true
+                } else {
+                    pointer = ref.firstOverflowPageIndex
+                }
             } else if legacyOverflowPointerHeuristicCompatibilityMode, main.count == maxDataPerPage, main.count >= 4 {
                 let offset = main.count - 4
                 pointer = (UInt32(main[offset]) << 24)
@@ -1317,14 +1397,25 @@ extension PageStore {
             var seen = Set<Int>()
             var hops = 0
             let maxOrphanWalk = 10_000
-            while pointer > 0 && hops < maxOrphanWalk {
+            while (orphanPendingPageZero || pointer > 0) && hops < maxOrphanWalk {
                 hops += 1
-                let idx = Int(pointer)
+                let idx: Int
+                if orphanPendingPageZero {
+                    idx = 0
+                    orphanPendingPageZero = false
+                } else {
+                    idx = Int(pointer)
+                }
                 if seen.contains(idx) { break }
                 seen.insert(idx)
                 reachableOverflowPages.insert(idx)
                 guard let page = (try? _readOverflowPage(index: idx)) ?? nil else { break }
-                pointer = page.nextPageIndex
+                if page.nextIsPageZero {
+                    orphanPendingPageZero = true
+                    pointer = 0
+                } else {
+                    pointer = page.nextPageIndex
+                }
             }
         }
 
