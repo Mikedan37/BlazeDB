@@ -188,7 +188,9 @@ extension BlazeDBClient {
                         store: newStore,
                         metaURL: self.metaURL,
                         project: self.project,
-                        encryptionKey: self.encryptionKey
+                        encryptionKey: self.encryptionKey,
+                        password: self.password,
+                        kdfSalt: self.kdfSalt
                     )
                     
                     let duration = Date().timeIntervalSince(startTime)
