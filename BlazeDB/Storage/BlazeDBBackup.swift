@@ -185,12 +185,13 @@ extension BlazeDBClient {
     /// Restore database from a backup (synchronous)
     ///
     /// Replaces the current database with a backup file.
-    /// **WARNING:** This destroys current data! Use with caution.
+    /// **WARNING:** A successful restore destroys the current data.
     ///
     /// **Safety:** Requires exclusive database access. The database must be open and
     /// have exclusive file lock. Restore will fail if another process has the database open.
     /// The backup file must exist and be readable. The backup must use the same encryption
-    /// key as the current database.
+    /// key as the current database. If copying or opening the backup fails, the live
+    /// database is left in place.
     ///
     /// - Parameter url: URL of the backup file
     /// - Throws: BlazeDBError if restore fails (e.g., backup not found, wrong encryption key, database locked)
@@ -201,6 +202,10 @@ extension BlazeDBClient {
     /// print("Database restored from backup")
     /// ```
     public func restore(from url: URL) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        try ensureNotClosed()
+
         BlazeLogger.warn("RESTORE: This will replace current database!")
         
         // Verify backup file exists
@@ -223,46 +228,135 @@ extension BlazeDBClient {
         
         // Persist any pending changes before restore
         try persist()
-        
-        // Remove current files
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            try FileManager.default.removeItem(at: fileURL)
-        }
-        if FileManager.default.fileExists(atPath: metaURL.path) {
-            try FileManager.default.removeItem(at: metaURL)
-        }
-        
+
+        let fm = FileManager.default
         let indexesURL = metaURL.deletingPathExtension().appendingPathExtension("indexes")
-        if FileManager.default.fileExists(atPath: indexesURL.path) {
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: indexesURL, context: "restore(replace indexes)")
-        }
         let saltURL = fileURL.deletingPathExtension().appendingPathExtension("salt")
-        if FileManager.default.fileExists(atPath: saltURL.path) {
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: saltURL, context: "restore(replace salt)")
-        }
-        
-        // Copy backup files
-        try FileManager.default.copyItem(at: url, to: fileURL)
-        try FileManager.default.copyItem(at: backupMetaURL, to: metaURL)
-        
         let backupIndexesURL = backupMetaURL.deletingPathExtension().appendingPathExtension("indexes")
-        if FileManager.default.fileExists(atPath: backupIndexesURL.path) {
-            try FileManager.default.copyItem(at: backupIndexesURL, to: indexesURL)
-        }
         let backupSaltURL = url.deletingPathExtension().appendingPathExtension("salt")
-        if FileManager.default.fileExists(atPath: backupSaltURL.path) {
-            try FileManager.default.copyItem(at: backupSaltURL, to: saltURL)
+
+        // Copy the backup beside the live files first. Deleting the live database
+        // before this copy finishes leaves nothing to open when the copy fails.
+        let stageData = fileURL.appendingPathExtension("restore-stage")
+        let stageMeta = metaURL.appendingPathExtension("restore-stage")
+        let stageIndexes = indexesURL.appendingPathExtension("restore-stage")
+        let stageSalt = saltURL.appendingPathExtension("restore-stage")
+        let safetyData = fileURL.appendingPathExtension("restore-safety")
+        let safetyMeta = metaURL.appendingPathExtension("restore-safety")
+        let safetyIndexes = indexesURL.appendingPathExtension("restore-safety")
+        let safetySalt = saltURL.appendingPathExtension("restore-safety")
+
+        func discard(_ urls: [URL], context: String) {
+            for staged in urls {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: staged, context: context)
+            }
         }
-        
-        // Reload collection with restored files
-        // This will use the same encryption key, so backup must have been created with same key
-        let newStore = try PageStore(fileURL: fileURL, key: encryptionKey)
-        collection = try DynamicCollection(
-            store: newStore,
-            metaURL: metaURL,
-            project: project,
-            encryptionKey: encryptionKey
-        )
+        discard([stageData, stageMeta, stageIndexes, stageSalt], context: "restore(discard stale stage)")
+        // A safety file is only stale when the live file is still present. If a
+        // previous swap moved the live file aside and stopped, that safety file
+        // is the database.
+        for pair in [
+            (fileURL, safetyData),
+            (metaURL, safetyMeta),
+            (indexesURL, safetyIndexes),
+            (saltURL, safetySalt)
+        ] where fm.fileExists(atPath: pair.0.path) {
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: pair.1, context: "restore(discard stale safety)")
+        }
+
+        do {
+            try fm.copyItem(at: url, to: stageData)
+            try fm.copyItem(at: backupMetaURL, to: stageMeta)
+            if fm.fileExists(atPath: backupIndexesURL.path) {
+                try fm.copyItem(at: backupIndexesURL, to: stageIndexes)
+            }
+            if fm.fileExists(atPath: backupSaltURL.path) {
+                try fm.copyItem(at: backupSaltURL, to: stageSalt)
+            }
+        } catch {
+            discard([stageData, stageMeta, stageIndexes, stageSalt], context: "restore(failed stage copy)")
+            throw error
+        }
+
+        // The catalog is durable from persist(). Close the live handles so the
+        // exclusive lock does not block reopening the swapped files.
+        do {
+            try collection.close()
+        } catch {
+            discard([stageData, stageMeta, stageIndexes, stageSalt], context: "restore(close failed)")
+            throw error
+        }
+
+        func reopenLiveCollection() throws {
+            let store = try PageStore(fileURL: fileURL, key: encryptionKey)
+            collection = try DynamicCollection(
+                store: store,
+                metaURL: metaURL,
+                project: project,
+                encryptionKey: encryptionKey,
+                password: password,
+                kdfSalt: kdfSalt
+            )
+        }
+
+        // Put originals back whenever a safety copy exists. A live path next to
+        // that copy is the staged replacement, not the caller's database.
+        func restoreOriginalFiles() {
+            let pairs = [
+                (live: fileURL, safety: safetyData),
+                (live: metaURL, safety: safetyMeta),
+                (live: indexesURL, safety: safetyIndexes),
+                (live: saltURL, safety: safetySalt)
+            ]
+            for pair in pairs where fm.fileExists(atPath: pair.safety.path) {
+                if fm.fileExists(atPath: pair.live.path) {
+                    BlazeAuthoritativeFileOps.removeItemIfExists(at: pair.live, context: "restore(rollback replacement)")
+                }
+                do {
+                    try fm.moveItem(at: pair.safety, to: pair.live)
+                } catch {
+                    BlazeLogger.error("RESTORE rollback could not move \(pair.safety.path) back to \(pair.live.path): \(error.localizedDescription)")
+                }
+            }
+        }
+
+        do {
+            if fm.fileExists(atPath: fileURL.path) {
+                try fm.moveItem(at: fileURL, to: safetyData)
+            }
+            if fm.fileExists(atPath: metaURL.path) {
+                try fm.moveItem(at: metaURL, to: safetyMeta)
+            }
+            if fm.fileExists(atPath: indexesURL.path) {
+                try fm.moveItem(at: indexesURL, to: safetyIndexes)
+            }
+            if fm.fileExists(atPath: saltURL.path) {
+                try fm.moveItem(at: saltURL, to: safetySalt)
+            }
+
+            try fm.moveItem(at: stageData, to: fileURL)
+            try fm.moveItem(at: stageMeta, to: metaURL)
+            if fm.fileExists(atPath: stageIndexes.path) {
+                try fm.moveItem(at: stageIndexes, to: indexesURL)
+            }
+            if fm.fileExists(atPath: stageSalt.path) {
+                try fm.moveItem(at: stageSalt, to: saltURL)
+            }
+
+            try reopenLiveCollection()
+        } catch let restoreError {
+            restoreOriginalFiles()
+            discard([stageData, stageMeta, stageIndexes, stageSalt], context: "restore(discard stage after rollback)")
+            do {
+                try reopenLiveCollection()
+            } catch {
+                BlazeLogger.error("RESTORE could not reopen the original database after a failed swap: \(error.localizedDescription)")
+            }
+            throw restoreError
+        }
+
+        discard([safetyData, safetyMeta, safetyIndexes, safetySalt], context: "restore(discard replaced database)")
+        discard([stageData, stageMeta, stageIndexes, stageSalt], context: "restore(discard leftover stage)")
         
         BlazeLogger.info("Database restored from backup")
     }
