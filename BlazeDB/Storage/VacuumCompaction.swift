@@ -224,7 +224,23 @@ extension BlazeDBClient {
                     BlazeLogger.debug("   📝 Copied \(index)/\(activeRecords.count) records...")
                 }
             }
-            
+
+            // A fresh collection has no secondary indexes. insert() only updates
+            // indexes that already exist, so compaction would keep the rows and
+            // drop every index. fetch(byIndexedField:) then returns no rows.
+            var indexDefinitions = collection.secondaryIndexDefinitions
+            if indexDefinitions.isEmpty {
+                for key in collection.secondaryIndexes.keys {
+                    let fields = key.components(separatedBy: "+")
+                    if !fields.isEmpty {
+                        indexDefinitions[key] = fields
+                    }
+                }
+            }
+            for fields in indexDefinitions.values where !fields.isEmpty {
+                try tempCollection.createIndex(on: fields)
+            }
+
             // Persist and FSYNC the new database (CRASH SAFETY!)
             try tempCollection.persist()
             try tempCollection.close()
