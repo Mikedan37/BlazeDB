@@ -1297,9 +1297,10 @@ public final class DynamicCollection {
             }
 
             if store.overflowReadDegradedModeEnabled() {
-                // Corruption circuit-breaker: once overflow reads are degraded, avoid disk fetches
-                // for record hydration in this collection. This keeps callers responsive.
-                return nil
+                // The circuit breaker used to return nil for every catalogued id. Callers
+                // treat nil as "not found", and vacuum() then rewrites the database from
+                // that empty read, deleting the pre-vacuum backup. Fail closed instead.
+                throw Self.overflowReadsDegradedError()
             }
             let maxDecodeAttempts = 3
             var attempt = 0
@@ -1377,10 +1378,10 @@ public final class DynamicCollection {
                            (message.localizedCaseInsensitiveContains("data too short")
                             || message.localizedCaseInsensitiveContains("overflow")
                             || message.localizedCaseInsensitiveContains("invalid blazebinary")) {
-                            // In degraded overflow mode, retries amplify latency without improving outcomes.
-                            // Treat this record as unreadable and continue.
-                            BlazeLogger.warn("⚠️ [FETCH] Skipping decode retries for record \(id.uuidString.prefix(8)) (page \(firstPageIndex)) while overflow degraded mode is active; incidents=\(store.overflowCorruptionIncidentSnapshot())")
-                            return nil
+                            // Retries will not recover a store that has already tripped the
+                            // overflow circuit breaker. Surface the failure instead of nil.
+                            BlazeLogger.warn("⚠️ [FETCH] Record \(id.uuidString.prefix(8)) (page \(firstPageIndex)) is unreadable while overflow degraded mode is active; incidents=\(store.overflowCorruptionIncidentSnapshot())")
+                            throw Self.overflowReadsDegradedError()
                         }
                         if message.localizedCaseInsensitiveContains("data too short") ||
                             message.localizedCaseInsensitiveContains("crc") ||
@@ -1449,29 +1450,35 @@ public final class DynamicCollection {
         #if BLAZEDB_LINUX_CORE
         private func fetchAllBasic() throws -> [BlazeDataRecord] {
             return try queue.sync {
+                try refuseCatalogHideWhenOverflowDegraded()
                 var records: [BlazeDataRecord] = []
                 let indexMapSnapshot = indexMap
                 for id in indexMapSnapshot.keys {
+                    try refuseCatalogHideWhenOverflowDegraded()
                     if let record = try? _fetchNoSync(id: id) {
                         records.append(record)
                     }
                 }
+                try refuseCatalogHideWhenOverflowDegraded()
                 return records
             }
         }
         #endif
         
         public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
-            return queue.sync {
+            return try queue.sync {
+                try refuseCatalogHideWhenOverflowDegraded()
                 var records: [BlazeDataRecord] = []
                 // Use snapshot to avoid concurrent modification issues
                 let indexMapSnapshot = indexMap
                 for id in indexMapSnapshot.keys {
+                    try refuseCatalogHideWhenOverflowDegraded()
                     guard let record = try? _fetchNoSync(id: id) else { continue }
                     if let storedProject = record.storage["project"]?.stringValue, storedProject == project {
                         records.append(record)
                     }
                 }
+                try refuseCatalogHideWhenOverflowDegraded()
                 return records
             }
         }
@@ -2818,14 +2825,33 @@ public final class DynamicCollection {
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
         internal func _fetchAllNoSync() throws -> [BlazeDataRecord] {
+            try refuseCatalogHideWhenOverflowDegraded()
             var records: [BlazeDataRecord] = []
             let ids = Array(indexMap.keys)
             for id in ids {
+                // Re-check: a read in this loop can trip the circuit breaker. Do not
+                // return the rows collected before that point, and do not let vacuum
+                // compact them as if the unread tail did not exist.
+                try refuseCatalogHideWhenOverflowDegraded()
                 if let record = try? _fetchNoSync(id: id) {
                     records.append(record)
                 }
             }
+            try refuseCatalogHideWhenOverflowDegraded()
             return records
+        }
+
+        /// Catalogued rows must not look deleted when overflow reads have been disabled.
+        private func refuseCatalogHideWhenOverflowDegraded() throws {
+            guard !indexMap.isEmpty, store.overflowReadDegradedModeEnabled() else { return }
+            throw Self.overflowReadsDegradedError()
+        }
+
+        private static func overflowReadsDegradedError() -> BlazeDBError {
+            BlazeDBError.corruptedData(
+                location: "record fetch",
+                reason: "Overflow reads are degraded after repeated corruption. Refusing to report catalogued records as missing."
+            )
         }
         
         // MARK: - Query Builder
