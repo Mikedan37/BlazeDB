@@ -280,7 +280,8 @@ extension BlazeDBClient {
     /// Enable Row-Level Security evaluation for this database client.
     ///
     /// Enforcement starts when at least one policy is installed. With no
-    /// policies, enabling RLS alone still permits inserts and reads.
+    /// policies, enabling RLS alone still permits every operation, including
+    /// inserts and reads.
     public func enableRLS() {
         rls.enable()
     }
