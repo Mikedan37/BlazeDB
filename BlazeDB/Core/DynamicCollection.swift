@@ -1761,6 +1761,12 @@ public final class DynamicCollection {
                 // Update layout with deleted pages and indexMap
                 layout.indexMap = indexMap
                 layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
+                // `loadLayoutForMutation` reads the last saved high-water mark. An overflow
+                // update can advance `nextPageIndex` in memory without flushing. Publishing
+                // the stale mark hands that live page to the next insert.
+                let maxReferencedPage = indexMap.values.lazy.flatMap { $0 }.max() ?? -1
+                layout.nextPageIndex = max(layout.nextPageIndex, nextPageIndex, maxReferencedPage + 1)
+                nextPageIndex = layout.nextPageIndex
                 
                 // Invalidate cache (record was deleted)
                 recordCache.remove(id: id)
