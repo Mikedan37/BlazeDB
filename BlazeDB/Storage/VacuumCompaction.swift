@@ -224,7 +224,17 @@ extension BlazeDBClient {
                     BlazeLogger.debug("   📝 Copied \(index)/\(activeRecords.count) records...")
                 }
             }
-            
+
+            // The compacted collection starts with an empty catalog. insert() only
+            // publishes the rows it just wrote, so schema version, ordering flags,
+            // and triggers would disappear when the new meta file replaces the old
+            // one. Copy the source metadata after the row copy, before persist()
+            // rewrites the signed layout.
+            let sourceMetadata = try collection.fetchMeta()
+            if !sourceMetadata.isEmpty {
+                try tempCollection.updateMeta(sourceMetadata)
+            }
+
             // Persist and FSYNC the new database (CRASH SAFETY!)
             try tempCollection.persist()
             try tempCollection.close()
