@@ -223,6 +223,9 @@ extension BlazeDBClient {
         
         // Persist any pending changes before restore
         try persist()
+        // Release the live store before replacing files. Its later close would
+        // otherwise truncate the WAL path the restored database reuses.
+        try collection.close()
         
         // Remove current files
         if FileManager.default.fileExists(atPath: fileURL.path) {
@@ -261,7 +264,9 @@ extension BlazeDBClient {
             store: newStore,
             metaURL: metaURL,
             project: project,
-            encryptionKey: encryptionKey
+            encryptionKey: encryptionKey,
+            password: password,
+            kdfSalt: kdfSalt
         )
         
         BlazeLogger.info("Database restored from backup")

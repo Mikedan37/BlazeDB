@@ -2322,42 +2322,40 @@ extension FieldDefinition {
 
 extension StorageLayout {
     static func rebuild(from store: PageStore) throws -> StorageLayout {
-        // Walk valid pages from the PageStore and rebuild indexMap/nextPageIndex/etc.
+        // Walk every page. A zeroed hole is a deleted page, not the end of the file.
+        let totalPages = max(0, (try store.fileSize()) / store.pageSize)
         var indexMap: [UUID: [Int]] = [:]
-        var nextPageIndex = 0
-        var i = 0
-        while true {
+        let nextPageIndex = totalPages
+        for i in 0..<totalPages {
+            let pageData: Data?
             do {
-                guard let pageData = try store.readPage(index: i) else { break }
-                // Decode full record payload and use its explicit "id" field.
-                let record: BlazeDataRecord
-                do {
-                    record = try BlazeBinaryDecoder.decode(pageData)
-                } catch {
-                    BlazeLogger.debug("StorageLayout.rebuild: skip page \(i) (decode failed): \(error.localizedDescription)")
-                    nextPageIndex = i + 1
-                    i += 1
-                    continue
-                }
-                if let idField = record.storage["id"] {
-                    let id: UUID?
-                    switch idField {
-                    case .uuid(let uuid):
-                        id = uuid
-                    case .string(let raw):
-                        id = UUID(uuidString: raw)
-                    default:
-                        id = nil
-                    }
-                    if let id {
-                        indexMap[id] = [i]
-                    }
-                }
-                nextPageIndex = i + 1
-                i += 1
+                pageData = try store.readPageWithOverflow(index: i)
             } catch {
-                // Stop if we can't read the page (invalid index or header)
-                break
+                BlazeLogger.debug("StorageLayout.rebuild: skip page \(i) (read failed): \(error.localizedDescription)")
+                continue
+            }
+            guard let pageData, !pageData.isEmpty else { continue }
+            // Decode full record payload and use its explicit "id" field.
+            let record: BlazeDataRecord
+            do {
+                record = try BlazeBinaryDecoder.decode(pageData)
+            } catch {
+                BlazeLogger.debug("StorageLayout.rebuild: skip page \(i) (decode failed): \(error.localizedDescription)")
+                continue
+            }
+            if let idField = record.storage["id"] {
+                let id: UUID?
+                switch idField {
+                case .uuid(let uuid):
+                    id = uuid
+                case .string(let raw):
+                    id = UUID(uuidString: raw)
+                default:
+                    id = nil
+                }
+                if let id, indexMap[id] == nil {
+                    indexMap[id] = [i]
+                }
             }
         }
         return StorageLayout(

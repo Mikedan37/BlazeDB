@@ -623,6 +623,24 @@ public final class DynamicCollection {
                 }
             }
         } else {
+            let existingBytes = (try? store.fileSize()) ?? 0
+            if existingBytes >= store.pageSize {
+                // The data file still holds records. Publishing an empty catalog here
+                // makes those rows unreachable and persists that loss.
+                BlazeLogger.warn("No layout found but data file has \(existingBytes) bytes. Rebuilding catalog from pages.")
+                do {
+                    try performInitMetadataRebuildFromPages(preservedIndexDefinitions: [:])
+                } catch {
+                    BlazeLogger.error("❌ [INIT] Failed to rebuild layout from data file: \(error)")
+                    self.indexMap = [:]
+                    self.nextPageIndex = 0
+                    self.secondaryIndexes = [:]
+                    self.cachedSearchIndex = nil
+                    self.cachedSearchIndexedFields = []
+                    layoutSignatureVerified = false
+                    try saveLayout()
+                }
+            } else {
                 BlazeLogger.info("No layout found. Starting fresh.")
                 self.indexMap = [:]
                 self.nextPageIndex = 0
@@ -631,6 +649,7 @@ public final class DynamicCollection {
                 self.cachedSearchIndexedFields = []
                 try saveLayout()
             }
+        }
         }
         
         /// Initializes a DynamicCollection using a preloaded StorageLayout.

@@ -11,59 +11,49 @@ extension DynamicCollection {
     /// - Important: Call only after removing or invalidating untrusted `.meta` when appropriate.
     func performInitMetadataRebuildFromPages(preservedIndexDefinitions: [String: [String]]) throws {
         var rebuiltIndexMap: [UUID: [Int]] = [:]
-        var rebuiltNextPageIndex = 0
-        var pageIndex = 0
+        let pageBytes = (try? store.fileSize()) ?? 0
+        let totalPages = max(0, pageBytes / store.pageSize)
+        // Deleted pages are zeroed holes. Stopping after a short run of them
+        // drops every live record stored past the hole.
+        let rebuiltNextPageIndex = totalPages
 
-        var consecutiveEmptyPages = 0
-        let maxConsecutiveEmpty = 10
-
-        while consecutiveEmptyPages < maxConsecutiveEmpty {
+        for pageIndex in 0..<totalPages {
+            let data: Data?
             do {
-                guard let data = try store.readPageWithOverflow(index: pageIndex),
-                      !data.isEmpty,
-                      !data.allSatisfy({ $0 == 0 }) else {
-                    consecutiveEmptyPages += 1
-                    rebuiltNextPageIndex = max(rebuiltNextPageIndex, pageIndex + 1)
-                    pageIndex += 1
-                    continue
-                }
-
-                consecutiveEmptyPages = 0
-
-                do {
-                    let record = try BlazeBinaryDecoder.decode(data)
-                    var recordID: UUID? = record.storage["id"]?.uuidValue
-
-                    if recordID == nil {
-                        for (key, field) in record.storage {
-                            if key.lowercased() == "id" || key.lowercased().hasSuffix("id") {
-                                recordID = field.uuidValue
-                                break
-                            }
-                        }
-                    }
-
-                    if let id = recordID {
-                        if rebuiltIndexMap[id] == nil {
-                            rebuiltIndexMap[id] = [pageIndex]
-                        } else {
-                            rebuiltIndexMap[id]?.append(pageIndex)
-                        }
-                    } else {
-                        BlazeLogger.debug("Page \(pageIndex) decoded but has no ID field")
-                    }
-                } catch {
-                    BlazeLogger.debug("Page \(pageIndex) is not a valid record: \(error)")
-                }
-
-                rebuiltNextPageIndex = max(rebuiltNextPageIndex, pageIndex + 1)
-                pageIndex += 1
+                data = try store.readPageWithOverflow(index: pageIndex)
             } catch {
-                consecutiveEmptyPages += 1
-                if consecutiveEmptyPages >= maxConsecutiveEmpty {
-                    break
+                BlazeLogger.debug("Page \(pageIndex) unreadable during catalog rebuild: \(error)")
+                continue
+            }
+
+            guard let data, !data.isEmpty, !data.allSatisfy({ $0 == 0 }) else {
+                continue
+            }
+
+            do {
+                let record = try BlazeBinaryDecoder.decode(data)
+                var recordID: UUID? = record.storage["id"]?.uuidValue
+
+                if recordID == nil {
+                    for (key, field) in record.storage {
+                        if key.lowercased() == "id" || key.lowercased().hasSuffix("id") {
+                            recordID = field.uuidValue
+                            break
+                        }
+                    }
                 }
-                pageIndex += 1
+
+                if let id = recordID {
+                    // Keep the first main page. A later page with the same id is not
+                    // an overflow chain, and appending it makes delete free the wrong page.
+                    if rebuiltIndexMap[id] == nil {
+                        rebuiltIndexMap[id] = [pageIndex]
+                    }
+                } else {
+                    BlazeLogger.debug("Page \(pageIndex) decoded but has no ID field")
+                }
+            } catch {
+                BlazeLogger.debug("Page \(pageIndex) is not a valid record: \(error)")
             }
         }
 
