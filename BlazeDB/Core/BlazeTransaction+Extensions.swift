@@ -216,21 +216,27 @@ extension BlazeDBClient {
                     var offset = 0
                     while true {
                         let batch = try self.fetchPage(offset: offset, limit: batchSize)
-                        
+
+                        // Pages are slices of the full table, then the predicate runs.
+                        // A full page of non-matches is not the end of the stream:
+                        // later pages can still contain matches. Stop only when the
+                        // underlying page is exhausted.
+                        if batch.isEmpty {
+                            continuation.finish()
+                            break
+                        }
+
                         let filtered = if let predicate = capturedPredicate {
                             batch.filter(predicate)
                         } else {
                             batch
                         }
-                        
-                        if filtered.isEmpty {
-                            continuation.finish()
-                            break
+
+                        if !filtered.isEmpty {
+                            continuation.yield(filtered)
                         }
-                        
-                        continuation.yield(filtered)
                         offset += batchSize
-                        
+
                         if batch.count < batchSize {
                             continuation.finish()
                             break
