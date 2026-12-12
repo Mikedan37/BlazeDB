@@ -192,6 +192,44 @@ public final class DynamicCollection {
         return layout
     }
 
+    /// Copy durable catalog fields onto a layout rebuilt from the in-memory record map.
+    ///
+    /// Insert builds a fresh `StorageLayout` for the new record map. That value starts
+    /// with empty metadata, field types, index definitions, and search state. Schema
+    /// version, ordering, and triggers live in those fields, so the save copies them
+    /// from the catalog already on disk.
+    internal func applyPreservedCatalogMetadata(to layout: inout StorageLayout) {
+        layout.encodingFormat = encodingFormat
+        if cachedSearchIndex != nil {
+            layout.searchIndex = cachedSearchIndex
+            layout.searchIndexedFields = cachedSearchIndexedFields
+        }
+        if !secondaryIndexDefinitions.isEmpty {
+            layout.secondaryIndexDefinitions = secondaryIndexDefinitions
+        }
+
+        do {
+            let existing = try loadLayoutForMutation()
+            layout.metaData = existing.metaData
+            layout.fieldTypes = existing.fieldTypes
+            if layout.secondaryIndexDefinitions.isEmpty {
+                layout.secondaryIndexDefinitions = existing.secondaryIndexDefinitions
+            }
+            if layout.searchIndex == nil {
+                layout.searchIndex = existing.searchIndex
+                layout.searchIndexedFields = existing.searchIndexedFields
+            }
+        } catch {
+            BlazeLogger.warn(
+                "applyPreservedCatalogMetadata: existing layout could not be loaded: \(error.localizedDescription)"
+            )
+        }
+
+        if layout.metaData["formatVersion"] == nil {
+            layout.metaData["formatVersion"] = .string(BlazeDBClient.FormatVersion.current.description)
+        }
+    }
+
     /// Hand the in-memory free list to the MVCC page GC. Open already loaded
     /// this list from the catalog; reading the catalog again is O(records).
     internal func drainCachedDeletedPagesIntoMVCC() {
@@ -1173,6 +1211,7 @@ public final class DynamicCollection {
                     // Save layout with updated deletedPages and nextPageIndex
                     layout.indexMap = indexMap
                     layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
+                    applyPreservedCatalogMetadata(to: &layout)
 
                     // Persist per-insert metadata update to preserve crash-prefix durability.
                     if password != nil {

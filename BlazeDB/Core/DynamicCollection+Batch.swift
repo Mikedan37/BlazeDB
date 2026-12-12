@@ -502,35 +502,23 @@ extension DynamicCollection {
                 OrderingIndexCache.shared.invalidate(fieldName: fieldName)
             }
             
-            // Phase 3: Update search index (batch mode)
+            // Phase 3: Update the in-memory search index only.
+            // Do not write the catalog here. The layout on disk still has the pre-batch
+            // record map, and publishing it would drop this batch (and any unflushed
+            // deletes) if the process stopped before phase 4.
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Updating search index...")
             let searchStart = Date()
-            // CRITICAL: Use loadSecure to maintain signature consistency
-            // Use inline salt since defaultSalt is fileprivate
-            if let layout = try? StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt),
-               let index = layout.searchIndex,
-               !layout.searchIndexedFields.isEmpty {
-                // Batch index all records at once
-                index.indexRecords(insertedRecords, fields: layout.searchIndexedFields)
-                // Keep runtime cache consistent so search sees batch writes immediately.
+            if let index = cachedSearchIndex, !cachedSearchIndexedFields.isEmpty {
+                index.indexRecords(insertedRecords, fields: cachedSearchIndexedFields)
+            } else if let existing = try? StorageLayout.loadSecure(
+                from: metaURL,
+                signingKey: encryptionKey,
+                password: password,
+                salt: kdfSalt
+            ), let index = existing.searchIndex, !existing.searchIndexedFields.isEmpty {
+                index.indexRecords(insertedRecords, fields: existing.searchIndexedFields)
                 cachedSearchIndex = index
-                cachedSearchIndexedFields = layout.searchIndexedFields
-                
-                var updatedLayout = layout
-                updatedLayout.searchIndex = index
-                do {
-                    // CRITICAL: Use saveSecure to maintain HMAC signature protection
-                    // This ensures signature verification succeeds on next database open
-                    if password != nil {
-                        try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    } else {
-                        // No password = no encryption, use regular save
-                        try updatedLayout.save(to: metaURL)
-                    }
-                } catch {
-                    // Log warning but don't fail batch insert - search index update is non-critical
-                    BlazeLogger.warn("⚠️ Failed to save search index after batch insert: \(error)")
-                }
+                cachedSearchIndexedFields = existing.searchIndexedFields
             }
             let searchDuration = Date().timeIntervalSince(searchStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Search index update complete in \(String(format: "%.2f", searchDuration * 1000))ms")
@@ -579,6 +567,7 @@ extension DynamicCollection {
             if deletedPagesBeforeFilter != deletedPagesAfterFilter {
                 BlazeLogger.debug("📦 [INSERT] Batch: Filtered out \(deletedPagesBeforeFilter - deletedPagesAfterFilter) pages from deletedPages")
             }
+            applyPreservedCatalogMetadata(to: &layout)
             // Use secure save if password is available
             if password != nil {
                 try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
