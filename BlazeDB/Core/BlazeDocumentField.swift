@@ -58,7 +58,7 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
             if let v = try? container.decode(String.self) { self = .string(v); return }
             if let v = try? container.decode(Data.self) { self = .data(v); return }
             if let dict = try? container.decode([String: BlazeDocumentField].self) {
-                self = .dictionary(dict)
+                self = try Self.interpretingWireDictionary(dict)
                 return
             }
             if let arr = try? container.decode([BlazeDocumentField].self) {
@@ -102,7 +102,7 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                     dict[key.stringValue] = .string(stringValue)
                 }
             }
-            self = .dictionary(dict)
+            self = try Self.interpretingWireDictionary(dict)
             return
         }
 
@@ -152,6 +152,16 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
     }
     
     public func encode(to encoder: Encoder) throws {
+        if case .data(let bytes) = self {
+            // JSON has no binary type. A bare base64 string is decoded as `.string`
+            // before `.data`, so export/import dropped every blob (`dataValue` became nil).
+            // A two-key object keeps the bytes distinguishable from a user string.
+            var tagged = encoder.container(keyedBy: WireKey.self)
+            try tagged.encode(WireKey.dataTag, forKey: .type)
+            try tagged.encode(bytes.base64EncodedString(), forKey: .value)
+            return
+        }
+
         var container = encoder.singleValueContainer()
         switch self {
         case .string(let v): try container.encode(v)
@@ -160,12 +170,52 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
         case .bool(let v): try container.encode(v)
         case .date(let v): try container.encode(v)
         case .uuid(let v): try container.encode(v)
-        case .data(let v): try container.encode(v)
+        case .data:
+            break
         case .array(let v): try container.encode(v)
         case .dictionary(let v): try container.encode(v)
         case .vector(let v): try container.encode(v)
         case .null: try container.encodeNil()
         }
+    }
+
+    /// Dump JSON writes `Data` as `{"_blazeType":"data","_blazeValue":"<base64>"}`.
+    /// Any other object stays a dictionary.
+    private static func interpretingWireDictionary(_ dict: [String: BlazeDocumentField]) throws -> BlazeDocumentField {
+        guard dict.count == 2,
+              case .string(let tag)? = dict[WireKey.typeKey],
+              tag == WireKey.dataTag else {
+            return .dictionary(dict)
+        }
+        guard case .string(let encoded)? = dict[WireKey.valueKey] else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: [],
+                    debugDescription: "Data field tag is missing its base64 value"
+                )
+            )
+        }
+        if encoded.isEmpty {
+            return .data(Data())
+        }
+        guard let raw = Data(base64Encoded: encoded) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: [],
+                    debugDescription: "Data field tag is not valid base64"
+                )
+            )
+        }
+        return .data(raw)
+    }
+
+    private enum WireKey: String, CodingKey {
+        case type = "_blazeType"
+        case value = "_blazeValue"
+
+        static let dataTag = "data"
+        static let typeKey = "_blazeType"
+        static let valueKey = "_blazeValue"
     }
 }
 
