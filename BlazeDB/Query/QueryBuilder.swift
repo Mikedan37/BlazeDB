@@ -784,7 +784,7 @@ public final class QueryBuilder: @unchecked Sendable {
 
         // Include sorts
         if !sortOperations.isEmpty {
-            key += "_s\(sortOperations.map { Self.cacheKeyComponent($0.field) + ($0.descending ? "D" : "A") }.joined())"
+            key += "_s\(sortOperations.map { Self.escapedCacheKeyComponent($0.field) + ($0.descending ? "D" : "A") }.joined())"
         }
 
         // Include limit/offset
@@ -819,14 +819,14 @@ public final class QueryBuilder: @unchecked Sendable {
 
         // Include groupBy
         if !groupByFields.isEmpty {
-            key += "_g\(groupByFields.map(Self.cacheKeyComponent).joined())"
+            key += "_g\(groupByFields.map(Self.escapedCacheKeyComponent).joined())"
         }
 
         return key
     }
 
     // ASCII payloads avoid canonical-equivalence collisions; escape the escape marker too.
-    private static func cacheKeyComponent(_ value: String) -> String {
+    private static func escapedCacheKeyComponent(_ value: String) -> String {
         let encoded = value.utf8.map { byte in
             byte < 0x80 && byte != 0x25
                 ? String(UnicodeScalar(byte))
