@@ -172,6 +172,32 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
                            ["(none) + user-orphan", "post-a1 + user-alice"])
             XCTAssertEqual(try clientRows(left, right, scenario, type: .full),
                            ["(none) + user-orphan", "post-a1 + user-alice", "post-dangling + (none)"])
+            XCTAssertEqual(try clientRows(left, right, scenario, type: .left),
+                           ["post-a1 + user-alice", "post-dangling + (none)"])
+        }
+        let alice = UUID()
+        let bob = UUID()
+        try withDatabases(Scenario(
+            name: "id key, every row matched",
+            foreignKey: "authorId", primaryKey: "id",
+            left: [
+                post("post-a1", authorId: .uuid(alice)),
+                post("post-a2", authorId: .uuid(alice)),
+                post("post-b-string-fk", authorId: .string(bob.uuidString))
+            ],
+            right: [person("user-alice", id: alice), person("user-bob", id: bob)]
+        )) { left, right, scenario in
+            XCTAssertEqual(try clientRows(left, right, scenario, type: .inner),
+                           ["post-a1 + user-alice", "post-a2 + user-alice", "post-b-string-fk + user-bob"])
+        }
+        try withDatabases(Scenario(
+            name: "id key, left row without the foreign-key field",
+            foreignKey: "authorId", primaryKey: "id",
+            left: [post("post-no-fk")],
+            right: [person("user-alice", id: UUID())]
+        )) { left, right, scenario in
+            XCTAssertEqual(try clientRows(left, right, scenario, type: .left), ["post-no-fk + (none)"])
+            XCTAssertEqual(try clientRows(left, right, scenario, type: .inner), [])
         }
     }
 
