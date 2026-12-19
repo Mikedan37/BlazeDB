@@ -204,18 +204,71 @@ final class AfterInsertPostCommitTests: XCTestCase {
         )
     }
 
+    // MARK: Enhanced afterInsert triggers (registerTrigger(EnhancedTrigger)) have their own catch
+
+    func testInsertRunsEveryAfterInsertHandlerAndNotifiesWhenFirstEnhancedHandlerThrows() throws {
+        try assertAfterInsertPostCommitContract(
+            dbName: "AfterInsertFirstEnhancedHandlerThrows",
+            entryPoint: .insert,
+            throwingHandler: "enhancedFirst"
+        )
+    }
+
+    func testInsertRunsEveryAfterInsertHandlerAndNotifiesWhenLastEnhancedHandlerThrows() throws {
+        try assertAfterInsertPostCommitContract(
+            dbName: "AfterInsertLastEnhancedHandlerThrows",
+            entryPoint: .insert,
+            throwingHandler: "enhancedLast"
+        )
+    }
+
+    func testInsertWithIDRunsEveryAfterInsertHandlerAndNotifiesWhenFirstEnhancedHandlerThrows() throws {
+        try assertAfterInsertPostCommitContract(
+            dbName: "AfterInsertExplicitIDFirstEnhancedHandlerThrows",
+            entryPoint: .insertWithExplicitID,
+            throwingHandler: "enhancedFirst"
+        )
+    }
+
+    func testInsertWithIDRunsEveryAfterInsertHandlerAndNotifiesWhenLastEnhancedHandlerThrows() throws {
+        try assertAfterInsertPostCommitContract(
+            dbName: "AfterInsertExplicitIDLastEnhancedHandlerThrows",
+            entryPoint: .insertWithExplicitID,
+            throwingHandler: "enhancedLast"
+        )
+    }
+
+    func testInsertManyRunsEveryAfterInsertHandlerAndNotifiesWhenFirstEnhancedHandlerThrowsOnSecondRecord() throws {
+        try assertAfterInsertPostCommitContract(
+            dbName: "AfterInsertManyFirstEnhancedHandlerThrows",
+            entryPoint: .insertMany,
+            throwingHandler: "enhancedFirst"
+        )
+    }
+
+    func testInsertManyRunsEveryAfterInsertHandlerAndNotifiesWhenLastEnhancedHandlerThrowsOnSecondRecord() throws {
+        try assertAfterInsertPostCommitContract(
+            dbName: "AfterInsertManyLastEnhancedHandlerThrows",
+            entryPoint: .insertMany,
+            throwingHandler: "enhancedLast"
+        )
+    }
+
     private enum InsertEntryPoint: String {
         case insert = "insert(_:)"
         case insertWithExplicitID = "insert(_:id:)"
         case insertMany = "insertMany(_:)"
     }
 
-    private static let afterInsertHandlerNames = ["first", "middle", "last"]
+    /// Registered with `createTrigger`.
+    private static let plainAfterInsertHandlerNames = ["first", "middle", "last"]
+    /// Registered with `registerTrigger(EnhancedTrigger)`; they run after the plain ones.
+    private static let enhancedAfterInsertHandlerNames = ["enhancedFirst", "enhancedLast"]
 
-    /// Registers three afterInsert handlers, makes `throwingHandler` throw on one record, inserts
-    /// through `entryPoint`, then checks the post-commit contract: the call returns every id, the
-    /// records are stored, every handler runs exactly once per record (those after the throwing
-    /// one included) and each record produces exactly one insert notification.
+    /// Registers three plain and two enhanced afterInsert handlers, makes `throwingHandler` throw on
+    /// one record, inserts through `entryPoint`, then checks the post-commit contract: the call
+    /// returns every id, the records are stored, every handler runs exactly once per record (those
+    /// after the throwing one included) and each record produces exactly one insert notification.
     private func assertAfterInsertPostCommitContract(
         dbName: String,
         entryPoint: InsertEntryPoint,
@@ -231,23 +284,22 @@ final class AfterInsertPostCommitTests: XCTestCase {
         let names = entryPoint == .insertMany ? ["a", "b", "c"] : ["a"]
         let throwOnName = entryPoint == .insertMany ? "b" : "a"
 
-        let log = AfterInsertHandlerLog()
-        for handler in Self.afterInsertHandlerNames {
+        let probe = AfterInsertHandlerProbe(throwingHandler: throwingHandler, throwOnName: throwOnName)
+        for handler in Self.plainAfterInsertHandlerNames {
             db.createTrigger(name: handler, event: .afterInsert) { record, _ in
-                guard let id = record.storage["id"]?.uuidValue else { return }
-                let name = record.storage["name"]?.stringValue
-                log.recordInvocation(of: handler, for: id)
-                if handler == throwingHandler && name == throwOnName {
-                    throw NSError(domain: "AfterInsertPostCommit", code: 9, userInfo: [
-                        NSLocalizedDescriptionKey: "\(handler) afterInsert boom"
-                    ])
-                }
-                log.recordSideEffect(of: handler, for: id, name: name)
+                try probe.handle(handler, record)
             }
         }
+        for handler in Self.enhancedAfterInsertHandlerNames {
+            db.registerTrigger(EnhancedTrigger(name: handler, event: .afterInsert) { record, _, _ in
+                try probe.handle(handler, record)
+            })
+        }
+        let allHandlers = Self.plainAfterInsertHandlerNames + Self.enhancedAfterInsertHandlerNames
 
-        let delivered = expectation(description: "one insert notification per inserted record")
-        let extraNotification = expectation(description: "no further insert notification")
+        // Standalone expectations: the early return below must not leave test-registered ones unwaited.
+        let delivered = XCTestExpectation(description: "one insert notification per inserted record")
+        let extraNotification = XCTestExpectation(description: "no further insert notification")
         extraNotification.isInverted = true
         let notifications = InsertNotificationRecorder(
             collectionName: dbName,
@@ -282,19 +334,42 @@ final class AfterInsertPostCommitTests: XCTestCase {
             return
         }
 
-        XCTAssertEqual(returnedIDs.count, names.count, "\(entryPoint.rawValue) must return one id per record", file: file, line: line)
-        XCTAssertEqual(Set(returnedIDs).count, names.count, "\(entryPoint.rawValue) must return distinct ids", file: file, line: line)
+        XCTAssertEqual(
+            returnedIDs.count,
+            names.count,
+            "\(entryPoint.rawValue) must return one id per record",
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            Set(returnedIDs).count,
+            names.count,
+            "\(entryPoint.rawValue) must return distinct ids",
+            file: file,
+            line: line
+        )
         XCTAssertEqual(try db.count(), names.count, "every record must stay committed", file: file, line: line)
         var storedNames: [UUID: String] = [:]
         for id in returnedIDs {
             let stored = try db.fetch(id: id)?.storage["name"]?.stringValue
-            XCTAssertNotNil(stored, "record \(id) must be readable after \(entryPoint.rawValue)", file: file, line: line)
+            XCTAssertNotNil(
+                stored,
+                "record \(id) must be readable after \(entryPoint.rawValue)",
+                file: file,
+                line: line
+            )
             storedNames[id] = stored
         }
-        XCTAssertEqual(Set(storedNames.values), Set(names), "the stored records must be the inserted ones", file: file, line: line)
+        XCTAssertEqual(
+            Set(storedNames.values),
+            Set(names),
+            "the stored records must be the inserted ones",
+            file: file,
+            line: line
+        )
 
-        for handler in Self.afterInsertHandlerNames {
-            let calls = log.invocations[handler, default: [:]]
+        for handler in allHandlers {
+            let calls = probe.invocations[handler, default: [:]]
             XCTAssertEqual(
                 Set(calls.keys),
                 Set(returnedIDs),
@@ -313,9 +388,9 @@ final class AfterInsertPostCommitTests: XCTestCase {
                 )
                 let threw = handler == throwingHandler && storedNames[id] == throwOnName
                 XCTAssertEqual(
-                    log.sideEffects[handler, default: [:]][id],
+                    probe.sideEffects[handler, default: [:]][id],
                     threw ? nil : storedNames[id],
-                    "afterInsert handler '\(handler)' must leave its side effect for record '\(recordName)' unless it threw there",
+                    "afterInsert handler '\(handler)' must leave its side effect for '\(recordName)' unless it threw",
                     file: file,
                     line: line
                 )
@@ -345,16 +420,29 @@ final class AfterInsertPostCommitTests: XCTestCase {
     }
 }
 
-/// What each afterInsert handler did, per record id. Triggers run synchronously on the inserting thread.
-private final class AfterInsertHandlerLog {
+/// Shared body of every afterInsert handler: counts invocations per record id, throws for
+/// `throwingHandler` on the record named `throwOnName`, and otherwise records the record's name as
+/// the handler's visible side effect. Triggers run synchronously on the inserting thread.
+private final class AfterInsertHandlerProbe {
+    private let throwingHandler: String
+    private let throwOnName: String
     private(set) var invocations: [String: [UUID: Int]] = [:]
     private(set) var sideEffects: [String: [UUID: String]] = [:]
 
-    func recordInvocation(of handler: String, for id: UUID) {
-        invocations[handler, default: [:]][id, default: 0] += 1
+    init(throwingHandler: String, throwOnName: String) {
+        self.throwingHandler = throwingHandler
+        self.throwOnName = throwOnName
     }
 
-    func recordSideEffect(of handler: String, for id: UUID, name: String?) {
+    func handle(_ handler: String, _ record: BlazeDataRecord) throws {
+        guard let id = record.storage["id"]?.uuidValue else { return }
+        let name = record.storage["name"]?.stringValue
+        invocations[handler, default: [:]][id, default: 0] += 1
+        if handler == throwingHandler && name == throwOnName {
+            throw NSError(domain: "AfterInsertPostCommit", code: 9, userInfo: [
+                NSLocalizedDescriptionKey: "\(handler) afterInsert boom"
+            ])
+        }
         sideEffects[handler, default: [:]][id] = name
     }
 }
