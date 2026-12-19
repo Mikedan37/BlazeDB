@@ -9,6 +9,7 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
     private let databaseName = "query_builder_join_client_parity"
     private let password = "QueryBuilderJoinParity-Test-2026!"
     private var databaseURLs: [URL] = []
+    private var previousIterationsOverride: Int?
 
     /// One fixture of the parity table: its rows are joined on `foreignKey` = `primaryKey`.
     private struct Scenario {
@@ -20,11 +21,19 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
         var softDeletedLabels: Set<String> = []
     }
 
+    override func setUp() {
+        super.setUp()
+        // Join semantics, not key derivation, are under test: bound PBKDF2 cost per database open.
+        previousIterationsOverride = KeyManager.currentTestPBKDF2IterationsOverride()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+    }
+
     override func tearDown() {
         for url in databaseURLs {
             for artifact in databaseArtifacts(for: url) { try? FileManager.default.removeItem(at: artifact) }
         }
         databaseURLs = []
+        KeyManager.setTestPBKDF2IterationsOverride(previousIterationsOverride)
         super.tearDown()
     }
 
