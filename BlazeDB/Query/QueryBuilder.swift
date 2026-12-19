@@ -282,6 +282,7 @@ public final class QueryBuilder: @unchecked Sendable {
     // MARK: - JOIN Operations
     
     /// Join with another collection
+    /// - Note: Like `BlazeDBClient.join(with:on:equals:type:)`, every join type reads the other collection in full.
     @discardableResult
     public func join(
         _ other: DynamicCollection,
@@ -886,77 +887,20 @@ public final class QueryBuilder: @unchecked Sendable {
     }
     
     private func performJoin(records: [BlazeDataRecord], operation: JoinOperation) throws -> [JoinedRecord] {
-        // Collect foreign key values from filtered records
-        let foreignKeyValues = Set(records.compactMap { record -> UUID? in
-            guard let field = record.storage[operation.foreignKey] else { return nil }
-            switch field {
-            case .uuid(let uuid): return uuid
-            case .string(let str): return UUID(uuidString: str)
-            default: 
-                BlazeLogger.trace("Foreign key '\(operation.foreignKey)' has incompatible type, skipping record")
-                return nil
-            }
-        })
-        
-        BlazeLogger.debug("Collected \(foreignKeyValues.count) unique foreign keys for batch fetch")
-        
-        // Batch fetch from right collection
-        BlazeLogger.trace("Batch fetching \(foreignKeyValues.count) records from right collection")
-        let rightRecords = try operation.collection.fetchBatch(ids: Array(foreignKeyValues))
-            .filter { !Self.isSoftDeleted($0.value) }
-        BlazeLogger.debug("Fetched \(rightRecords.count) records from right collection")
-        
-        // Build joined results
-        var results: [JoinedRecord] = []
-        var matchedRightIDs = Set<UUID>()
-        
-        for leftRecord in records {
-            guard let field = leftRecord.storage[operation.foreignKey] else {
-                if operation.type == .left || operation.type == .full {
-                    results.append(JoinedRecord(left: leftRecord, right: nil))
-                }
-                continue
-            }
-            
-            let foreignKeyValue: UUID?
-            switch field {
-            case .uuid(let uuid): foreignKeyValue = uuid
-            case .string(let str): foreignKeyValue = UUID(uuidString: str)
-            default: foreignKeyValue = nil
-            }
-            
-            guard let fkValue = foreignKeyValue else {
-                if operation.type == .left || operation.type == .full {
-                    results.append(JoinedRecord(left: leftRecord, right: nil))
-                }
-                continue
-            }
-            
-            if let rightRecord = rightRecords[fkValue] {
-                results.append(JoinedRecord(left: leftRecord, right: rightRecord))
-                matchedRightIDs.insert(fkValue)
-            } else {
-                if operation.type == .left || operation.type == .full {
-                    results.append(JoinedRecord(left: leftRecord, right: nil))
-                }
-            }
-        }
-        
-        // Add unmatched right records for right/full joins
-        if operation.type == .right || operation.type == .full {
-            let unmatchedCount = rightRecords.count - matchedRightIDs.count
-            if unmatchedCount > 0 {
-                BlazeLogger.debug("Adding \(unmatchedCount) unmatched right records for \(operation.type) join")
-            }
-            for (rightID, rightRecord) in rightRecords {
-                if !matchedRightIDs.contains(rightID) {
-                    results.append(JoinedRecord(left: BlazeDataRecord([:]), right: rightRecord))
-                }
-            }
-        }
-        
-        BlazeLogger.info("Join matched \(matchedRightIDs.count)/\(rightRecords.count) right records, produced \(results.count) results")
-        
+        // Every visible right row is needed: `primaryKey` may be any field, and right/full joins
+        // emit right rows no left row references.
+        let rightRecords = visibleRecords(try operation.collection.fetchAll())
+        BlazeLogger.debug("Loaded \(rightRecords.count) records from right collection")
+
+        let results = BlazeDBClient.joinRecords(
+            left: records,
+            right: rightRecords,
+            on: operation.foreignKey,
+            equals: operation.primaryKey,
+            type: operation.type
+        )
+        BlazeLogger.info("Join of \(records.count) left and \(rightRecords.count) right records produced \(results.count) results")
+
         return results
     }
 }
