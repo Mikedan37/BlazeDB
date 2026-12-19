@@ -82,6 +82,7 @@ extension QueryBuilder {
     // MARK: - Async JOIN
     
     /// Join with another collection (async)
+    /// - Note: Like `BlazeDBClient.join(with:on:equals:type:)`, every join type reads the other collection in full.
     @discardableResult
     public func join(
         _ other: DynamicCollection,
