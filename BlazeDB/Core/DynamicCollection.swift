@@ -1449,25 +1449,18 @@ public final class DynamicCollection {
         #if BLAZEDB_LINUX_CORE
         private func fetchAllBasic() throws -> [BlazeDataRecord] {
             return try queue.sync {
-                var records: [BlazeDataRecord] = []
-                let indexMapSnapshot = indexMap
-                for id in indexMapSnapshot.keys {
-                    if let record = try? _fetchNoSync(id: id) {
-                        records.append(record)
-                    }
-                }
-                return records
+                try _fetchAllNoSync()
             }
         }
         #endif
         
         public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
-            return queue.sync {
+            return try queue.sync {
                 var records: [BlazeDataRecord] = []
                 // Use snapshot to avoid concurrent modification issues
                 let indexMapSnapshot = indexMap
                 for id in indexMapSnapshot.keys {
-                    guard let record = try? _fetchNoSync(id: id) else { continue }
+                    let record = try _requireCataloguedRecordNoSync(id: id)
                     if let storedProject = record.storage["project"]?.stringValue, storedProject == project {
                         records.append(record)
                     }
@@ -2817,13 +2810,39 @@ public final class DynamicCollection {
         }
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
+        /// Hydrate a catalogued id. A missing payload is corruption, not absence:
+        /// `fetchAll` and VACUUM must not skip the row and rewrite the database without it.
+        internal func _requireCataloguedRecordNoSync(id: UUID) throws -> BlazeDataRecord {
+            guard indexMap[id] != nil else {
+                throw BlazeDBError.corruptedData(
+                    location: "fetchAll",
+                    reason: "Catalogued record \(id.uuidString) disappeared during scan"
+                )
+            }
+            do {
+                guard let record = try _fetchNoSync(id: id) else {
+                    throw BlazeDBError.corruptedData(
+                        location: "fetchAll",
+                        reason: "Catalogued record \(id.uuidString) could not be read"
+                    )
+                }
+                return record
+            } catch let error as BlazeDBError {
+                throw error
+            } catch {
+                throw BlazeDBError.corruptedData(
+                    location: "fetchAll",
+                    reason: "Catalogued record \(id.uuidString) could not be read: \(error.localizedDescription)"
+                )
+            }
+        }
+
         internal func _fetchAllNoSync() throws -> [BlazeDataRecord] {
             var records: [BlazeDataRecord] = []
             let ids = Array(indexMap.keys)
+            records.reserveCapacity(ids.count)
             for id in ids {
-                if let record = try? _fetchNoSync(id: id) {
-                    records.append(record)
-                }
+                records.append(try _requireCataloguedRecordNoSync(id: id))
             }
             return records
         }
