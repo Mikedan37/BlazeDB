@@ -130,6 +130,7 @@ final class QueryCacheShapeIdentityTests: XCTestCase {
             [("a", false), ("b", false), ("c", false)],
             [("aA,bA,c", false)],
             [("aA,b", false), ("c", false)],
+            [("aAb", false)],
             [("%", false)],
             [("%25", false)],
             [("\u{00e9}", false)],
@@ -137,7 +138,10 @@ final class QueryCacheShapeIdentityTests: XCTestCase {
             [("\u{0600}", false), ("ab1:c1:d2:ef", false)],
             [("\u{0600}1", false), ("ab", false), ("c", false), ("d", false), ("ef", false)],
             [("e\u{0301}", true), ("ab1:c1:d2:ef", true)],
-            [("\u{00e9}1", true), ("ab", true), ("c", true), ("d", true), ("ef", true)]
+            [("\u{00e9}1", true), ("ab", true), ("c", true), ("d", true), ("ef", true)],
+            // Unescaped UTF-8 lengths would let canonically equal names shift a boundary by three bytes.
+            [("e\u{0301}e\u{0301}e\u{0301}", false), ("A1:b", false)],
+            [("\u{00e9}\u{00e9}\u{00e9}A4:", false), ("b", false)]
         ]
         let keys = lists.map { sortQuery(database, by: $0).generateCacheKey() }
         for (index, list) in lists.enumerated() {
@@ -147,6 +151,14 @@ final class QueryCacheShapeIdentityTests: XCTestCase {
                 XCTAssertNotEqual(keys[index], keys[other], "Sort lists \(list) and \(lists[other]) share a cache key")
             }
         }
+    }
+
+    func testSortSegmentCannotAbsorbFollowingGrouping() throws {
+        let database = try openDatabase()
+        defer { try? database.close() }
+        let grouped = database.query().orderBy("x").groupBy(["yA"])
+        let sortedOnly = database.query().orderBy("xA_g2:y")
+        XCTAssertNotEqual(grouped.generateCacheKey(), sortedOnly.generateCacheKey())
     }
 
     func testSortFieldSeparatorsCannotReuseCachedRowOrder() throws {
