@@ -198,6 +198,8 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
         )) { left, right, scenario in
             XCTAssertEqual(try clientRows(left, right, scenario, type: .left), ["post-no-fk + (none)"])
             XCTAssertEqual(try clientRows(left, right, scenario, type: .inner), [])
+            XCTAssertEqual(try clientRows(left, right, scenario, type: .full),
+                           ["(none) + user-alice", "post-no-fk + (none)"])
         }
     }
 
