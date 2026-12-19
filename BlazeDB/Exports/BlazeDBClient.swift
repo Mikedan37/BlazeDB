@@ -1712,8 +1712,8 @@ public final class BlazeDBClient: @unchecked Sendable {
         return Self.joinRecords(left: leftRecords, right: rightRecords, on: foreignKey, equals: primaryKey, type: type)
     }
 
-    /// Matches `leftRecords` to `rightRecords` for `join(with:on:equals:type:)`; `QueryBuilder.join`
-    /// calls it too, so both APIs match rows the same way.
+    /// Matches `leftRecords` to `rightRecords` for `join(with:on:equals:type:)`; a `QueryBuilder` join
+    /// runs it too when executed, so both APIs match rows the same way.
     internal static func joinRecords(
         left leftRecords: [BlazeDataRecord],
         right rightRecords: [BlazeDataRecord],
