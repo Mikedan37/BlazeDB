@@ -249,6 +249,9 @@ extension BlazeDBClient {
         guard let record = try self.fetch(id: id) else {
             return nil
         }
+        guard BlazeRecordKind.recordAllowsType(record, T.self) else {
+            return nil
+        }
         return try T.fromBlazeRecord(record)
     }
     
@@ -257,23 +260,35 @@ extension BlazeDBClient {
         guard let record = try await self.fetch(id: id) else {
             return nil
         }
+        guard BlazeRecordKind.recordAllowsType(record, T.self) else {
+            return nil
+        }
         return try T.fromBlazeRecord(record)
     }
     
     /// Fetch all models of a given type.
+    ///
+    /// Rows stamped with another type's `_blazeKind` are omitted. Legacy rows
+    /// that have no stored kind are still decoded when their fields match `T`.
     ///
     /// ```swift
     /// let users = try db.fetchAll(User.self)
     /// ```
     public func fetchAll<T: BlazeStorable>(_ type: T.Type) throws -> [T] {
         let records = try self.fetchAll()
-        return records.compactMap { try? T.fromBlazeRecord($0) }
+        return records.compactMap { record in
+            guard BlazeRecordKind.recordAllowsType(record, T.self) else { return nil }
+            return try? T.fromBlazeRecord(record)
+        }
     }
     
     /// Fetch all models of a given type (async).
     public func fetchAll<T: BlazeStorable>(_ type: T.Type) async throws -> [T] {
         let records = try await self.fetchAll()
-        return records.compactMap { try? T.fromBlazeRecord($0) }
+        return records.compactMap { record in
+            guard BlazeRecordKind.recordAllowsType(record, T.self) else { return nil }
+            return try? T.fromBlazeRecord(record)
+        }
     }
     
     // MARK: - Update
