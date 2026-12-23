@@ -86,6 +86,7 @@ extension StorageLayout {
         for (id, pages) in indexMap {
             // Older versions could save a large record's pages sorted, so any of them may be the main one.
             // validateOverflowChain does not say why a read failed, so read the page and its chain first.
+            // readPageWithOverflow finds plaintext and compressed pages only in the cache, which readPage fills.
             let main = try pages.first { page in
                 guard try unlessDamaged(store.readPage(index: page)) != nil,
                       let data = try unlessDamaged(store.readPageWithOverflow(index: page)),
