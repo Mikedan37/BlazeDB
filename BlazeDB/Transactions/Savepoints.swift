@@ -215,6 +215,11 @@ extension BlazeDBClient {
         // The old collection will be deallocated after reloadFromDisk() assigns a new one
         try FileManager.default.removeItem(at: fileURL)
         try FileManager.default.copyItem(at: savepointURL, to: fileURL)
+        // The savepoint was taken with an empty WAL. What is in it now came later, and replaying
+        // it over the restored file would redo exactly the changes being rolled back.
+        BlazeAuthoritativeFileOps.removeItemIfExists(
+            at: fileURL.deletingPathExtension().appendingPathExtension("wal"), context: "rollbackToSavepoint(wal)"
+        )
         
         // Restore meta file if it was saved
         // CRITICAL: Always restore the meta file if it exists, as it contains the indexMap

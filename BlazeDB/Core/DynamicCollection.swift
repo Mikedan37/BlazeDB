@@ -147,12 +147,47 @@ public final class DynamicCollection {
     // Store secondaryIndexDefinitions in memory so saveLayout() can preserve them
     // This prevents signature verification failures when createIndex saves, then persist() saves again
     internal var secondaryIndexDefinitions: [String: [String]] = [:]
+
+    /// Settings stored in the catalog next to the records: schema version, triggers, ordering, search.
+    /// Every catalog save writes them from here. Use `fetchMeta` and `updateMeta` off the queue.
+    internal var metaData: [String: BlazeDocumentField] = [:] {
+        didSet { addFormatVersion() }
+    }
+
+    /// Compatibility contract: every saved catalog names its format version.
+    private func addFormatVersion() {
+        if metaData["formatVersion"] == nil {
+            metaData["formatVersion"] = .string(BlazeDBClient.FormatVersion.current.description)
+        }
+    }
+    internal var fieldTypes: [String: String] = [:]
+
+    private let queueKey = DispatchSpecificKey<Void>()
+
+    /// Runs `body` as a writer. Safe to call from code that is already on `queue`.
+    internal func exclusively<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
+        return try queue.sync(flags: .barrier, execute: body)
+    }
     
     // Track whether layout signature verification succeeded (`internal` for init recovery helper in extension file)
     internal var layoutSignatureVerified: Bool = true
     private var closed: Bool = false
     
-    private func applyLayoutFromStorage(_ layout: StorageLayout) {
+    /// Runs one write operation. When it throws, the pages it logged so far are taken back, or the
+    /// next commit would include them and recovery would find records the caller was told failed.
+    internal func write<T>(_ body: () throws -> T) rethrows -> T {
+        try queue.sync(flags: .barrier) {
+            do {
+                return try body()
+            } catch {
+                store.abortUncommittedWALGroup()
+                throw error
+            }
+        }
+    }
+
+    internal func applyLayoutFromStorage(_ layout: StorageLayout) {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap
         self.nextPageIndex = layout.nextPageIndex
@@ -162,6 +197,9 @@ public final class DynamicCollection {
         self.cachedSearchIndexedFields = layout.searchIndexedFields
         self.encodingFormat = layout.encodingFormat.isEmpty ? "blazeBinary" : layout.encodingFormat
         self.secondaryIndexDefinitions = layout.secondaryIndexDefinitions
+        self.metaData = layout.metaData
+        addFormatVersion()
+        self.fieldTypes = layout.fieldTypes
         BlazeLogger.debug("applyLayoutFromStorage: Loaded indexMap with \(self.indexMap.count) entries")
         rebuildMVCCFromIndexMapIfNeeded()
     }
@@ -178,15 +216,28 @@ public final class DynamicCollection {
         return layout
     }
 
-    /// Layout snapshot from memory. The on-disk catalog holds every record's
-    /// index entry, so insert must not decode it to allocate a page.
+    /// The complete catalog from memory. The one on disk holds every record's index entry, so
+    /// reading it back for each write would cost O(records).
     internal func mutationLayoutFromMemory() -> StorageLayout {
         var layout = StorageLayout(
             indexMap: indexMap,
             nextPageIndex: nextPageIndex,
-            secondaryIndexes: [:],
-            searchIndex: nil,
-            searchIndexedFields: []
+            secondaryIndexes: StorageLayout.fromRuntimeIndexes(secondaryIndexes),
+            searchIndex: cachedSearchIndex,
+            searchIndexedFields: cachedSearchIndexedFields
+        )
+        layout.encodingFormat = encodingFormat
+        layout.secondaryIndexDefinitions = secondaryIndexDefinitions
+        layout.fieldTypes = fieldTypes
+        layout.metaData = metaData
+        layout.deletedPages = cachedDeletedPages
+        return layout
+    }
+
+    /// Only what `allocatePage` and `markPageForReuse` use. Must not be saved.
+    internal func pageAllocationLayout() -> StorageLayout {
+        var layout = StorageLayout(
+            indexMap: [:], nextPageIndex: nextPageIndex, secondaryIndexes: [:], searchIndex: nil, searchIndexedFields: []
         )
         layout.deletedPages = cachedDeletedPages
         return layout
@@ -274,6 +325,7 @@ public final class DynamicCollection {
         self.password = password  // Store password for KDF auto-detection
         self.kdfSalt = kdfSalt ?? Self.defaultSalt
         self.versionManager = VersionManager()  // Initialize MVCC
+        queue.setSpecific(key: queueKey, value: ())
         
         // Per-database record cache (isolated from other databases)
         let acquiredCache = RecordCache.acquire(forDatabase: store.fileURL.path)
@@ -301,7 +353,7 @@ public final class DynamicCollection {
                 // SECURITY: Load layout with HMAC signature verification
                 // If password is provided, try alternative KDF methods if signature verification fails
                 BlazeLogger.debug("Attempting to load secure layout with signature verification...")
-                let layout = try OpenProfileCollector.measure("collection.layout_load_secure") {
+                var layout = try OpenProfileCollector.measure("collection.layout_load_secure") {
                     do {
                         return try StorageLayout.loadSecure(
                             from: metaURL,
@@ -311,13 +363,19 @@ public final class DynamicCollection {
                         )
                     } catch {
                         guard let unsigned = StorageLayout.unsignedLayout(at: metaURL) else { throw error }
-                        let layout = try unsigned.checked(against: store, metaURL: metaURL)
+                        let layout = try store.bringUpToDate(unsigned).checked(against: store, metaURL: metaURL)
                         try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                         return layout
                     }
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
                 layoutSignatureVerified = true
+                let recovered = !store.recoveredCommits.isEmpty
+                if recovered {
+                    layout = try store.bringUpToDate(layout)
+                    // The format migration below reads the catalog from disk. The WAL stays until the end.
+                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                }
                 applyLayoutFromStorage(layout)
                 
                 // Debug: Log loaded indexes
@@ -447,7 +505,8 @@ public final class DynamicCollection {
                                     unreadableRecords += 1
                                     // Fail fast: a poisoned store can make init spend seconds rebuilding indexes
                                     // from unreadable records. Abort rebuild and keep runtime responsive.
-                                    if unreadableRecords >= 1 {
+                                    // After a recovery the saved entries are gone, so a partial index is the best one.
+                                    if !recovered {
                                         abortedRebuild = true
                                         BlazeLogger.warn("⚠️ [INIT] Aborting rebuild for index '\(compoundKey)' after \(unreadableRecords) unreadable records (total records: \(self.indexMap.count))")
                                         break
@@ -471,6 +530,15 @@ public final class DynamicCollection {
                 }
                 }
                 // --- End: Conditional rebuild ---
+                if recovered {
+                    if !cachedSearchIndexedFields.isEmpty {
+                        let search = InvertedIndex()
+                        search.indexRecords(try _fetchAllNoSync(), fields: cachedSearchIndexedFields)
+                        cachedSearchIndex = search
+                    }
+                    try saveLayout()
+                    try store.checkpoint()
+                }
             } catch {
                 BlazeLogger.error("Failed to load layout from disk: \(error.localizedDescription) (type: \(type(of: error)), domain: \((error as NSError).domain), code: \((error as NSError).code))")
                 BlazeLogger.error("Meta file path: \(metaURL.path), exists: \(FileManager.default.fileExists(atPath: metaURL.path))")
@@ -486,6 +554,7 @@ public final class DynamicCollection {
                     throw StorageLayout.missingCatalogError(metaURL: metaURL)
                 }
                 BlazeLogger.info("No layout found. Starting fresh.")
+                addFormatVersion()
                 self.indexMap = [:]
                 self.nextPageIndex = 0
                 self.secondaryIndexes = [:]
@@ -513,6 +582,7 @@ public final class DynamicCollection {
             self.password = password
             self.kdfSalt = kdfSalt ?? Self.defaultSalt
             self.versionManager = VersionManager()  // Initialize MVCC
+            queue.setSpecific(key: queueKey, value: ())
             
             // Per-database record cache (isolated from other databases)
             let acquiredCache = RecordCache.acquire(forDatabase: store.fileURL.path)
@@ -533,6 +603,10 @@ public final class DynamicCollection {
             // so saveLayout() can preserve them (prevents signature verification failures)
             self.secondaryIndexDefinitions = layout.secondaryIndexDefinitions
             self.encodingFormat = layout.encodingFormat.isEmpty ? "blazeBinary" : layout.encodingFormat
+            self.metaData = layout.metaData
+            addFormatVersion()
+            self.fieldTypes = layout.fieldTypes
+            self.cachedDeletedPages = layout.deletedPages
             
             // Cache search index (stored property)
             self.cachedSearchIndex = layout.searchIndex
@@ -764,7 +838,7 @@ public final class DynamicCollection {
         public func insert(_ data: BlazeDataRecord) throws -> UUID {
             // MVCC Path: Use versioned insert with snapshot isolation
             if mvccEnabled {
-                return try queue.sync(flags: .barrier) {
+                return try write {
                     var document = data.storage
                     let id: UUID
                     if let providedID = document["id"]?.uuidValue {
@@ -855,12 +929,7 @@ public final class DynamicCollection {
                     
                     unsavedChanges += 1
                     BlazeLogger.trace("💾 [FLUSH] MVCC: unsavedChanges=\(unsavedChanges) (threshold: \(metadataFlushThreshold))")
-                    if unsavedChanges >= metadataFlushThreshold {
-                        BlazeLogger.debug("💾 [FLUSH] MVCC: Auto-flushing at \(unsavedChanges) unsaved changes")
-                        try saveLayout()
-                        unsavedChanges = 0
-                        BlazeLogger.debug("💾 [FLUSH] MVCC: ✅ Auto-flush complete, unsavedChanges reset to 0")
-                    }
+                    flushCatalogIfDue()
                     
                     return id
                 }
@@ -869,7 +938,7 @@ public final class DynamicCollection {
             // Legacy Path: Original single-version implementation
             let lockRequestMs = Self.writeForensicsEnabled ? Self.monotonicNowMs() : 0.0
             let writeProfile = WriteProfileCollector.isEnabled
-            return try queue.sync(flags: .barrier) {
+            return try write {
                 let forensicsEnabled = Self.writeForensicsEnabled
                 let totalStartMs = Self.monotonicNowMs()
                 let lockWaitMs = forensicsEnabled ? (Self.monotonicNowMs() - lockRequestMs) : 0.0
@@ -938,29 +1007,16 @@ public final class DynamicCollection {
                     encodeMs += Self.monotonicNowMs() - tEncode
                 }
 
-                // Build a lightweight mutable layout snapshot from in-memory state.
-                // This avoids reloading the signed meta file on every insert.
-                var layout: StorageLayout = StorageLayout(
-                    indexMap: indexMap,
-                    nextPageIndex: nextPageIndex,
-                    secondaryIndexes: [:],
-                    searchIndex: nil,
-                    searchIndexedFields: []
-                )
+                var layout = pageAllocationLayout()
                 let mainPageIndex: Int = WriteProfileCollector.measure("transaction.setup") {
-                    layout.deletedPages = cachedDeletedPages
-                    return allocatePage(layout: &layout)
+                    allocatePage(layout: &layout)
                 }
                 
                 // CRITICAL: Check if this page is already in use BEFORE writing
-                let conflictingIDs = indexMap.filter { $0.value.contains(mainPageIndex) && $0.key != id }.keys
-                if !conflictingIDs.isEmpty {
-                    BlazeLogger.error("allocatePage returned page \(mainPageIndex) that is already in use by: \(conflictingIDs.map { $0.uuidString.prefix(8) }.joined(separator: ", "))")
-                    // Remove conflicting entries from indexMap (they're stale)
-                    for conflictingID in conflictingIDs {
-                        BlazeLogger.error("Removing stale indexMap entry for \(conflictingID.uuidString.prefix(8))")
-                        indexMap.removeValue(forKey: conflictingID)
-                    }
+                // Writing it would destroy the record that lives there.
+                guard !indexMap.values.contains(where: { $0.contains(mainPageIndex) }) else {
+                    BlazeLogger.error("allocatePage returned page \(mainPageIndex), which a record already uses")
+                    throw BlazeDBError.pageAllocationConflict(page: mainPageIndex)
                 }
                 // Publish-last commit: buffer pages, one sync, then catalog + metadata.
                 let tPageWrite = forensicsEnabled ? Self.monotonicNowMs() : 0
@@ -1035,12 +1091,8 @@ public final class DynamicCollection {
                     // Update B-tree indexes for range query support
                     btreeIndexManager.indexRecord(id: id, fields: document)
                     
-                    // Save layout with updated deletedPages and nextPageIndex
-                    layout.indexMap = indexMap
-                    layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
-
-                    // Persist per-insert metadata update to preserve crash-prefix durability.
-                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                    // The insert is durable in the WAL. The catalog follows with the next flush, since
+                    // writing it here would cost O(records) per insert.
                     cachedDeletedPages = layout.deletedPages
                 }
                 if forensicsEnabled {
@@ -1054,16 +1106,6 @@ public final class DynamicCollection {
                 clearFetchAllCache()
                 #endif
                 
-                // Batch layout compaction (metadata already saved per insert above)
-                if unsavedChanges >= metadataFlushThreshold {
-                    let tBatchSave = forensicsEnabled ? Self.monotonicNowMs() : 0
-                    try saveLayout()
-                    if forensicsEnabled {
-                        fsyncMs += Self.monotonicNowMs() - tBatchSave
-                    }
-                    unsavedChanges = 0
-                }
-                
                 // NEW: Update search index if enabled
                 #if !BLAZEDB_LINUX_CORE
                 let record = BlazeDataRecord(document)
@@ -1076,6 +1118,13 @@ public final class DynamicCollection {
                 updateVectorIndexOnInsert(record)
                 #endif
 
+                // Last, so that the saved search index includes this record.
+                let tBatchSave = forensicsEnabled ? Self.monotonicNowMs() : 0
+                flushCatalogIfDue()
+                if forensicsEnabled {
+                    fsyncMs += Self.monotonicNowMs() - tBatchSave
+                }
+                
                 if forensicsEnabled {
                     Self.emitInsertTiming(
                         InsertTimingRecord(
@@ -1120,6 +1169,7 @@ public final class DynamicCollection {
             
             // Legacy Path: Original single-version (serial)
             return try queue.sync {
+                try requireOpen()
                 return try _fetchNoSync(id: id)
             }
         }
@@ -1157,11 +1207,6 @@ public final class DynamicCollection {
                 }
             }
 
-            if store.overflowReadDegradedModeEnabled() {
-                // Corruption circuit-breaker: once overflow reads are degraded, avoid disk fetches
-                // for record hydration in this collection. This keeps callers responsive.
-                return nil
-            }
             let maxDecodeAttempts = 3
             var attempt = 0
             var lastError: Error?
@@ -1177,7 +1222,7 @@ public final class DynamicCollection {
                     let data: Data?
                     do {
                         data = try store.readPageWithOverflow(index: firstPageIndex)
-                    } catch let error as CryptoKitError {
+                    } catch let error where error is CryptoKitError || error is BlazeDBError || error is PageStore.IOError {
                         throw error
                     } catch {
                         let errorDesc = error.localizedDescription.lowercased()
@@ -1191,6 +1236,8 @@ public final class DynamicCollection {
                     }
                     
                     guard let data = data, !data.allSatisfy({ $0 == 0 }) else {
+                        // Not found is only true for a page that was emptied.
+                        if data == nil { try store.requireEmptyPage(firstPageIndex) }
                         return nil
                     }
                     
@@ -1239,15 +1286,6 @@ public final class DynamicCollection {
                             }
                         }
 
-                        if store.overflowReadDegradedModeEnabled(),
-                           (message.localizedCaseInsensitiveContains("data too short")
-                            || message.localizedCaseInsensitiveContains("overflow")
-                            || message.localizedCaseInsensitiveContains("invalid blazebinary")) {
-                            // In degraded overflow mode, retries amplify latency without improving outcomes.
-                            // Treat this record as unreadable and continue.
-                            BlazeLogger.warn("⚠️ [FETCH] Skipping decode retries for record \(id.uuidString.prefix(8)) (page \(firstPageIndex)) while overflow degraded mode is active; incidents=\(store.overflowCorruptionIncidentSnapshot())")
-                            return nil
-                        }
                         if message.localizedCaseInsensitiveContains("data too short") ||
                             message.localizedCaseInsensitiveContains("crc") ||
                             message.localizedCaseInsensitiveContains("overflow") {
@@ -1262,7 +1300,7 @@ public final class DynamicCollection {
                         }
                         throw error
                     }
-                } catch let error as CryptoKitError {
+                } catch let error where error is CryptoKitError || error is BlazeDBError || error is PageStore.IOError || error is PageStore.PageError {
                     throw error
                 } catch {
                     lastError = error
@@ -1285,22 +1323,7 @@ public final class DynamicCollection {
         
         public func fetchAll() throws -> [BlazeDataRecord] {
             // MVCC Path: Fetch all visible records at current snapshot
-            if mvccEnabled {
-                let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
-                let records = try tx.readAll()
-                
-                if records.isEmpty && !indexMap.isEmpty {
-                    BlazeLogger.warn("⚠️ [FETCHALL] MVCC returned 0 records while indexMap has \(indexMap.count) entries. Falling back to legacy fetch (indexMap-based).")
-                    #if !BLAZEDB_LINUX_CORE
-                    return try _fetchAllOptimized()
-                    #else
-                    // On Linux, fall back to basic fetchAll
-                    return try fetchAllBasic()
-                    #endif
-                }
-                
-                return records
-            }
+            if let report = try mvccReport() { return try report.readableRecords() }
             
             // OPTIMIZED: Use parallel fetch for massive speedup!
             #if !BLAZEDB_LINUX_CORE
@@ -1314,38 +1337,43 @@ public final class DynamicCollection {
         // Basic fetchAll implementation for Linux (no optimizations)
         #if BLAZEDB_LINUX_CORE
         private func fetchAllBasic() throws -> [BlazeDataRecord] {
-            return try queue.sync {
-                var records: [BlazeDataRecord] = []
-                let indexMapSnapshot = indexMap
-                for id in indexMapSnapshot.keys {
-                    if let record = try? _fetchNoSync(id: id) {
-                        records.append(record)
-                    }
-                }
-                return records
-            }
+            return try queue.sync { try _fetchAllNoSync() }
         }
         #endif
         
-        public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
-            return queue.sync {
-                var records: [BlazeDataRecord] = []
-                // Use snapshot to avoid concurrent modification issues
-                let indexMapSnapshot = indexMap
-                for id in indexMapSnapshot.keys {
-                    guard let record = try? _fetchNoSync(id: id) else { continue }
-                    if let storedProject = record.storage["project"]?.stringValue, storedProject == project {
-                        records.append(record)
-                    }
-                }
-                return records
+        /// Every record the catalog lists: the readable ones, and which ones could not be read.
+        internal func readAll() throws -> RecordReadReport {
+            try mvccReport() ?? queue.sync { try _readAllNoSync() }
+        }
+
+        /// The records visible to a new MVCC snapshot. Nil when MVCC is off or has no versions.
+        internal func mvccReport() throws -> RecordReadReport? {
+            guard mvccEnabled else { return nil }
+            let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
+            let ids = versionManager.getAllVisibleRecordIDs(snapshot: tx.snapshotVersion)
+            if ids.isEmpty, !indexMap.isEmpty {
+                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(indexMap.count) entries. Reading the ones in indexMap.")
+                return nil
             }
+            let report = RecordReadReport(reading: ids, with: tx.read)
+            // A store that vacuum() closed meanwhile says nothing about the records.
+            if !report.isComplete { try store.requireOpen() }
+            return report
+        }
+
+        internal func _readAllNoSync() throws -> RecordReadReport {
+            try requireOpen()
+            return RecordReadReport(reading: Array(indexMap.keys), with: _fetchNoSync)
+        }
+        
+        public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
+            return try queue.sync { try _fetchAllNoSync() }.filter { $0.storage["project"]?.stringValue == project }
         }
         
         public func update(id: UUID, with data: BlazeDataRecord) throws {
             // MVCC Path: Create new version for update
             if mvccEnabled {
-                try queue.sync(flags: .barrier) {
+                try write {
                     // Read current version
                     let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
                     guard let current = try tx.read(recordID: id) else {
@@ -1454,16 +1482,13 @@ public final class DynamicCollection {
                     #endif
                     
                     unsavedChanges += 1
-                    if unsavedChanges >= metadataFlushThreshold {
-                        try saveLayout()
-                        unsavedChanges = 0
-                    }
+                    flushCatalogIfDue()
                 }
                 return
             }
             
             // Legacy Path: Original implementation — barrier on all platforms (insert/delete already do).
-            try queue.sync(flags: .barrier) {
+            try write {
                 try _updateNoSync(id: id, with: data)
             }
         }
@@ -1594,15 +1619,14 @@ public final class DynamicCollection {
                 // Note: We already checked indexMapSnapshot[id] at the start, so we proceed with deletion
                 
                 // Load layout to track deleted pages for reuse
-                var layout = try loadLayoutForMutation()
+                var layout = pageAllocationLayout()
                 
                 // OPTIMIZATION: Batch delete all pages in a single sync block (not barrier)
                 // Since we're already in DynamicCollection's queue.sync, we use regular sync
                 // to allow concurrent reads. Barrier would block everything unnecessarily.
                 // Use public deletePage API (works on both Apple and Linux)
-                // Note: try? is used intentionally to suppress errors - deletion continues on failure
+                try store.deletePages(pageIndices)
                 for pageIndex in pageIndices {
-                    try? store.deletePage(index: pageIndex)
                     markPageForReuse(pageIndex: pageIndex, layout: &layout)
                 }
                 
@@ -1623,11 +1647,7 @@ public final class DynamicCollection {
                 }
                 
                 // Update layout with deleted pages and indexMap
-                layout.indexMap = indexMap
-                layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
-                // `loadLayoutForMutation` reads the last saved high-water mark. An overflow
-                // update can advance `nextPageIndex` in memory without flushing. Publishing
-                // the stale mark hands that live page to the next insert.
+                // Never publish a mark below a live page, or the next insert takes that page.
                 let maxReferencedPage = indexMap.values.lazy.flatMap { $0 }.max() ?? -1
                 layout.nextPageIndex = max(layout.nextPageIndex, nextPageIndex, maxReferencedPage + 1)
                 nextPageIndex = layout.nextPageIndex
@@ -1641,17 +1661,9 @@ public final class DynamicCollection {
                 #endif
                 
                 unsavedChanges += 1
-                // OPTIMIZATION: Only save layout periodically, not on every delete
-                // This significantly improves delete performance for bulk operations
-                if unsavedChanges >= metadataFlushThreshold {
-                    // Save layout with updated deletedPages
-                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    unsavedChanges = 0
-                    // Clear fetchAll cache when we save layout (batch operation)
-                    #if !BLAZEDB_LINUX_CORE
-                    clearFetchAllCache()
-                    #endif
-                }
+                // Only save the catalog periodically: the delete itself is durable in the WAL.
+                cachedDeletedPages = layout.deletedPages
+                flushCatalogIfDue()
                 
                 // OPTIMIZATION: Defer expensive index updates - they can be batched
                 // These are optional and can be done lazily or in batch
@@ -1684,12 +1696,14 @@ public final class DynamicCollection {
         public func delete(id: UUID, record: BlazeDataRecord? = nil) throws {
             // MVCC Path: Mark version as deleted
             if mvccEnabled {
-                try queue.sync(flags: .barrier) {
+                try write {
                     // Get page indices BEFORE removing from indexMap
                     let pageIndices = indexMap[id]
                     
                     let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
                     try tx.delete(recordID: id)
+                    // Without this, recovery finds the record in the WAL and brings it back.
+                    try store.emptyPagesOnRecovery(Array(Set(pageIndices ?? []).union(versionManager.pages(of: id))))
                     try tx.commit()
                     // From here the delete owns every page of every version of this record
                     // (freed below). Dropping the versions keeps version GC from freeing them
@@ -1723,79 +1737,17 @@ public final class DynamicCollection {
                         }
                         BlazeLogger.debug("🗑️ [DELETE] MVCC: Added \(pageIndices.count) pages to pageGC.freePages for reuse")
                         
-                        // Load existing layout to update nextPageIndex (but don't add to deletedPages in MVCC mode)
-                        // Try secure load first, fallback to regular if needed
-                        var layout = try loadLayoutForMutation()
-                        BlazeLogger.debug("🗑️ [DELETE] Loaded layout: nextPageIndex=\(layout.nextPageIndex), deletedPages.count=\(layout.deletedPages.count)")
-                        
-                        // MVCC: Remove pages from layout.deletedPages if they're there (they should be in pageGC now)
-                        // This prevents double-counting in GC stats
-                        let beforeRemove = layout.deletedPages.count
-                        layout.deletedPages = layout.deletedPages.filter { !pageIndices.contains($0) }
-                        let afterRemove = layout.deletedPages.count
-                        if beforeRemove != afterRemove {
-                            BlazeLogger.debug("🗑️ [DELETE] MVCC: Removed \(beforeRemove - afterRemove) pages from layout.deletedPages (now in pageGC)")
-                        }
-                        // Update layout with current state
-                        layout.indexMap = indexMap  // indexMap is already [UUID: [Int]] format
-                        // CRITICAL: Set nextPageIndex correctly based on maxUsedPage
-                        // Use max() to preserve nextPageIndex when reusing pages or when all records are deleted
-                        // - If we have records: nextPageIndex = max(current, maxUsedPage + 1)
-                        // - If we delete all records: preserve nextPageIndex (don't reset to 0)
-                        let maxUsedPage = indexMap.values.flatMap { $0 }.max() ?? -1
-                        let nextPageIndexBefore = layout.nextPageIndex
-                        if maxUsedPage >= 0 {
-                            // We have records - set nextPageIndex to max(current, maxUsedPage + 1)
-                            // This preserves nextPageIndex when it's already higher (e.g., when reusing pages)
-                            let calculatedNextPageIndex = maxUsedPage + 1
-                            layout.nextPageIndex = max(layout.nextPageIndex, calculatedNextPageIndex)
-                            BlazeLogger.trace("🗑️ [DELETE] MVCC: nextPageIndex check - before: \(nextPageIndexBefore), maxUsedPage: \(maxUsedPage), calculated: \(calculatedNextPageIndex), final: \(layout.nextPageIndex), deletedPages.count: \(layout.deletedPages.count)")
-                        } else {
-                            // No records - preserve nextPageIndex (don't reset to 0)
-                            // This ensures we don't lose track of pages that were allocated
-                            // layout.nextPageIndex is already correct, don't change it
-                            BlazeLogger.trace("🗑️ [DELETE] MVCC: All records deleted - preserving nextPageIndex at \(layout.nextPageIndex), deletedPages.count: \(layout.deletedPages.count)")
-                        }
-                        if nextPageIndexBefore != layout.nextPageIndex {
-                            BlazeLogger.debug("🗑️ [DELETE] MVCC: ⚠️ Updated nextPageIndex from \(nextPageIndexBefore) to \(layout.nextPageIndex)")
-                        } else {
-                            BlazeLogger.trace("🗑️ [DELETE] MVCC: ✅ Preserved nextPageIndex at \(layout.nextPageIndex)")
-                        }
-                        // Update in-memory nextPageIndex to reflect the saved value
-                        self.nextPageIndex = layout.nextPageIndex
-                        // CRITICAL: Filter out any pages from deletedPages that are still in indexMap
-                        // This prevents deletedPages from containing pages that are actually in use
-                        let deletedPagesBeforeFilter = layout.deletedPages.count
-                        layout.deletedPages = layout.deletedPages.filter { pageIndex in
-                            !indexMap.values.contains { pageIndices in
-                                pageIndices.contains(pageIndex)
-                            }
-                        }
-                        let deletedPagesAfterFilter = layout.deletedPages.count
-                        if deletedPagesBeforeFilter != deletedPagesAfterFilter {
-                            BlazeLogger.warn("💾 [DELETE] Filtered out \(deletedPagesBeforeFilter - deletedPagesAfterFilter) pages from deletedPages that are still in use")
-                        }
-                        BlazeLogger.debug("💾 [DELETE] Saving layout with \(layout.deletedPages.count) deleted pages, nextPageIndex=\(layout.nextPageIndex) (maxUsedPage=\(maxUsedPage))")
-                        // Save using secure method if password is available
-                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                        BlazeLogger.debug("💾 [DELETE] ✅ Layout saved with \(layout.deletedPages.count) deleted pages, nextPageIndex=\(layout.nextPageIndex)")
-                        // Layout already saved above, so we don't need to save again
-                        // But we still track unsavedChanges for other metadata updates
-                        unsavedChanges = 0  // Reset since we just saved
-                    } else {
-                        BlazeLogger.debug("🗑️ [DELETE] No page indices to track (pageIndices=\(pageIndices?.description ?? "nil"))")
-                        // No pages to track, but still increment unsavedChanges
-                        unsavedChanges += 1
+                        // They belong to pageGC now, not to the free list in the catalog.
+                        cachedDeletedPages.removeAll { pageIndices.contains($0) }
                     }
+
+                    // The WAL already makes the delete durable, so the catalog can wait.
+                    unsavedChanges += 1
                     
                     // Invalidate cache (record was deleted)
                     recordCache.remove(id: id)
                     
-                    // Only call saveLayout() if we haven't already saved and threshold is reached
-                    if pageIndices == nil && unsavedChanges >= metadataFlushThreshold {
-                        try saveLayout()
-                        unsavedChanges = 0
-                    }
+                    flushCatalogIfDue()
                 }
                 return
             }
@@ -1803,7 +1755,7 @@ public final class DynamicCollection {
             // Legacy Path: Original implementation
             // OPTIMIZATION: Pass record to avoid double-fetch
             // Legacy delete mutates shared indexes/layout state and must be serialized as a writer.
-            try queue.sync(flags: .barrier) {
+            try write {
                 try _deleteNoSync(id: id, record: record)
             }
         }
@@ -1895,18 +1847,18 @@ public final class DynamicCollection {
                     BlazeLogger.error("💾 [PERSIST] \(reason)")
                     throw BlazeDBError.permissionDenied(operation: "persist", path: nil)
                 }
-                // Flush WAL commits, then checkpoint so the main .blazedb reflects durable pages.
                 try store.synchronize()
-                try store.checkpoint()
-                
+
                 // Clear fetchAll cache to ensure fresh reads after persist
                 #if !BLAZEDB_LINUX_CORE
                 clearFetchAllCache()
                 #endif
                 
-                // Then save the metadata
+                // Save the catalog before the checkpoint clears the WAL. Until then the WAL is
+                // what recovery uses to find changes the catalog does not list yet.
                 try saveLayout()
                 unsavedChanges = 0
+                try store.checkpoint()
             }
         }
 
@@ -1923,11 +1875,18 @@ public final class DynamicCollection {
                     } catch { flushError = error }  // release first, surface after
                 }
 
-                store.close()
+                store.close(keepingWAL: flushError != nil)
                 RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
                 password = nil
                 closed = true
                 if let flushError { throw flushError }
+            }
+        }
+
+        /// A closed store is not an unreadable record.
+        internal func requireOpen() throws {
+            guard !closed else {
+                throw BlazeDBError.transactionFailed("The database was closed or replaced by vacuum() during this read")
             }
         }
 
@@ -1938,90 +1897,37 @@ public final class DynamicCollection {
             closed = true
         }
         
+        /// Saves the catalog after every `metadataFlushThreshold` changes, and then empties a WAL that
+        /// has grown large. That bounds the memory its pages take and the work of the next recovery.
+        private func flushCatalogIfDue() {
+            // Without this WAL there is nothing to bring an older catalog up to date from.
+            guard unsavedChanges >= metadataFlushThreshold || store.wal == nil else { return }
+            saveCatalogAfterDurableWrite()
+        }
+
+        /// For writes that are already committed to the WAL. They took effect whether or not the
+        /// catalog can be saved now, so a failure here must not be reported as theirs.
+        internal func saveCatalogAfterDurableWrite() {
+            do {
+                try saveLayout()
+                unsavedChanges = 0
+                if (store.walStats()?.logFileSize ?? 0) > 4 << 20 {
+                    try store.checkpoint()
+                }
+            } catch {
+                // On iOS the catalog cannot be written while the device is locked. The next change tries again.
+                unsavedChanges = max(unsavedChanges, metadataFlushThreshold)
+                BlazeLogger.warn("Could not save the catalog, will retry: \(error)")
+            }
+        }
+
         internal func saveLayout() throws {
             guard layoutSignatureVerified else {
                 let reason = "Cannot save layout because signature verification failed. Open database with correct password."
                 BlazeLogger.error("💾 [SAVELAYOUT] \(reason)")
                 throw BlazeDBError.permissionDenied(operation: "saveLayout", path: nil)
             }
-            // Convert secondaryIndexes once
-            // CRITICAL: Sort UUID arrays to ensure deterministic encoding for signature verification
-            // Even though StorageLayout.encode(to:) also sorts them, sorting here ensures consistency
-            let convertedSecondaryIndexes = secondaryIndexes.mapValues { inner in
-                inner.mapValues { Array($0).sorted(by: { $0.uuidString < $1.uuidString }) }
-            }
-            
-            // Use indexMap directly (StorageLayout now supports [UUID: [Int]])
-            // No conversion needed - StorageLayout.indexMap is already [UUID: [Int]]
-            
-            // CRITICAL: Preserve deletedPages and metaData from existing layout on disk
-            // This ensures deleted pages are tracked for garbage collection
-            // and metadata (like ordering settings) is preserved
-            var existingMetaData: [String: BlazeDocumentField] = [:]
-            if FileManager.default.fileExists(atPath: metaURL.path) {
-                // Try secure load first, fallback to regular if needed
-                // CRITICAL: Log errors instead of silently suppressing them
-                // Silent failures could hide corruption or I/O issues
-                do {
-                    let existingLayout = try StorageLayout.loadSecure(
-                        from: metaURL,
-                        signingKey: encryptionKey,
-                        password: password,
-                        salt: kdfSalt
-                    )
-                    existingMetaData = existingLayout.metaData
-                } catch {
-                    if BlazeDBForensics.enabled {
-                        throw error
-                    }
-                    // Log error but try fallback
-                    BlazeLogger.warn("⚠️ Failed to load secure layout in saveLayout(), trying regular load: \(error)")
-                    do {
-                        let existingLayout = try StorageLayout.load(from: metaURL)
-                        existingMetaData = existingLayout.metaData
-                    } catch {
-                        // Log fallback failure but continue - might be a new database
-                        BlazeLogger.warn("⚠️ Failed to load regular layout in saveLayout(): \(error)")
-                    }
-                }
-            }
-            
-            // Build layout from current in-memory state (not from disk)
-            // Use in-memory encodingFormat to avoid loading from disk during concurrent operations
-            // This ensures signature verification will pass when reopening
-            var layout = StorageLayout(
-                indexMap: indexMap,  // StorageLayout now expects [UUID: [Int]]
-                nextPageIndex: nextPageIndex,
-                secondaryIndexes: convertedSecondaryIndexes,
-                searchIndex: cachedSearchIndex,
-                searchIndexedFields: cachedSearchIndexedFields
-            )
-            
-            // Set metadata fields (use in-memory encodingFormat, not from disk)
-            layout.encodingFormat = encodingFormat
-            #if !BLAZEDB_LINUX_CORE
-            // These properties are added by extensions in gated files (StorageLayout+Extensions)
-            // Access them only when extensions are available
-            // For now, skip - extensions handle persistence
-            #endif
-            
-            // CRITICAL: Preserve secondaryIndexDefinitions from in-memory state
-            // This ensures signature verification passes when createIndex saves, then persist() saves again
-            layout.secondaryIndexDefinitions = secondaryIndexDefinitions
-            
-            // `cachedDeletedPages` tracks the current in-memory free-list across unsaved writes.
-            // Using the on-disk list here drops freshly deleted pages on persist(), which breaks
-            // page reuse and causes file growth after delete/insert churn.
-            layout.deletedPages = cachedDeletedPages
-            
-            // CRITICAL: Preserve metaData from existing layout (e.g., ordering settings)
-            // This ensures metadata set via updateMeta() is not lost when saveLayout() is called
-            layout.metaData = existingMetaData
-
-            // Compatibility contract: always persist an explicit on-disk format version.
-            if layout.metaData["formatVersion"] == nil {
-                layout.metaData["formatVersion"] = .string(BlazeDBClient.FormatVersion.current.description)
-            }
+            var layout = mutationLayoutFromMemory()
             
             // CRITICAL: Ensure nextPageIndex is at least as large as the highest deleted page
             // This ensures nextPageIndex reflects the highest page ever allocated
@@ -2035,20 +1941,15 @@ public final class DynamicCollection {
                 self.nextPageIndex = layout.nextPageIndex
             }
             
-            // Update with full overflow chain info (not just first page)
-            layout.indexMap = indexMap
-            
             // Log state before saving for debugging
-            BlazeLogger.debug("💾 [SAVELAYOUT] Saving layout: indexMap.count=\(indexMap.count), nextPageIndex=\(nextPageIndex), secondaryIndexes.count=\(convertedSecondaryIndexes.count), deletedPages.count=\(layout.deletedPages.count)")
+            BlazeLogger.debug("💾 [SAVELAYOUT] Saving layout: indexMap.count=\(indexMap.count), nextPageIndex=\(nextPageIndex), secondaryIndexes.count=\(secondaryIndexes.count), deletedPages.count=\(layout.deletedPages.count)")
             
             do {
                 // SECURITY: Save with HMAC signature for tamper detection
+                // The catalog must never list pages that are not durable yet.
+                try store.synchronize()
                 try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                 cachedDeletedPages = layout.deletedPages
-                
-                // OPTIMIZATION: Sync store to flush any unsynchronized deletes/writes
-                // This ensures data is persisted when layout is saved
-                try store.synchronize()
                 
                 BlazeLogger.debug("💾 [SAVELAYOUT] ✅ Layout saved successfully")
             } catch {
@@ -2268,7 +2169,7 @@ public final class DynamicCollection {
                 let newPageIndices: [Int]
                 
                 do {
-                    newPageIndices = try store.writePageWithOverflow(
+                    newPageIndices = try store.writePageWithOverflowUnsynchronized(
                         index: firstPageIndex,
                         plaintext: encoded,
                         allocatePage: { [weak self] in
@@ -2279,6 +2180,8 @@ public final class DynamicCollection {
                             return pageIndex
                         }
                     )
+                    // Commits the main page and its overflow pages together.
+                    try store.synchronize()
                 } catch {
                     // CRITICAL: Rollback nextPageIndex if write failed
                     // This prevents nextPageIndex from being ahead of actual disk state
@@ -2293,24 +2196,7 @@ public final class DynamicCollection {
                 // Update indexMap with new page indices (now pointing to the freshly written record)
                 indexMap[id] = newPageIndices
 
-                // Overflow pages are already on the main file. The catalog high-water
-                // mark is otherwise deferred until 100 updates. A crash in that window
-                // leaves nextPageIndex on a live overflow page, and the next insert
-                // overwrites it because that page is not in the persisted indexMap.
-                if allocatedPageCount > 0 {
-                    try saveLayout()
-                    unsavedChanges = 0
-                } else {
-                    unsavedChanges += 1
-                    if unsavedChanges >= metadataFlushThreshold {
-                        try saveLayout()
-                        unsavedChanges = 0
-                    }
-                }
                 
-                // CRITICAL: Invalidate cache AFTER saveLayout() succeeds
-                // This ensures cache is only cleared if the operation is fully persisted
-                // If saveLayout() fails, cache remains valid and operation will rollback
                 recordCache.remove(id: id)
                 #if !BLAZEDB_LINUX_CORE
                 clearFetchAllCache()
@@ -2329,18 +2215,18 @@ public final class DynamicCollection {
                 // Clean up old overflow pages ONLY AFTER the new record is safely written.
                 // Skip the first page index because it has already been overwritten with the new record data.
                 if oldPageIndices.count > 1 {
-                    let overflowPagesToDelete = Set(oldPageIndices.dropFirst())
-                    for pageIdx in overflowPagesToDelete {
-                        do {
-                            try store.deletePage(index: pageIdx)
-                        } catch {
-                            // Log warning but don't fail the update - overflow pages can be cleaned up later
-                            BlazeLogger.warn("⚠️ Failed to delete overflow page \(pageIdx) during update: \(error). Page will be cleaned up by GC.")
-                        }
+                    do {
+                        try store.deletePages(Array(Set(oldPageIndices.dropFirst())))
+                    } catch {
+                        // The update itself is durable. These pages stay unused until VACUUM.
+                        BlazeLogger.warn("⚠️ Failed to delete old overflow pages during update: \(error)")
                     }
                 }
                 
-                // Success - index changes are persisted
+                // Last, so that the saved search index includes this change. After a crash, open takes
+                // the new pages and the next free page from the WAL.
+                unsavedChanges += 1
+                flushCatalogIfDue()
             } catch {
                 // 🔒 Restore index state on failure
                 // CRITICAL: Restore both secondaryIndexes AND indexMap if saveLayout() failed
@@ -2542,14 +2428,12 @@ public final class DynamicCollection {
         /// - Parameter ids: Array of UUIDs to fetch
         /// - Returns: Dictionary mapping UUID to record (nil for missing records)
         public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord] {
-            return queue.sync {
-                var results: [UUID: BlazeDataRecord] = [:]
-                for id in ids {
-                    if let record = try? _fetchNoSync(id: id) {
-                        results[id] = record
-                    }
-                }
-                return results
+            let records = try queue.sync {
+                try requireOpen()
+                return try RecordReadReport(reading: Set(ids).filter { indexMap[$0] != nil }, with: _fetchNoSync).readableRecords()
+            }
+            return records.reduce(into: [:]) { results, record in
+                if let id = record.storage["id"]?.uuidValue { results[id] = record }
             }
         }
         
@@ -2701,14 +2585,7 @@ public final class DynamicCollection {
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
         internal func _fetchAllNoSync() throws -> [BlazeDataRecord] {
-            var records: [BlazeDataRecord] = []
-            let ids = Array(indexMap.keys)
-            for id in ids {
-                if let record = try? _fetchNoSync(id: id) {
-                    records.append(record)
-                }
-            }
-            return records
+            try _readAllNoSync().readableRecords()
         }
         
         // MARK: - Query Builder

@@ -16,6 +16,7 @@ final class LifecycleConcurrencyTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
         dbURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("LifeConc-\(UUID().uuidString).blazedb")
         db = try! BlazeDBClient(
@@ -40,6 +41,7 @@ final class LifecycleConcurrencyTests: XCTestCase {
         }
         db = nil
         dbURL = nil
+        KeyManager.setTestPBKDF2IterationsOverride(nil)
         super.tearDown()
     }
 
@@ -86,6 +88,66 @@ final class LifecycleConcurrencyTests: XCTestCase {
         XCTAssertEqual(group.wait(timeout: .now() + 60), .success)
         _ = try client.insert(BlazeDataRecord(["id": .uuid(UUID()), "n": .int(9999)]))
         XCTAssertGreaterThan(try client.fetchAll().count, 0)
+    }
+
+    /// A read that overlaps vacuum() sees every record.
+    func testReadsDuringVacuumSeeEveryRecord() throws {
+        // Large records, so that they are not all served from the page cache.
+        let ids = try db.insertMany((0..<40).map { BlazeDataRecord(["n": .int($0), "body": .string(String(repeating: "x", count: 9_000))]) })
+        let client = db!
+        let group = DispatchGroup()
+        let lock = NSLock()
+        nonisolated(unsafe) var problems: [String: Int] = [:]
+        nonisolated(unsafe) var vacuuming = true
+        @Sendable func check(_ label: String, _ read: () throws -> Bool) {
+            var problem: String?
+            do { if try !read() { problem = "\(label): incomplete" } } catch { problem = "\(label): \(error)" }
+            guard let problem else { return }
+            lock.withLock { problems[problem, default: 0] += 1 }
+        }
+        for _ in 0..<4 {
+            DispatchQueue.global().async(group: group) {
+                while lock.withLock({ vacuuming }) {
+                    check("fetchAll") { try client.fetchAll().count == ids.count }
+                    check("fetch") { try client.fetch(id: ids[7]) != nil }
+                }
+            }
+        }
+        for _ in 0..<15 { try client.vacuum() }
+        lock.withLock { vacuuming = false }
+        XCTAssertEqual(group.wait(timeout: .now() + 60), .success)
+        XCTAssertEqual(problems, [:])
+    }
+
+    /// vacuum() closes the old file, and the system gives its descriptor number to the new one.
+    /// A read that still holds the old collection must not read the new file with the old catalog.
+    func testReplacedCollectionRefusesReads() throws {
+        for mvcc in [false, true] {
+            db.setMVCCEnabled(mvcc)
+            let ids = try db.insertMany((0..<20).map { BlazeDataRecord(["n": .int($0)]) })
+            let replaced = db.collection
+            try db.vacuum()
+            replaced.store.pageCache.clear()
+            replaced.recordCache.clear()
+            #if !BLAZEDB_LINUX_CORE
+            replaced.clearFetchAllCache()
+            #endif
+            XCTAssertThrowsError(try replaced.fetch(id: ids[7]))
+            XCTAssertThrowsError(try replaced.fetchAll())
+            XCTAssertThrowsError(try replaced.fetchBatch(ids: ids))
+            XCTAssertEqual(try db.fetchBatch(ids: ids).count, ids.count)
+            XCTAssertEqual(db.isMVCCEnabled(), mvcc, "vacuum() must keep the mode (#456)")
+        }
+    }
+
+    func testFailedVacuumKeepsRecordsAndMode() throws {
+        db.setMVCCEnabled(true)
+        let ids = try db.insertMany((0..<20).map { BlazeDataRecord(["n": .int($0)]) })
+        setenv("BLAZEDB_SIMULATE_VACUUM_RENAME_FAILURE", "1", 1)
+        defer { unsetenv("BLAZEDB_SIMULATE_VACUUM_RENAME_FAILURE") }
+        XCTAssertThrowsError(try db.vacuum())
+        XCTAssertTrue(db.isMVCCEnabled())
+        XCTAssertEqual(try db.fetchAll().count, ids.count)
     }
 
     /// #296: close concurrent with writers must not trap; post-close ops fail cleanly.

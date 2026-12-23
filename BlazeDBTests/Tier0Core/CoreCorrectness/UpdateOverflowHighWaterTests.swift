@@ -3,7 +3,7 @@ import XCTest
 @testable import BlazeDBCore
 
 /// Growing a record onto a new overflow page writes that page before `update` returns,
-/// but used to leave `nextPageIndex` unpublished until the 100-op catalog flush.
+/// but used to leave `nextPageIndex` unpublished until the 100-op catalog flush. Open now takes both from the WAL.
 /// Reopening from that image and inserting again allocated the live overflow page.
 final class UpdateOverflowHighWaterTests: XCTestCase {
     private let password = "UpdateOverflowHighWater-2026!"
@@ -63,7 +63,7 @@ final class UpdateOverflowHighWaterTests: XCTestCase {
         let fileManager = FileManager.default
         let sourceBase = source.deletingPathExtension()
         let destinationBase = destination.deletingPathExtension()
-        for ext in ["blazedb", "meta", "salt"] {
+        for ext in ["blazedb", "meta", "wal", "salt"] {
             let from = sourceBase.appendingPathExtension(ext)
             guard fileManager.fileExists(atPath: from.path) else { continue }
             try fileManager.copyItem(at: from, to: destinationBase.appendingPathExtension(ext))

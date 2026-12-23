@@ -108,7 +108,7 @@ public final class BlazeDBManager {
         let key = try Self.keyFromPassword(password, salt: kdfSalt)
         let metaURL = fileURL.deletingPathExtension().appendingPathExtension("meta")
         try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
-        let store = try PageStore(fileURL: fileURL, key: key)
+        let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
         try Self.rejectUnauthenticatedTransactionLogIfPresent(fileURL: fileURL)
         
         // CRITICAL: Pass password to DynamicCollection so migration can access password-protected layouts
@@ -272,7 +272,7 @@ public final class BlazeDBManager {
         let kdfSalt = try Self.loadOrCreateKDFSalt(for: fileURL)
         let key = try Self.keyFromPassword(password ?? "", salt: kdfSalt)
         try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
-        let store = try PageStore(fileURL: fileURL, key: key)
+        let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
         try Self.rejectUnauthenticatedTransactionLogIfPresent(fileURL: fileURL)
         
         // CRITICAL: Pass password to DynamicCollection so migration can access password-protected layouts
