@@ -251,20 +251,26 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
     func testLastErrorReportsInvalidArguments() throws {
         let path = try makeClosedDatabase().path
         let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let missingParent = directory.path + "/missing/app.blazedb"
+        let dotDotPath = directory.path + "/../\(directory.lastPathComponent)/app.blazedb"
+        let password = "DemoPass123!"
+        BlazeDBClient.clearSessionKeys() // with a session, a weak password is only a wrong one
 
-        assertOpenFails(nil, code: 4, "NULL path")
-        assertOpenFails("", code: 4, "empty path")
-        assertOpenFails(path, password: nil, code: 4, "NULL password")
-        assertOpenFails(path, password: "", code: 4, "empty password")
-        assertOpenFails(directory.path + "/missing/app.blazedb", code: 4, "missing parent directory")
-        assertOpenFails(
-            directory.path + "/../\(directory.lastPathComponent)/app.blazedb",
-            code: 4,
-            "absolute path with '..' to an existing database"
-        )
+        // Every code is 4, so no two neighbours share a mention: an open that records nothing must fail its row.
+        let cases: [(cause: String, path: String?, password: String?, mention: String)] = [
+            ("NULL path", nil, password, "path is NULL"),
+            ("NULL password", path, nil, "password is NULL"),
+            ("empty path", "", password, "path is NULL"),
+            ("empty password", path, "", "password is NULL"),
+            ("missing parent directory", missingParent, password, "Parent directory does not exist"),
+            ("absolute path with '..' to an existing database", dotDotPath, password, "path traversal"),
+            ("weak password", path, "short1", "Password rejected")
+        ]
 
-        BlazeDBClient.clearSessionKeys()
-        assertOpenFails(path, password: "short1", code: 4, "weak password")
+        for (cause, path, password, mention) in cases {
+            let message = assertOpenFails(path, password: password, code: 4, cause)
+            XCTAssertTrue(message.contains(mention), "\(cause): \(message)")
+        }
     }
 
     func testOnlyOpenChangesTheLastError() throws {
