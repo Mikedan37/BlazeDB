@@ -11,7 +11,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Changed
 
-- **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. An unsigned catalog, as 1.0 wrote, is accepted once its entries were checked against the encrypted records, and then signed.
+- **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. To start over with an empty database, delete all of its files, not only the `.blazedb` file. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. An unsigned catalog, as 1.0 wrote, is accepted once its entries were checked against the encrypted records, and then signed.
 - `restore(from:)` checks the backup first and puts the current database back if anything fails or the process dies.
 - `vacuum() async` uses the crash-safe implementation. Both forms stop when a record cannot be read, instead of dropping it.
 - With MVCC enabled (experimental), `update(id:with:)` now replaces the record, as it always has with MVCC off: fields not in the new record are dropped, and `updatedAt` is set. It used to merge the new fields into the old record. If you do not send them, `createdAt`, `project` and `isDeleted` are now dropped too, the same as with MVCC off. For a partial update use `updateFields(id:fields:)`: if you enabled MVCC and pass partial records to `update` or `upsert`, switch to it.
@@ -43,7 +43,9 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
 - `fetchAll`, `fetchBatch` and `fetch(id:)` throw `BlazeDBError.permissionDenied` when the file cannot be read right now, for example on a locked iPhone. They could return an empty result or "not found", and large records stayed "not found" after the device was unlocked.
 - `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
-- A read that overlaps `vacuum()` waits for the compacted file. It could use the old catalog on the new file, and return too few records or report corruption in a healthy database.
+- `fetch`, `fetchAll`, `update` and `delete` that overlap `vacuum()` wait for the compacted file. They could use the old catalog on the new file, and return too few records or report corruption in a healthy database. A query built before `vacuum()` and run after it throws; build it again.
+- `vacuum()` puts the database back when it cannot rename the old files. The client stayed unusable, and the next open could find no data file.
+- `beginTransaction()` that throws no longer leaves a backup behind that the next open would restore, dropping every write made since.
 - `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
 
 ## [2.8.2] - 2026-08-31

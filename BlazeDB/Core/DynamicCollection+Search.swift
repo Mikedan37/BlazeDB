@@ -166,6 +166,7 @@ extension DynamicCollection {
     /// - Throws: If search fails
     public func searchOptimized(query: String, in fields: [String], config: SearchConfig? = nil) throws -> [FullTextSearchResult] {
         return try queue.sync {
+            try requireOpen()
             var effectiveFields = fields
             if effectiveFields.isEmpty {
                 effectiveFields = cachedSearchIndexedFields
@@ -213,8 +214,10 @@ extension DynamicCollection {
             
             // Fetch only matching records
             var results: [FullTextSearchResult] = []
-            for (id, score) in scoredIDs {
-                if let record = try? _fetchNoSync(id: id) {
+            let scores = Dictionary(scoredIDs.map { ($0.0, $0.1) }, uniquingKeysWith: { first, _ in first })
+            let listed = scoredIDs.map { $0.0 }.filter { indexMap[$0] != nil }
+            for record in try RecordReadReport(reading: listed, with: _fetchNoSync).readableRecords() {
+                if let id = record.storage["id"]?.uuidValue, let score = scores[id] {
                     // Extract actual matches for display
                     var matches: [String: [String]] = [:]
                     for field in effectiveFields {

@@ -724,7 +724,7 @@ extension PageStore {
                     guard let overflowData = try _readOverflowPage(index: currentIndex) else {
                         // Overflow page missing - check if this is the first page in the chain
                         // If it is, it might be a false positive (data that looks like an overflow pointer)
-                        if chainLength == 1 && initialOverflowIndex > 0 {
+                        if chainLength == 1 && initialOverflowIndex > 0 && usingLegacyOverflowReference {
                             // This is the first overflow page and it doesn't exist
                             // Likely a false positive - the last 4 bytes of main page were just data
                             BlazeLogger.warn("📖 [readPageWithOverflow] ⚠️ First overflow page \(currentIndex) missing - likely false positive overflow pointer. Treating as no overflow.")
