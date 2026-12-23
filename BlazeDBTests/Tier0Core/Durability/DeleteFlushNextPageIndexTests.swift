@@ -41,6 +41,11 @@ final class DeleteFlushNextPageIndexTests: XCTestCase {
         var updated = try XCTUnwrap(db.fetch(id: survivor))
         updated.storage["note"] = .string(note)
         try db.update(id: survivor, with: updated)
+        // An overflow update may save the catalog at once (#586). One small update then leaves
+        // the single pending change this test needs for the 99th delete to flush.
+        if db.collection.unsavedChanges == 0 {
+            try db.update(id: ids[1], with: BlazeDataRecord(["n": .int(1)]))
+        }
         XCTAssertEqual(db.collection.unsavedChanges, 1)
         let overflowPages = try XCTUnwrap(db.collection.indexMap[survivor])
         XCTAssertGreaterThan(overflowPages.count, 1, "the updated record must spill onto another page")
