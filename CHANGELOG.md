@@ -49,6 +49,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `vacuum()` puts the database back when it cannot rename the old files. The client stayed unusable, and the next open could find no data file.
 - Opening a database that is already open, while the first client is in a transaction, `vacuum()` or `restore(from:)`, now throws like at any other time, after waiting up to 5 seconds for files that are being replaced. Two opens at once after a crash can no longer delete the database. It used to restore the backup over the files in use, and the transaction was lost although its commit reported success ([#615](https://github.com/Mikedan37/BlazeDB/issues/615)).
 - A finished transaction, rollback or restore is no longer undone by the next open when its backup could not be removed ([#277](https://github.com/Mikedan37/BlazeDB/issues/277)). Every write made after it was lost too.
+- When `rollbackToSavepoint` fails halfway, the client refuses further work and the next open restores the state from before the transaction. A commit or rollback after such a failure reported success and deleted the only good copy.
 - `beginTransaction()` that throws no longer leaves a backup behind that the next open would restore, dropping every write made since.
 - `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
 

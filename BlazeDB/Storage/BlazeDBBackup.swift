@@ -243,8 +243,8 @@ extension BlazeDBClient {
         try persist()
         try createDurableTransactionBackups()
         // The database has no owner while its files are replaced, so keep other opens out.
-        let folderLock = try FolderLock(for: fileURL, operation: "restore")
-        defer { folderLock.release() }
+        let swapLock = try FileSwapLock(for: fileURL, operation: "restore")
+        defer { swapLock.release() }
         try writeDurableTransactionState(phase: "open")
         do {
             try collection.close()

@@ -425,9 +425,13 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
 
-    private static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
+    internal static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
         let saltURL = kdfSaltURL(for: fileURL)
         let fm = FileManager.default
+        // Of two first opens at once, the second must use the salt of the first.
+        let swapLock = fm.fileExists(atPath: saltURL.path)
+            ? nil : try FileSwapLock(locking: fileURL.deletingLastPathComponent(), for: fileURL, operation: "open database")
+        defer { swapLock?.release() }
 
         let saltFileExists = fm.fileExists(atPath: saltURL.path)
         if saltFileExists {
@@ -595,8 +599,8 @@ public final class BlazeDBClient: @unchecked Sendable {
             kdfSalt: kdfSalt
         )
         // Nobody may replace the files between here and the lock that PageStore takes.
-        let folderLock = try FolderLock(for: fileURL, operation: "open database")
-        defer { folderLock.release() }
+        let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
+        defer { swapLock.release() }
 
         // Crash-safe transaction recovery must happen before PageStore opens the files.
         let startupBase = fileURL.deletingPathExtension().lastPathComponent
@@ -677,7 +681,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             let store = try OpenProfileCollector.measure("open.page_store_init") {
                 try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
-            folderLock.release()
+            swapLock.release()
             BlazeLogger.debug("PageStore created")
             
             // Check again after PageStore init

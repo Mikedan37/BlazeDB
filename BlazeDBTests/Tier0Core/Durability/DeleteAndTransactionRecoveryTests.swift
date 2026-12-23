@@ -17,7 +17,7 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
     }
 
     override func tearDown() {
-        FolderLock.timeout = 5
+        FileSwapLock.timeout = 5
         BlazeDBClient.clearCachedKey()
         try? FileManager.default.removeItem(at: tempDir)
         KeyManager.setTestPBKDF2IterationsOverride(nil)
@@ -69,7 +69,7 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
         let db = try open()
         let ids = Set(try (0..<20).map { try db.insert(record($0)) })
         var opened: Error?
-        FolderLock.timeout = 0.05
+        FileSwapLock.timeout = 0.05
         db.vacuumSwapHookForTests = { do { try self.open().close() } catch { opened = error } }
         try db.vacuum()
         guard case BlazeDBError.concurrentProcessAccessNotSupported? = opened else { return XCTFail("\(String(describing: opened))") }
@@ -85,7 +85,7 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
     }
 
     /// Everything that replaces the files waits for its turn, and leaves the database usable if it has to give up.
-    func testReplacingFilesWaitsForTheFolder() throws {
+    func testReplacingFilesWaitsForItsTurn() throws {
         let db = try open()
         let first = try db.insert(record(1, size: 9_000))
         let backup = tempDir.appendingPathComponent("elsewhere/b.blazedb")
@@ -93,11 +93,15 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
         _ = try db.backup(to: backup) as BackupStats
         let second = try db.insert(record(2))
 
-        FolderLock.timeout = 0.05
-        let busy = try FolderLock(for: url, operation: "test")
+        FileSwapLock.timeout = 0.05
+        let busy = try FileSwapLock(for: url, operation: "test")
         XCTAssertThrowsError(try db.vacuum())
         XCTAssertThrowsError(try db.restore(from: backup) as Void)
         XCTAssertThrowsError(try open())
+        XCTAssertThrowsError(try BlazeDBManager.shared.mountDatabase(named: "busy", fileURL: url, password: password))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).filter { $0.contains("vacuum") }, [])
+        // Another database in the same folder is not affected.
+        try BlazeDBClient(name: "other", fileURL: tempDir.appendingPathComponent("other.blazedb"), password: password).close()
         XCTAssertEqual(try ids(db), [first, second])
         let third = try db.insert(record(3))
         busy.release()
@@ -141,6 +145,39 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
                 XCTAssertEqual(try opened.first.map(ids), before)
                 try opened.forEach { try $0.close() }
             }
+        }
+    }
+
+    /// The data file of the savepoint cannot be put in place. Nothing may be taken for committed after that.
+    func testFailedRollbackToSavepointKeepsTheBackup() throws {
+        var db = try open()
+        let first = try db.insert(record(1))
+        try db.beginTransaction()
+        try db.savepoint("s")
+        _ = try db.insert(record(2))
+        let savepoint = db.transactionBackupURL.appendingPathExtension("s.meta")
+        try FileManager.default.removeItem(at: savepoint)
+        try FileManager.default.createDirectory(at: savepoint, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: savepoint.appendingPathComponent("x"))
+        XCTAssertThrowsError(try db.rollbackToSavepoint("s"))
+        XCTAssertThrowsError(try db.commitTransaction())
+        XCTAssertThrowsError(try db.rollbackTransaction())
+        XCTAssertThrowsError(try db.insert(record(3)))
+        try? db.close()
+        db = try open()
+        XCTAssertEqual(try ids(db), [first])
+        try db.close()
+    }
+
+    func testFirstOpensAtOnceAgreeOnTheSalt() throws {
+        for round in 0..<20 {
+            url = tempDir.appendingPathComponent("s\(round).blazedb")
+            let (url, password) = (self.url!, self.password)
+            DispatchQueue.concurrentPerform(iterations: 6) { _ in
+                try? BlazeDBClient(name: "DeleteTxn", fileURL: url, password: password).close()
+            }
+            BlazeDBClient.clearCachedKey()
+            try open().close()
         }
     }
 

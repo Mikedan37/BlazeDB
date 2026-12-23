@@ -187,8 +187,12 @@ extension BlazeDBClient {
                 .appendingPathExtension("vacuum_in_progress")
             try Data().write(to: vacuumLogURL, options: .atomic)
             
+            // Kept when even the way back fails: the next open then restores the backup.
+            var keepIntentLog = false
             defer {
-                BlazeAuthoritativeFileOps.removeItemIfExists(at: vacuumLogURL, context: "VACUUM(intent log)")
+                if !keepIntentLog {
+                    BlazeAuthoritativeFileOps.removeItemIfExists(at: vacuumLogURL, context: "VACUUM(intent log)")
+                }
             }
             
             // Get current file size
@@ -301,8 +305,15 @@ extension BlazeDBClient {
             
             // Between closing the old file and opening the new one the database has no owner, and the
             // intent log would tell another open to undo this vacuum.
-            let folderLock = try FolderLock(for: originalDataURL, operation: "VACUUM")
-            defer { folderLock.release() }
+            let swapLock: FileSwapLock
+            do {
+                swapLock = try FileSwapLock(for: originalDataURL, operation: "VACUUM")
+            } catch {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "VACUUM(gave up)")
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(gave up meta)")
+                throw error
+            }
+            defer { swapLock.release() }
 
             // Release the live file handles before swapping files in place.
             collection.store.close()
@@ -369,12 +380,14 @@ extension BlazeDBClient {
                 do {
                     try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
                 } catch {
+                    keepIntentLog = true
                     BlazeLogger.error("VACUUM rollback: could not restore data from backup: \(error.localizedDescription)")
                     throw BlazeDBError.transactionFailed("VACUUM rollback failed", underlyingError: error)
                 }
                 do {
                     try FileManager.default.moveItem(at: metaBackupURL, to: originalMetaURL)
                 } catch {
+                    keepIntentLog = true
                     BlazeLogger.error("VACUUM rollback: could not restore meta from backup: \(error.localizedDescription)")
                     throw BlazeDBError.transactionFailed("VACUUM rollback failed", underlyingError: error)
                 }

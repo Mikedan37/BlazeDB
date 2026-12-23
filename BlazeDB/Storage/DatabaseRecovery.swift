@@ -167,6 +167,8 @@ extension BlazeDBClient {
 
         do {
             // The catalog is written last, so an interrupted recovery leaves a copy that will not open.
+            let swapLock = try FileSwapLock(for: source, operation: "recover database")
+            defer { swapLock.release() }
             try PageStore.withExclusiveAccess(to: source) {
                 try fm.copyItem(at: source, to: destination)
                 for ext in ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
@@ -338,19 +340,26 @@ extension PageStore {
 /// Held while a database's files are opened, restored or replaced.
 ///
 /// The lock of an open database belongs to its data file, so it is gone the moment that file is
-/// replaced by another one. The folder stays the same. It is locked only for that moment.
-final class FolderLock {
+/// replaced by another one. The `.salt` file is written once and stays, so this locks that one, only
+/// for that moment. A database from before there was one shares the lock of its folder.
+final class FileSwapLock {
     nonisolated(unsafe) static var timeout: TimeInterval = 5
     private var descriptor: Int32
 
-    init(for fileURL: URL, operation: String) throws {
-        descriptor = open(fileURL.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+    convenience init(for fileURL: URL, operation: String) throws {
+        let saltURL = fileURL.deletingPathExtension().appendingPathExtension("salt")
+        let hasSalt = FileManager.default.fileExists(atPath: saltURL.path)
+        try self.init(locking: hasSalt ? saltURL : fileURL.deletingLastPathComponent(), for: fileURL, operation: operation)
+    }
+
+    init(locking target: URL, for fileURL: URL, operation: String) throws {
+        descriptor = open(target.path, O_RDONLY | O_CLOEXEC)
         // No folder: opening the database reports that. File systems without flock work as before.
         guard descriptor >= 0 else { return }
         let deadline = Date().addingTimeInterval(Self.timeout)
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EINTR else {
-                BlazeLogger.warn("Cannot lock the folder of \(fileURL.path): \(String(cString: strerror(errno)))")
+                BlazeLogger.warn("Cannot lock \(target.path): \(String(cString: strerror(errno)))")
                 return
             }
             guard Date() < deadline else {
