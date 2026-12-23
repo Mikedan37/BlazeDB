@@ -217,6 +217,44 @@ final class CrashRecoveryModelTests: XCTestCase {
         try setUpWithError()
     }
 
+    /// On iOS the catalog cannot be written while the device is locked, but the WAL can.
+    func testWritesSucceedAndSurviveWhileTheCatalogCannotBeSaved() throws {
+        for mvcc in [false, true] {
+            try setUpWithError()
+            let db = try open()
+            if mvcc { db.setMVCCEnabled(true) }
+            var model: Model = [:]
+            setenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE", "1", 1)
+            for value in 0..<230 { model[try db.insert(record(value, large: false))] = value }
+            db.collection.store.simulateCrashForTests()
+            unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
+            try withExtendedLifetime(db) {
+                let again = try open()
+                XCTAssertEqual(try values(in: again), model, "mvcc=\(mvcc)")
+                try again.close()
+            }
+            tearDown()
+        }
+        try setUpWithError()
+    }
+
+    /// A long run of writes must not let the log, and the memory its pages take, grow without limit.
+    func testWALIsEmptiedOnceItIsLarge() throws {
+        let db = try open()
+        var largest = 0
+        for value in 0..<2_500 {
+            _ = try db.insert(record(value, large: false))
+            if value % 50 == 0 { largest = max(largest, read("wal").count) }
+        }
+        XCTAssertLessThan(largest, 5 << 20)
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            let again = try open()
+            XCTAssertEqual(try again.fetchAll().count, 2_500)
+            try again.close()
+        }
+    }
+
     /// A torn first commit must not stay in the log: the next commit would land behind it, and the
     /// open after that would find damage in the middle of the log.
     func testTornFirstCommitDoesNotBlockLaterRecovery() throws {

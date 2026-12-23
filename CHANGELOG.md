@@ -17,6 +17,9 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - With MVCC enabled (experimental), `update(id:with:)` now replaces the record, as it always has with MVCC off: fields not in the new record are dropped, and `updatedAt` is set. It used to merge the new fields into the old record. If you do not send them, `createdAt`, `project` and `isDeleted` are now dropped too, the same as with MVCC off. For a partial update use `updateFields(id:fields:)`: if you enabled MVCC and pass partial records to `update` or `upsert`, switch to it.
 - `updateMany(ids:set:)` now skips ids that `fetch` hides (soft-deleted records and records the RLS select policy hides) and leaves them out of the returned count. It used to update them, and with MVCC off a soft-deleted record came back undeleted.
 
+- **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, up to 100 of the latest changes can be missing there; open it once with this version first.
+- The write-ahead log is emptied once it passes 4 MB.
+
 ### Added
 
 - `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
@@ -25,6 +28,10 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 - `updateMany(ids:set:)` no longer drops every field it does not set; it now goes through `updateFields`.
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
+- With MVCC on, acknowledged writes no longer disappear when the process dies before the next catalog save.
+- Inserting records no longer drops the schema version, triggers, ordering, index definitions and search settings from the catalog, and `vacuum()` keeps indexes and search.
+- A write that threw, such as `insertMany` with an existing id, no longer takes effect after a crash.
+- `rollbackToSavepoint` no longer loses records that were deleted or updated after the savepoint.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 

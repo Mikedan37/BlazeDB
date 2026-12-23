@@ -910,12 +910,7 @@ public final class DynamicCollection {
                     
                     unsavedChanges += 1
                     BlazeLogger.trace("💾 [FLUSH] MVCC: unsavedChanges=\(unsavedChanges) (threshold: \(metadataFlushThreshold))")
-                    if unsavedChanges >= metadataFlushThreshold {
-                        BlazeLogger.debug("💾 [FLUSH] MVCC: Auto-flushing at \(unsavedChanges) unsaved changes")
-                        try saveLayout()
-                        unsavedChanges = 0
-                        BlazeLogger.debug("💾 [FLUSH] MVCC: ✅ Auto-flush complete, unsavedChanges reset to 0")
-                    }
+                    flushCatalogIfDue()
                     
                     return id
                 }
@@ -1077,12 +1072,8 @@ public final class DynamicCollection {
                     // Update B-tree indexes for range query support
                     btreeIndexManager.indexRecord(id: id, fields: document)
                     
-                    // Save layout with updated deletedPages and nextPageIndex
-                    layout.indexMap = indexMap
-                    layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
-
-                    // Persist per-insert metadata update to preserve crash-prefix durability.
-                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                    // The insert is durable in the WAL. The catalog follows with the next flush, since
+                    // writing it here would cost O(records) per insert.
                     cachedDeletedPages = layout.deletedPages
                 }
                 if forensicsEnabled {
@@ -1096,14 +1087,10 @@ public final class DynamicCollection {
                 clearFetchAllCache()
                 #endif
                 
-                // Batch layout compaction (metadata already saved per insert above)
-                if unsavedChanges >= metadataFlushThreshold {
-                    let tBatchSave = forensicsEnabled ? Self.monotonicNowMs() : 0
-                    try saveLayout()
-                    if forensicsEnabled {
-                        fsyncMs += Self.monotonicNowMs() - tBatchSave
-                    }
-                    unsavedChanges = 0
+                let tBatchSave = forensicsEnabled ? Self.monotonicNowMs() : 0
+                flushCatalogIfDue()
+                if forensicsEnabled {
+                    fsyncMs += Self.monotonicNowMs() - tBatchSave
                 }
                 
                 // NEW: Update search index if enabled
@@ -1496,10 +1483,7 @@ public final class DynamicCollection {
                     #endif
                     
                     unsavedChanges += 1
-                    if unsavedChanges >= metadataFlushThreshold {
-                        try saveLayout()
-                        unsavedChanges = 0
-                    }
+                    flushCatalogIfDue()
                 }
                 return
             }
@@ -1680,17 +1664,9 @@ public final class DynamicCollection {
                 #endif
                 
                 unsavedChanges += 1
-                // OPTIMIZATION: Only save layout periodically, not on every delete
-                // This significantly improves delete performance for bulk operations
-                if unsavedChanges >= metadataFlushThreshold {
-                    // Save layout with updated deletedPages
-                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    unsavedChanges = 0
-                    // Clear fetchAll cache when we save layout (batch operation)
-                    #if !BLAZEDB_LINUX_CORE
-                    clearFetchAllCache()
-                    #endif
-                }
+                // Only save the catalog periodically: the delete itself is durable in the WAL.
+                cachedDeletedPages = layout.deletedPages
+                flushCatalogIfDue()
                 
                 // OPTIMIZATION: Defer expensive index updates - they can be batched
                 // These are optional and can be done lazily or in batch
@@ -1774,10 +1750,7 @@ public final class DynamicCollection {
                     // Invalidate cache (record was deleted)
                     recordCache.remove(id: id)
                     
-                    if unsavedChanges >= metadataFlushThreshold {
-                        try saveLayout()
-                        unsavedChanges = 0
-                    }
+                    flushCatalogIfDue()
                 }
                 return
             }
@@ -1920,6 +1893,23 @@ public final class DynamicCollection {
             closed = true
         }
         
+        /// Saves the catalog after every `metadataFlushThreshold` changes, and then empties a WAL that
+        /// has grown large. That bounds the memory its pages take and the work of the next recovery.
+        private func flushCatalogIfDue() {
+            guard unsavedChanges >= metadataFlushThreshold else { return }
+            do {
+                try saveLayout()
+                unsavedChanges = 0
+                if (store.walStats()?.logFileSize ?? 0) > 4 << 20 {
+                    try store.checkpoint()
+                }
+            } catch {
+                // The change that got us here is durable in the WAL, so it did not fail. On iOS the
+                // catalog cannot be written while the device is locked. The next change tries again.
+                BlazeLogger.warn("Could not save the catalog, will retry: \(error)")
+            }
+        }
+
         internal func saveLayout() throws {
             guard layoutSignatureVerified else {
                 let reason = "Cannot save layout because signature verification failed. Open database with correct password."
@@ -2202,10 +2192,7 @@ public final class DynamicCollection {
                     unsavedChanges = 0
                 } else {
                     unsavedChanges += 1
-                    if unsavedChanges >= metadataFlushThreshold {
-                        try saveLayout()
-                        unsavedChanges = 0
-                    }
+                    flushCatalogIfDue()
                 }
                 
                 // CRITICAL: Invalidate cache AFTER saveLayout() succeeds
