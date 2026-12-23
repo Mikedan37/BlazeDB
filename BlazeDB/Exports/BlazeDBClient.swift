@@ -293,6 +293,16 @@ public final class BlazeDBClient: @unchecked Sendable {
         return (candidateKey, nil)
     }
 
+    /// With the data file and the catalog both gone, someone deleted the database and left its WAL.
+    /// This is a new database: the old log must not be replayed into it, and is kept under another name.
+    private static func setAsideLeftoverWAL(of fileURL: URL) throws {
+        let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
+        guard ((try? FileManager.default.attributesOfItem(atPath: walURL.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0 else { return }
+        let asideURL = walURL.appendingPathExtension("orphaned-\(UUID().uuidString)")
+        try FileManager.default.moveItem(at: walURL, to: asideURL)
+        BlazeLogger.warn("Found a WAL without its database; kept it as \(asideURL.lastPathComponent)")
+    }
+
     /// Refuse to open an existing database whose catalog is missing or cannot be loaded,
     /// or whose data file is gone.
     /// Runs before anything writes to the data file or the WAL.
@@ -305,6 +315,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         kdfSalt: Data
     ) throws {
         guard FileManager.default.fileExists(atPath: metaURL.path) else {
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                try setAsideLeftoverWAL(of: fileURL)
+            }
             guard !existingDatabaseArtifactsPresent(for: fileURL) else {
                 throw StorageLayout.missingCatalogError(metaURL: metaURL)
             }
