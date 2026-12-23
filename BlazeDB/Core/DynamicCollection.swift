@@ -1762,6 +1762,12 @@ public final class DynamicCollection {
                 // Update layout with deleted pages and indexMap
                 layout.indexMap = indexMap
                 layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
+                // `loadLayoutForMutation` reads the last saved high-water mark. An overflow
+                // update can advance `nextPageIndex` in memory without flushing. Publishing
+                // the stale mark hands that live page to the next insert.
+                let maxReferencedPage = indexMap.values.lazy.flatMap { $0 }.max() ?? -1
+                layout.nextPageIndex = max(layout.nextPageIndex, nextPageIndex, maxReferencedPage + 1)
+                nextPageIndex = layout.nextPageIndex
                 
                 // Invalidate cache (record was deleted)
                 recordCache.remove(id: id)
@@ -2431,11 +2437,20 @@ public final class DynamicCollection {
                 
                 // Update indexMap with new page indices (now pointing to the freshly written record)
                 indexMap[id] = newPageIndices
-                
-                unsavedChanges += 1
-                if unsavedChanges >= metadataFlushThreshold {
+
+                // Overflow pages are already on the main file. The catalog high-water
+                // mark is otherwise deferred until 100 updates. A crash in that window
+                // leaves nextPageIndex on a live overflow page, and the next insert
+                // overwrites it because that page is not in the persisted indexMap.
+                if allocatedPageCount > 0 {
                     try saveLayout()
                     unsavedChanges = 0
+                } else {
+                    unsavedChanges += 1
+                    if unsavedChanges >= metadataFlushThreshold {
+                        try saveLayout()
+                        unsavedChanges = 0
+                    }
                 }
                 
                 // CRITICAL: Invalidate cache AFTER saveLayout() succeeds
