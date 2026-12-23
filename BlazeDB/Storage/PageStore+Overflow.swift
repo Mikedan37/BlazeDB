@@ -420,17 +420,6 @@ extension PageStore {
         allocatePage: () throws -> Int,
         skipSync: Bool
     ) throws -> [Int] {
-        #if os(Linux)
-        // Linux doesn't support flags parameter for sync
-        return try queue.sync {
-            try _writePageWithOverflowLocked(
-                index: index,
-                plaintext: plaintext,
-                allocatePage: allocatePage,
-                skipSync: skipSync
-            )
-        }
-        #else
         return try queue.sync(flags: .barrier) {
             try _writePageWithOverflowLocked(
                 index: index,
@@ -439,7 +428,6 @@ extension PageStore {
                 skipSync: skipSync
             )
         }
-        #endif
     }
     
     // MARK: - Read with Overflow Support
