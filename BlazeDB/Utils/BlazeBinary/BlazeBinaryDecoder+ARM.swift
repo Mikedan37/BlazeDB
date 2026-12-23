@@ -556,12 +556,11 @@ extension BlazeBinaryDecoder {
             vector.reserveCapacity(vecLen)
             for _ in 0..<vecLen {
                 let floatBytes = ptr.advanced(by: currentOffset).assumingMemoryBound(to: UInt8.self)
-                var floatBits: UInt32 = 0
+                var bits: UInt32 = 0
                 for i in 0..<4 {
-                    floatBits = (floatBits << 8) | UInt32(floatBytes[i])
+                    bits = (bits << 8) | UInt32(floatBytes[i])
                 }
-                let floatVal = Float32(bitPattern: floatBits.bigEndian)
-                vector.append(Double(floatVal))
+                vector.append(VectorComponent.decode(bits))
                 currentOffset += 4
             }
             return (.vector(vector), currentOffset - offset)
