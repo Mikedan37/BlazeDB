@@ -256,48 +256,28 @@ final class MetadataFlushEdgeCaseTests: XCTestCase {
         print("✅ Concurrent flush boundary handling works correctly")
     }
 
-    /// Test that a forced metadata save failure does not publish the record in-memory or after reopen.
-    func testInsert_MetadataSaveFailure_DoesNotPublishRecord_InMemoryOrAfterReopen() throws {
-        // Use a deterministic explicit ID so we can safely re-insert later.
-        let fixedID = UUID()
-        let record = BlazeDataRecord([
-            "id": .uuid(fixedID),
-            "value": .int(42)
-        ])
+    /// Writes are durable in the WAL. They succeed while the catalog cannot be saved, and are there after reopening.
+    func testWritesSucceedWhileMetadataCannotBeSaved() throws {
+        let kept = try requireFixture(db).insert(BlazeDataRecord(["value": .int(1)]))
+        let removed = try requireFixture(db).insert(BlazeDataRecord(["value": .int(2)]))
 
-        // Insert should throw due to forced layout save failure, with the fault only enabled
-        // around the insert itself to avoid impacting later metadata writes in this test.
         setenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE", "1", 1)
-        XCTAssertThrowsError(try requireFixture(db).insert(record), "Insert should throw when layout save failure is forced")
-        unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
-
-        // Record should not be visible via normal API in the same process.
-        let missing = try requireFixture(db).fetch(id: fixedID)
-        XCTAssertNil(missing, "Record must not be visible after failed insert with forced layout save failure")
-
-        // Reopen and ensure record is still absent.
+        defer { unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE") }
+        let single = try requireFixture(db).insert(BlazeDataRecord(["value": .int(3)]))
+        let batch = try requireFixture(db).insertMany((4..<7).map { BlazeDataRecord(["value": .int($0)]) })
+        try requireFixture(db).update(id: kept, with: BlazeDataRecord(["value": .int(10), "text": .string(String(repeating: "x", count: 9_000))]))
+        XCTAssertEqual(try requireFixture(db).deleteMany(ids: [removed]), 1)
+        XCTAssertThrowsError(try requireFixture(db).persist(), "an explicit persist still reports the failure")
         try requireFixture(db).close()
         db = nil
+        unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
+
         let reopened = try reopenWithRetry(name: "FlushTest", fileURL: try requireFixture(tempURL), password: "TestPassword-123!")
-        let reopenedMissing = try reopened.fetch(id: fixedID)
-        XCTAssertNil(reopenedMissing, "Record must not be visible after reopen when insert failed before metadata commit")
-
-        // Now ensure there is no lingering uniqueness/index residue by re-inserting with the same ID.
-        let secondRecord = BlazeDataRecord([
-            "id": .uuid(fixedID),
-            "value": .int(99)
-        ])
-        let newID = try reopened.insert(secondRecord)
-        XCTAssertEqual(newID, fixedID, "Re-insert with same explicit ID should succeed and return that ID")
-
-        let fetched = try reopened.fetch(id: fixedID)
-        XCTAssertNotNil(fetched, "Record should be visible after successful re-insert")
-
-        // Reopen again and verify the record is still visible.
-        try? reopened.close()
-        let reopened2 = try reopenWithRetry(name: "FlushTest", fileURL: try requireFixture(tempURL), password: "TestPassword-123!")
-        let fetched2 = try reopened2.fetch(id: fixedID)
-        XCTAssertNotNil(fetched2, "Record should remain visible after reopen following successful re-insert")
+        XCTAssertEqual(Set(try reopened.fetchAll().compactMap { $0.storage["value"]?.intValue }), [10, 3, 4, 5, 6])
+        XCTAssertNotNil(try reopened.fetch(id: single))
+        XCTAssertNotNil(try reopened.fetch(id: batch[0]))
+        XCTAssertNil(try reopened.fetch(id: removed))
+        try reopened.close()
     }
 
     

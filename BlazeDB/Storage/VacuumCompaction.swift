@@ -260,6 +260,17 @@ extension BlazeDBClient {
                 try tempCollection.updateMeta(sourceMetadata)
             }
 
+            // insert() only fills indexes that exist, and the new collection has none yet.
+            for fields in collection.secondaryIndexDefinitions.values where !fields.isEmpty {
+                try tempCollection.createIndex(on: fields)
+            }
+            tempCollection.fieldTypes = collection.fieldTypes
+            if !collection.cachedSearchIndexedFields.isEmpty {
+                #if !BLAZEDB_LINUX_CORE
+                try tempCollection.enableSearch(on: collection.cachedSearchIndexedFields)
+                #endif
+            }
+
             // Persist and FSYNC the new database (CRASH SAFETY!)
             try tempCollection.persist()
             try tempCollection.close()

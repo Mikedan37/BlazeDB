@@ -66,16 +66,6 @@ public struct StorageStats {
 // MARK: - BlazeDBClient VACUUM Extension
 
 extension BlazeDBClient {
-    private func loadVacuumLayout() throws -> StorageLayout {
-        try StorageLayout.loadSecure(
-            from: metaURL,
-            signingKey: encryptionKey,
-            password: collection.password,
-            salt: collection.kdfSalt,
-            allowUnsignedLayoutFallback: true
-        )
-    }
-    
     // MARK: - VACUUM Operations
     
     /// Compact the database and reclaim deleted space
@@ -172,7 +162,7 @@ extension BlazeDBClient {
     
     /// Internal sync version of getStorageStats
     private func _getStorageStatsSync() throws -> StorageStats {
-        let layout = try loadVacuumLayout()
+        let layout = collection.exclusively { collection.mutationLayoutFromMemory() }
         
         // Get file size
         let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)

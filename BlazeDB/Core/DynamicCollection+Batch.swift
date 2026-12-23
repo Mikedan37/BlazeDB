@@ -59,7 +59,7 @@ extension DynamicCollection {
             // Page allocation uses the in-memory free list. Loading the signed
             // catalog here decodes every record's index entry.
             var layout = WriteProfileCollector.measure("transaction.setup") {
-                mutationLayoutFromMemory()
+                pageAllocationLayout()
             }
             if mvccEnabled && !layout.deletedPages.isEmpty {
                 drainCachedDeletedPagesIntoMVCC()
@@ -505,27 +505,9 @@ extension DynamicCollection {
             // Phase 3: Update search index (batch mode)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Updating search index...")
             let searchStart = Date()
-            // CRITICAL: Use loadSecure to maintain signature consistency
-            // Use inline salt since defaultSalt is fileprivate
-            if let layout = try? StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt),
-               let index = layout.searchIndex,
-               !layout.searchIndexedFields.isEmpty {
-                // Batch index all records at once
-                index.indexRecords(insertedRecords, fields: layout.searchIndexedFields)
-                // Keep runtime cache consistent so search sees batch writes immediately.
-                cachedSearchIndex = index
-                cachedSearchIndexedFields = layout.searchIndexedFields
-                
-                var updatedLayout = layout
-                updatedLayout.searchIndex = index
-                do {
-                    // CRITICAL: Use saveSecure to maintain HMAC signature protection
-                    // This ensures signature verification succeeds on next database open
-                    try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                } catch {
-                    // Log warning but don't fail batch insert - search index update is non-critical
-                    BlazeLogger.warn("⚠️ Failed to save search index after batch insert: \(error)")
-                }
+            // Phase 4 saves the index together with the rest of the catalog.
+            if let index = cachedSearchIndex, !cachedSearchIndexedFields.isEmpty {
+                index.indexRecords(insertedRecords, fields: cachedSearchIndexedFields)
             }
             let searchDuration = Date().timeIntervalSince(searchStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Search index update complete in \(String(format: "%.2f", searchDuration * 1000))ms")
@@ -534,8 +516,6 @@ extension DynamicCollection {
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Saving layout metadata...")
             let saveStart = Date()
             // Update layout with current state before saving
-            layout.indexMap = indexMap  // indexMap is already [UUID: [Int]] format
-            layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
             // CRITICAL: layout.deletedPages was already updated by allocatePage() calls
             // Make sure nextPageIndex is correctly set (it was updated by allocatePage)
             // CRITICAL: nextPageIndex should be max(layout.nextPageIndex, maxUsedPage + 1)
@@ -575,7 +555,9 @@ extension DynamicCollection {
                 BlazeLogger.debug("📦 [INSERT] Batch: Filtered out \(deletedPagesBeforeFilter - deletedPagesAfterFilter) pages from deletedPages")
             }
             // Use secure save if password is available
-            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+            nextPageIndex = layout.nextPageIndex
+            cachedDeletedPages = layout.deletedPages
+            saveCatalogAfterDurableWrite()
             let saveDuration = Date().timeIntervalSince(saveStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Layout save complete in \(String(format: "%.2f", saveDuration * 1000))ms")
             // Update in-memory nextPageIndex to match layout
@@ -612,8 +594,7 @@ extension DynamicCollection {
             }
             
             // Save metadata once
-            try saveLayout()
-            unsavedChanges = 0
+            saveCatalogAfterDurableWrite()
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Batch update complete: \(updates.count) records in \(String(format: "%.2f", duration * 1000))ms")
@@ -673,7 +654,6 @@ extension DynamicCollection {
             }
             
             // CRITICAL: Backup state for rollback
-            let indexMapBackup = indexMap
             let secondaryIndexesBackup = secondaryIndexes
             
             // Remove from secondary indexes BEFORE deleting pages
@@ -721,16 +701,7 @@ extension DynamicCollection {
             }
             
             // Save metadata once (instead of N times)
-            do {
-                try saveLayout()
-                unsavedChanges = 0
-            } catch {
-                // CRITICAL: Rollback indexMap if saveLayout() fails
-                BlazeLogger.error("❌ [DELETE] Batch: saveLayout() failed, rolling back indexMap: \(error)")
-                indexMap = indexMapBackup
-                secondaryIndexes = secondaryIndexesBackup
-                throw error
-            }
+            saveCatalogAfterDurableWrite()
             
             // CRITICAL: Clear caches AFTER saveLayout() succeeds
             // This ensures caches are only cleared if the operation is fully persisted

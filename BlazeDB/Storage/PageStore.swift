@@ -560,10 +560,10 @@ public final class PageStore: @unchecked Sendable {
             throw RecoveryError.walReplayFsyncFailed(underlying: error)
         }
 
-        if catalogOwnsWAL {
-            recoveredCommits = commits.filter(\.logsDeletes).map(\.pages)
-            guard recoveredCommits.isEmpty else { return }
-        }
+        recoveredCommits = commits.filter(\.logsDeletes).map(\.pages)
+        // A store opened on its own has no catalog to wait for. A collection created on it can still
+        // use the commits.
+        if catalogOwnsWAL, !recoveredCommits.isEmpty { return }
         try wal.clear()
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (legacy)")
     }
@@ -1453,7 +1453,7 @@ public final class PageStore: @unchecked Sendable {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
             // An open that failed before it saved the recovered catalog ends here too.
-            let keepingWAL = keepingWAL || !recoveredCommits.isEmpty
+            let keepingWAL = keepingWAL || (catalogOwnsWAL && !recoveredCommits.isEmpty)
 
             switch walMode {
             case .legacy:

@@ -14,7 +14,7 @@ import Foundation
 
 extension DynamicCollection {
     private func loadPageReuseLayout() throws -> StorageLayout {
-        try loadLayoutForMutation()
+        mutationLayoutFromMemory()
     }
 
     #if DEBUG
@@ -143,107 +143,6 @@ public struct GCStats {
           
         \(wastedPages == 0 ? "✅ No wasted space!" : "⚠️  Consider running vacuum()")
         """
-    }
-}
-
-// MARK: - Modified DynamicCollection Operations
-
-extension DynamicCollection {
-    
-    /// Optimized insert with page reuse
-    ///
-    /// Automatically reuses deleted pages before allocating new ones.
-    /// **Zero performance overhead** - same speed as before, but prevents waste!
-    internal func insertWithPageReuse(_ data: BlazeDataRecord) throws -> UUID {
-        var document = data.storage
-        let id = document["id"]?.uuidValue ?? UUID()
-        
-        // Load layout
-        var layout = try loadPageReuseLayout()
-        
-        // Allocate page (reuses deleted if available!)
-        let pageIndex = allocatePage(layout: &layout)
-        
-        // Prepare document
-        document["id"] = .uuid(id)
-        document["createdAt"] = document["createdAt"] ?? .date(Date())
-        
-        // Encode and write
-        let encoded = try JSONEncoder().encode(document)
-        try store.writePage(index: pageIndex, plaintext: encoded)
-        
-        // Update indexMap (convert Int to [Int] for overflow chain support)
-        indexMap[id] = [pageIndex]
-        
-        // Update indexes (same as before)
-        for (compound, _) in secondaryIndexes {
-            let fields = compound.components(separatedBy: "+")
-            let indexKey = CompoundIndexKey.fromFields(document, fields: fields)
-            var inner = secondaryIndexes[compound] ?? [:]
-            var set = inner[indexKey] ?? Set<UUID>()
-            set.insert(id)
-            inner[indexKey] = set
-            secondaryIndexes[compound] = inner
-        }
-        
-        // Save layout with updated deletedPages (StorageLayout now expects [UUID: [Int]])
-        layout.indexMap = indexMap
-        layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
-        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-        
-        unsavedChanges += 1
-        
-        return id
-    }
-    
-    /// Optimized delete with page tracking
-    ///
-    /// Marks deleted pages for reuse instead of wasting space.
-    /// **Zero performance overhead** - same speed, but enables reuse!
-    internal func deleteWithPageTracking(id: UUID) throws {
-        guard let pageIndices = indexMap[id], let pageIndex = pageIndices.first else {
-            throw BlazeDBError.recordNotFound(id: id)
-        }
-        
-        // Load layout
-        var layout = try loadPageReuseLayout()
-        
-        // Remove from indexes
-        if let record = try? _fetchNoSync(id: id) {
-            let oldDoc = record.storage
-            for (compound, _) in secondaryIndexes {
-                let fields = compound.components(separatedBy: "+")
-                let oldKey = CompoundIndexKey.fromFields(oldDoc, fields: fields)
-                if var inner = secondaryIndexes[compound] {
-                    if var set = inner[oldKey] {
-                        set.remove(id)
-                        if set.isEmpty {
-                            inner.removeValue(forKey: oldKey)
-                        } else {
-                            inner[oldKey] = set
-                        }
-                        secondaryIndexes[compound] = inner
-                    }
-                }
-            }
-        }
-        
-        // Remove from indexMap
-        indexMap.removeValue(forKey: id)
-        
-        // Zero out page (security - clear sensitive data)
-        let zeroed = Data(repeating: 0, count: 4096)
-        try store.writePage(index: pageIndex, plaintext: zeroed)
-        
-        // Track for reuse! (THIS IS THE KEY!)
-        markPageForReuse(pageIndex: pageIndex, layout: &layout)
-        
-        // Save layout (StorageLayout now expects [UUID: [Int]])
-        layout.indexMap = indexMap
-        layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
-        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-        
-        unsavedChanges += 1
     }
 }
 
