@@ -109,6 +109,10 @@ extension BlazeDBError {
             
         case .corruptedData(let location, let reason):
             var msg = "Data corruption detected at \(location): \(reason)."
+            if location.hasSuffix(".meta") {
+                msg += "\n💡 Suggestion: Restore from backup if available. Otherwise use BlazeDBClient.recoverDatabase(at:password:to:) to write the readable records to a new file."
+                return msg
+            }
             msg += "\n💡 Suggestion: Restore from backup if available. Run 'swift run BlazeDoctor' to check database health."
             return msg
             

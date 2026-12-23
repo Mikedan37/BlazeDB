@@ -264,18 +264,18 @@ public final class BlazeDBClient: @unchecked Sendable {
         metaURL: URL,
         password: String,
         kdfSalt: Data
-    ) -> SymmetricKey {
+    ) -> (key: SymmetricKey, verified: Bool) {
         guard FileManager.default.fileExists(atPath: metaURL.path),
               let data = try? Data(contentsOf: metaURL) else {
-            return candidateKey
+            return (candidateKey, false)
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let secureLayout = try? decoder.decode(StorageLayout.SecureLayout.self, from: data) else {
-            return candidateKey
+            return (candidateKey, false)
         }
         if secureLayout.verify(using: candidateKey) {
-            return candidateKey
+            return (candidateKey, true)
         }
         for iterations in KeyManager.crossContextPBKDF2IterationCandidates {
             guard let derived = try? KeyManager.deriveKeyPBKDF2(
@@ -287,10 +287,36 @@ public final class BlazeDBClient: @unchecked Sendable {
             let crossContextKey = SymmetricKey(data: derived)
             if secureLayout.verify(using: crossContextKey) {
                 BlazeLogger.warn("Layout was signed under a different KDF context; adopting key derived with \(iterations) PBKDF2 iterations")
-                return crossContextKey
+                return (crossContextKey, true)
             }
         }
-        return candidateKey
+        return (candidateKey, false)
+    }
+
+    /// Refuse to open an existing database whose catalog is missing or cannot be loaded.
+    /// Runs before anything writes to the data file or the WAL.
+    private static func requireReadableCatalog(
+        fileURL: URL,
+        metaURL: URL,
+        signatureVerified: Bool,
+        key: SymmetricKey,
+        password: String,
+        kdfSalt: Data
+    ) throws {
+        guard FileManager.default.fileExists(atPath: metaURL.path) else {
+            guard !existingDatabaseArtifactsPresent(for: fileURL) else {
+                throw StorageLayout.missingCatalogError(metaURL: metaURL)
+            }
+            return
+        }
+        guard !signatureVerified else { return }
+        do {
+            _ = try StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
+        } catch {
+            let failure = StorageLayout.openFailure(for: error, metaURL: metaURL)
+            if failure is BlazeDBError { throw failure }
+            throw BlazeDBError.transactionFailed("❌ Failed to initialize storage: \(failure.localizedDescription)")
+        }
     }
 
     private static func commitSessionIfNeeded(
@@ -542,9 +568,19 @@ public final class BlazeDBClient: @unchecked Sendable {
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot
         // re-derive from password+salt alone. Adopt the key that verifies it.
-        let key = Self.reconcileKeyWithStoredLayout(
+        let reconciled = Self.reconcileKeyWithStoredLayout(
             candidateKey: keyResolution.key,
             metaURL: metaURL,
+            password: password,
+            kdfSalt: kdfSalt
+        )
+        let key = reconciled.key
+        // PageStore replays the WAL as soon as it opens, so refuse before that point.
+        try Self.requireReadableCatalog(
+            fileURL: fileURL,
+            metaURL: metaURL,
+            signatureVerified: reconciled.verified,
+            key: key,
             password: password,
             kdfSalt: kdfSalt
         )
@@ -1907,7 +1943,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         // Reopen the PageStore from the restored file
         let store = try PageStore(fileURL: fileURL, key: encryptionKey)
 
-        // Try to load a valid layout from the meta file; if that fails, rebuild from pages
+        // Load the layout from the meta file. Only an empty data file may go without one.
         do {
             if FileManager.default.fileExists(atPath: metaURL.path) {
                 // Use loadSecure to handle HMAC-signed metadata files
@@ -1931,14 +1967,16 @@ public final class BlazeDBClient: @unchecked Sendable {
                 BlazeLogger.info("✅ Successfully reloaded collection from disk")
                 return
             } else {
-                BlazeLogger.warn("Meta file does not exist at: \(metaURL.path)")
+                guard try store.fileSize() == 0 else {
+                    throw StorageLayout.missingCatalogError(metaURL: metaURL)
+                }
             }
         } catch let loadError {
-            BlazeLogger.warn("Failed to load layout from meta, will rebuild: \(loadError)")
-            throw loadError  // Re-throw to trigger rebuild fallback
+            BlazeLogger.warn("Failed to load layout from meta: \(loadError)")
+            throw loadError
         }
 
-        // Fallback: rebuild a fresh layout by scanning the store, then persist it to meta
+        // Empty data file: start with an empty layout and persist it
         let rebuilt = try StorageLayout.rebuild(from: store)
         do {
             // Persist the rebuilt layout so future opens are fast (use saveSecure for consistency)
