@@ -12,8 +12,6 @@ import XCTest
 final class TestCleanupTests: XCTestCase {
     
     func testMakeTempURLRegistersCleanup() throws {
-        let initialCount = TestFileMonitor.countBlazeDBFilesInTemp()
-        
         // Create temp URL using helper
         let url = makeTempURL(name: "cleanup-test")
         
@@ -78,42 +76,33 @@ final class TestCleanupTests: XCTestCase {
         // But the test validates the pattern works
     }
     
-    func testTestFileMonitorCounting() throws {
-        let initialCount = TestFileMonitor.countBlazeDBFilesInTemp()
-        
-        // Create test file
-        let url = makeTempURL(name: "monitor-test")
-        FileManager.default.createFile(atPath: url.path, contents: Data())
-        
-        let newCount = TestFileMonitor.countBlazeDBFilesInTemp()
-        
-        XCTAssertGreaterThan(newCount, initialCount, "Should detect new test file")
-        
-        // Cleanup
-        cleanupBlazeDBFiles(at: url)
-        
-        let afterCleanup = TestFileMonitor.countBlazeDBFilesInTemp()
-        XCTAssertLessThanOrEqual(afterCleanup, newCount, "Should detect cleanup")
+    /// Its own directory, because test bundles that run at the same time share the temporary one:
+    /// they change the count, and cleaning it up would delete their open databases.
+    private func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cleanup-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
     }
-    
-    func testCleanupAllBlazeDBTestFiles() {
-        // This test manually cleans ALL test files
-        // Run this if temp dir is cluttered
-        
-        let before = TestFileMonitor.countBlazeDBFilesInTemp()
-        print("📊 BlazeDB files before cleanup: \(before)")
-        
-        if before > 0 {
-            TestFileMonitor.cleanupAllBlazeDBTestFiles()
-            
-            let after = TestFileMonitor.countBlazeDBFilesInTemp()
-            print("📊 BlazeDB files after cleanup: \(after)")
-            print("🧹 Removed: \(before - after) files")
-            
-            XCTAssertLessThanOrEqual(after, before, "Should remove or keep same")
-        } else {
-            print("✅ No cleanup needed")
+
+    func testTestFileMonitorCounting() throws {
+        let directory = try makeDirectory()
+        XCTAssertEqual(TestFileMonitor.countBlazeDBFiles(in: directory), 0)
+
+        let url = directory.appendingPathComponent("monitor-test.blazedb")
+        FileManager.default.createFile(atPath: url.path, contents: Data())
+        XCTAssertEqual(TestFileMonitor.countBlazeDBFiles(in: directory), 1)
+
+        cleanupBlazeDBFiles(at: url)
+        XCTAssertEqual(TestFileMonitor.countBlazeDBFiles(in: directory), 0)
+    }
+
+    func testCleanupBlazeDBTestFiles() throws {
+        let directory = try makeDirectory()
+        for name in ["a.blazedb", "a.meta", "unrelated.txt"] {
+            FileManager.default.createFile(atPath: directory.appendingPathComponent(name).path, contents: Data())
         }
+        TestFileMonitor.cleanupBlazeDBTestFiles(in: directory)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["unrelated.txt"])
     }
 }
-
