@@ -91,7 +91,9 @@ BlazeDB *blazedb_open(const char *path, const char *password);
  *                                that cannot be used: its parent directory is
  *                                missing or cannot be reached, or it contains
  *                                ".." after a relative path was made absolute.
- *   BLAZEDB_INTERNAL_ERROR       Any other failure; see the message.
+ *   BLAZEDB_INTERNAL_ERROR       Any other failure; see the message. A later
+ *                                release may give such a failure a more specific
+ *                                code, so treat an unknown code as a failure.
  */
 BlazeDBResult blazedb_last_error(void);
 

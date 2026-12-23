@@ -137,7 +137,7 @@ Some causes cannot be told apart, or hide another one:
 - **Unreachable directories.** A parent directory that the process may not reach, because of the permissions of a directory above it, is reported as missing, so it is `INVALID_ARGUMENT` and not `IO_ERROR`. A parent directory that can be reached but not written is `IO_ERROR`.
 - **Paths with `..`.** A relative path is first resolved against the working directory, which removes its `..` components, so `../app.blazedb` opens. An absolute path with a `..` component is `INVALID_ARGUMENT`, and so is any path with `..` inside a name, such as `a..b.blazedb`.
 - **Damaged records.** Open does not check the data pages of a database with a signed catalog, so one with a damaged page still opens. A write-ahead log that is cut off at its end opens too, without the incomplete write.
-- **Failed log replay.** The engine does not tell the C layer why writing the log back to the data file failed. That failure, a full disk included, is `INTERNAL_ERROR` for now and may get a more specific code later.
+- **Failed log replay.** The engine does not tell the C layer why writing the log back to the data file failed. That failure, a full disk included, is `INTERNAL_ERROR` for now. A later release may give it, or any other `INTERNAL_ERROR`, a more specific code, so treat an unknown code as a failure.
 
 Ownership, lifetime and threads:
 
