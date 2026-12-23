@@ -145,11 +145,6 @@ public final class PageStore: @unchecked Sendable {
     // - Internal helpers (_writePageLocked, _writePageLockedUnsynchronized) assume caller holds barrier or queue context
     internal let queue = DispatchQueue(label: "com.yourorg.blazedb.pagestore", attributes: .concurrent)  // Made internal for PageStore+Overflow access
     internal let pageCache = PageCache(maxSize: 1000)  // Made internal for DynamicCollection access
-    // Overflow corruption circuit-breaker state (guarded by lock).
-    internal let overflowCorruptionLock = NSLock()
-    internal var knownCorruptedOverflowMainPages: Set<Int> = []
-    internal var overflowCorruptionIncidentCount: Int = 0
-    internal var overflowReadDegradedMode: Bool = false
     internal let legacyOverflowPointerHeuristicCompatibilityMode: Bool
     private var isLocked: Bool = false  // Track lock state for cleanup
     private var closed: Bool = false
@@ -225,6 +220,7 @@ public final class PageStore: @unchecked Sendable {
     nonisolated(unsafe) private static var replayForceFsyncFailure: Bool = false
     nonisolated(unsafe) private static var synchronizeForceFailure: Bool = false
     nonisolated(unsafe) private static var checkpointForceFsyncFailure: Bool = false
+    nonisolated(unsafe) private static var readErrno: Int32?
     
     internal static func _setReplayFailureForTests(entryIndex: Int?) {
         replayFaultLock.lock()
@@ -252,6 +248,19 @@ public final class PageStore: @unchecked Sendable {
         replayFaultLock.unlock()
     }
     
+    /// Test-only: reads of the data file fail with this errno.
+    internal static func _setReadFailureForTests(_ code: Int32?) {
+        replayFaultLock.lock()
+        readErrno = code
+        replayFaultLock.unlock()
+    }
+
+    private static func readFailureForTests() -> Int32? {
+        replayFaultLock.lock()
+        defer { replayFaultLock.unlock() }
+        return readErrno
+    }
+
     private static func replayFailureEntryIndexForTests() -> Int? {
         replayFaultLock.lock()
         defer { replayFaultLock.unlock() }
@@ -767,10 +776,23 @@ public final class PageStore: @unchecked Sendable {
     // These combine seek+read/write into a single atomic syscall.
     // No shared file offset — safe for concurrent readers without any lock.
 
+    /// iOS refuses reads of a protected file while the device is locked.
+    private static func readFailure(_ operation: String, _ code: Int32, path: String) -> Error {
+        if code == EPERM || code == EACCES {
+            return BlazeDBError.permissionDenied(operation: "read the database", path: path)
+        }
+        return IOError.posix(
+            operation: operation, path: path, errnoValue: code, nonBlockingLock: false, ownerHint: nil, traceSummaryPath: nil
+        )
+    }
+
     /// Read `count` bytes at `offset` using pread(). Thread-safe without locking.
     internal func atomicRead(offset: off_t, count: Int) throws -> Data {
         // The number of a closed descriptor can already belong to another file.
         try ensureOpenLocked()
+        #if DEBUG
+        if let code = Self.readFailureForTests() { throw Self.readFailure("pread", code, path: fileURL.path) }
+        #endif
         var buffer = [UInt8](repeating: 0, count: count)
         let bytesRead = pread(fd, &buffer, count, offset)
         IOTraceSink.record(
@@ -782,10 +804,7 @@ public final class PageStore: @unchecked Sendable {
             context: ["offset": "\(offset)", "count": "\(count)"]
         )
         if bytesRead < 0 {
-            let err = errno
-            throw NSError(domain: "PageStore", code: Int(err), userInfo: [
-                NSLocalizedDescriptionKey: "pread failed at offset \(offset): \(String(cString: strerror(err)))"
-            ])
+            throw Self.readFailure("pread", errno, path: fileURL.path)
         }
         return Data(buffer.prefix(bytesRead))
     }
@@ -839,10 +858,7 @@ public final class PageStore: @unchecked Sendable {
         try ensureOpenLocked()
         var stat = stat()
         if fstat(fd, &stat) != 0 {
-            let err = errno
-            throw NSError(domain: "PageStore", code: Int(err), userInfo: [
-                NSLocalizedDescriptionKey: "fstat failed: \(String(cString: strerror(err)))"
-            ])
+            throw Self.readFailure("fstat", errno, path: fileURL.path)
         }
         return Int(stat.st_size)
     }
@@ -1532,19 +1548,5 @@ public final class PageStore: @unchecked Sendable {
     
     deinit {
         close()
-    }
-}
-
-extension PageStore {
-    internal func overflowReadDegradedModeEnabled() -> Bool {
-        overflowCorruptionLock.lock()
-        defer { overflowCorruptionLock.unlock() }
-        return overflowReadDegradedMode
-    }
-
-    internal func overflowCorruptionIncidentSnapshot() -> Int {
-        overflowCorruptionLock.lock()
-        defer { overflowCorruptionLock.unlock() }
-        return overflowCorruptionIncidentCount
     }
 }

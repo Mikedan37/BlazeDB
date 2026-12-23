@@ -26,6 +26,26 @@ public final class LazyQueryIterator: IteratorProtocol, Sequence {
     private var currentIndex: Int = 0
     private var emittedCount: Int = 0
     private var exhausted: Bool = false
+
+    /// Why the iteration ended before the last record: the file could not be read, or the database
+    /// was closed or compacted meanwhile. Check it after the loop when a missing record matters.
+    /// Single damaged records are skipped and logged, as in `fetchAll()`.
+    public private(set) var error: (any Error)?
+
+    /// Nil for a record that is gone or damaged, and when `error` was set.
+    private func read(_ id: UUID) -> BlazeDataRecord? {
+        do {
+            return try collection.fetch(id: id)
+        } catch {
+            if collection.isClosed || error.isPermissionDenied {
+                self.error = error
+                BlazeLogger.error("Lazy query stopped early: \(error)")
+            } else {
+                BlazeLogger.error("Lazy query skipped record \(id), which cannot be read: \(error)")
+            }
+            return nil
+        }
+    }
     
     internal init(
         collection: DynamicCollection,
@@ -59,7 +79,7 @@ public final class LazyQueryIterator: IteratorProtocol, Sequence {
         var idWithSortValue: [(UUID, BlazeDocumentField?)] = []
         
         for id in allIDs {
-            if let record = try? collection.fetch(id: id) {
+            if let record = read(id) {
                 idWithSortValue.append((id, record.storage[sortKey]))
             } else {
                 idWithSortValue.append((id, nil))
@@ -106,12 +126,12 @@ public final class LazyQueryIterator: IteratorProtocol, Sequence {
         }
         
         // Iterate through IDs and find next matching record
-        while currentIndex < allIDs.count {
+        while currentIndex < allIDs.count, error == nil {
             let id = allIDs[currentIndex]
             currentIndex += 1
             
             // Lazy load the record
-            guard let record = try? collection.fetch(id: id) else {
+            guard let record = read(id) else {
                 continue
             }
             
@@ -139,6 +159,7 @@ public final class LazyQueryIterator: IteratorProtocol, Sequence {
         currentIndex = 0
         emittedCount = 0
         exhausted = false
+        error = nil
     }
     
     /// Check if there might be more records

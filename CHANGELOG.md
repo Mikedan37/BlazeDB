@@ -23,6 +23,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Added
 
+- `BlazeDBClient.readAll()` returns the readable records together with the id and reason of each record that could not be read. `readAll().requireComplete()` returns every record or throws. `fetchAll()` still returns the readable records, and now logs an error that names the others.
 - `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
 
 ### Fixed
@@ -37,7 +38,11 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 - `GROUP BY` no longer merges different values: a missing field, `.null` and `"null"`; `5` and `"5"`; two arrays, two dictionaries or two vectors of one length; dates within one second; or `("a+b", "c")` and `("a", "b+c")` over two fields. Only groups that would share a key get a new, tagged one, such as `string:5` for `"5"` next to an int `5`; every other key stays as it was. See [Group Keys](Docs/GettingStarted/QUERY_PERFORMANCE.md#group-keys).
-- `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- On Linux, reading with MVCC enabled while another thread writes no longer crashes. Writes did not exclude readers there.
+- `insertMany` and `deleteMany(ids:)` are one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
+- `fetchAll`, `fetchBatch` and `fetch(id:)` throw `BlazeDBError.permissionDenied` when the file cannot be read right now, for example on a locked iPhone. They could return an empty result or "not found", and large records stayed "not found" after the device was unlocked.
+- `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
 - `fetch`, `fetchAll`, `update` and `delete` that overlap `vacuum()` wait for the compacted file. They could use the old catalog on the new file, and return too few records or report corruption in a healthy database. A query built before `vacuum()` and run after it throws; build it again.
 - `vacuum()` puts the database back when it cannot rename the old files. The client stayed unusable, and the next open could find no data file.
 - `beginTransaction()` that throws no longer leaves a backup behind that the next open would restore, dropping every write made since.

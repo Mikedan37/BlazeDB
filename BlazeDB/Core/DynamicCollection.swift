@@ -1207,11 +1207,6 @@ public final class DynamicCollection {
                 }
             }
 
-            if store.overflowReadDegradedModeEnabled() {
-                // Corruption circuit-breaker: once overflow reads are degraded, avoid disk fetches
-                // for record hydration in this collection. This keeps callers responsive.
-                return nil
-            }
             let maxDecodeAttempts = 3
             var attempt = 0
             var lastError: Error?
@@ -1227,7 +1222,7 @@ public final class DynamicCollection {
                     let data: Data?
                     do {
                         data = try store.readPageWithOverflow(index: firstPageIndex)
-                    } catch let error as CryptoKitError {
+                    } catch let error where error is CryptoKitError || error is BlazeDBError || error is PageStore.IOError {
                         throw error
                     } catch {
                         let errorDesc = error.localizedDescription.lowercased()
@@ -1241,6 +1236,8 @@ public final class DynamicCollection {
                     }
                     
                     guard let data = data, !data.allSatisfy({ $0 == 0 }) else {
+                        // Not found is only true for a page that was emptied.
+                        if data == nil { try store.requireEmptyPage(firstPageIndex) }
                         return nil
                     }
                     
@@ -1289,15 +1286,6 @@ public final class DynamicCollection {
                             }
                         }
 
-                        if store.overflowReadDegradedModeEnabled(),
-                           (message.localizedCaseInsensitiveContains("data too short")
-                            || message.localizedCaseInsensitiveContains("overflow")
-                            || message.localizedCaseInsensitiveContains("invalid blazebinary")) {
-                            // In degraded overflow mode, retries amplify latency without improving outcomes.
-                            // Treat this record as unreadable and continue.
-                            BlazeLogger.warn("⚠️ [FETCH] Skipping decode retries for record \(id.uuidString.prefix(8)) (page \(firstPageIndex)) while overflow degraded mode is active; incidents=\(store.overflowCorruptionIncidentSnapshot())")
-                            return nil
-                        }
                         if message.localizedCaseInsensitiveContains("data too short") ||
                             message.localizedCaseInsensitiveContains("crc") ||
                             message.localizedCaseInsensitiveContains("overflow") {
@@ -1312,7 +1300,7 @@ public final class DynamicCollection {
                         }
                         throw error
                     }
-                } catch let error as CryptoKitError {
+                } catch let error where error is CryptoKitError || error is BlazeDBError || error is PageStore.IOError || error is PageStore.PageError {
                     throw error
                 } catch {
                     lastError = error
@@ -1335,22 +1323,7 @@ public final class DynamicCollection {
         
         public func fetchAll() throws -> [BlazeDataRecord] {
             // MVCC Path: Fetch all visible records at current snapshot
-            if mvccEnabled {
-                let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
-                let records = try tx.readAll()
-                
-                if records.isEmpty && !indexMap.isEmpty {
-                    BlazeLogger.warn("⚠️ [FETCHALL] MVCC returned 0 records while indexMap has \(indexMap.count) entries. Falling back to legacy fetch (indexMap-based).")
-                    #if !BLAZEDB_LINUX_CORE
-                    return try _fetchAllOptimized()
-                    #else
-                    // On Linux, fall back to basic fetchAll
-                    return try fetchAllBasic()
-                    #endif
-                }
-                
-                return records
-            }
+            if let report = try mvccReport() { return try report.readableRecords() }
             
             // OPTIMIZED: Use parallel fetch for massive speedup!
             #if !BLAZEDB_LINUX_CORE
@@ -1364,34 +1337,46 @@ public final class DynamicCollection {
         // Basic fetchAll implementation for Linux (no optimizations)
         #if BLAZEDB_LINUX_CORE
         private func fetchAllBasic() throws -> [BlazeDataRecord] {
-            return try queue.sync {
-                try requireOpen()
-                var records: [BlazeDataRecord] = []
-                let indexMapSnapshot = indexMap
-                for id in indexMapSnapshot.keys {
-                    if let record = try? _fetchNoSync(id: id) {
-                        records.append(record)
-                    }
-                }
-                return records
-            }
+            return try queue.sync { try _fetchAllNoSync() }
         }
         #endif
         
-        public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
-            return try queue.sync {
-                try requireOpen()
-                var records: [BlazeDataRecord] = []
-                // Use snapshot to avoid concurrent modification issues
-                let indexMapSnapshot = indexMap
-                for id in indexMapSnapshot.keys {
-                    guard let record = try? _fetchNoSync(id: id) else { continue }
-                    if let storedProject = record.storage["project"]?.stringValue, storedProject == project {
-                        records.append(record)
-                    }
-                }
-                return records
+        /// Every record the catalog lists: the readable ones, and which ones could not be read.
+        internal func readAll() throws -> RecordReadReport {
+            try mvccReport() ?? queue.sync { try _readAllNoSync() }
+        }
+
+        /// The records visible to a new MVCC snapshot. Nil when MVCC is off or has no versions.
+        internal func mvccReport() throws -> RecordReadReport? {
+            guard mvccEnabled else { return nil }
+            let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
+            let ids = versionManager.getAllVisibleRecordIDs(snapshot: tx.snapshotVersion)
+            if ids.isEmpty, !indexMap.isEmpty {
+                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(indexMap.count) entries. Reading the ones in indexMap.")
+                return nil
             }
+            var report = RecordReadReport(reading: ids, with: tx.read)
+            if !report.isComplete {
+                // A store that vacuum() closed meanwhile says nothing about the records.
+                try store.requireOpen()
+                // A delete may have freed the page after the record was listed. Look again without writers.
+                let again = exclusively {
+                    let ids = report.unreadable.map(\.id).filter { indexMap[$0] != nil }
+                    return RecordReadReport(reading: ids, with: MVCCTransaction(versionManager: versionManager, pageStore: store).read)
+                }
+                report.records += again.records
+                report.unreadable = again.unreadable
+            }
+            return report
+        }
+
+        internal func _readAllNoSync() throws -> RecordReadReport {
+            try requireOpen()
+            return RecordReadReport(reading: Array(indexMap.keys), with: _fetchNoSync)
+        }
+        
+        public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
+            return try queue.sync { try _fetchAllNoSync() }.filter { $0.storage["project"]?.stringValue == project }
         }
         
         public func update(id: UUID, with data: BlazeDataRecord) throws {
@@ -1907,7 +1892,9 @@ public final class DynamicCollection {
             }
         }
 
-        /// Reads of several records skip the ones that cannot be read. A closed store is not that.
+        internal var isClosed: Bool { queue.sync { closed } }
+
+        /// A closed store is not an unreadable record.
         internal func requireOpen() throws {
             guard !closed else {
                 throw BlazeDBError.transactionFailed("The database was closed or replaced by vacuum() during this read")
@@ -2452,15 +2439,12 @@ public final class DynamicCollection {
         /// - Parameter ids: Array of UUIDs to fetch
         /// - Returns: Dictionary mapping UUID to record (nil for missing records)
         public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord] {
-            return try queue.sync {
+            let records = try queue.sync {
                 try requireOpen()
-                var results: [UUID: BlazeDataRecord] = [:]
-                for id in ids {
-                    if let record = try? _fetchNoSync(id: id) {
-                        results[id] = record
-                    }
-                }
-                return results
+                return try RecordReadReport(reading: Set(ids).filter { indexMap[$0] != nil }, with: _fetchNoSync).readableRecords()
+            }
+            return records.reduce(into: [:]) { results, record in
+                if let id = record.storage["id"]?.uuidValue { results[id] = record }
             }
         }
         
@@ -2612,15 +2596,7 @@ public final class DynamicCollection {
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
         internal func _fetchAllNoSync() throws -> [BlazeDataRecord] {
-            try requireOpen()
-            var records: [BlazeDataRecord] = []
-            let ids = Array(indexMap.keys)
-            for id in ids {
-                if let record = try? _fetchNoSync(id: id) {
-                    records.append(record)
-                }
-            }
-            return records
+            try _readAllNoSync().readableRecords()
         }
         
         // MARK: - Query Builder

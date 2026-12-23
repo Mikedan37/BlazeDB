@@ -194,31 +194,16 @@ extension BlazeDBClient {
             // Get current file size
             let oldSize = try collection.store.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             
-            // Fetch all active records without re-entering collection.queue sync.
-            // We are already executing inside collection.queue.sync(flags: .barrier).
-            // Calling collection.fetchAll() here can trigger nested queue.sync and
-            // crash with "dispatch_sync called on queue already owned by current thread".
-            let activeRecords: [BlazeDataRecord]
-            if collection.mvccEnabled {
-                let tx = MVCCTransaction(versionManager: collection.versionManager, pageStore: collection.store)
-                let mvccRecords = try tx.readAll()
-                if mvccRecords.isEmpty && !collection.indexMap.isEmpty {
-                    BlazeLogger.warn("⚠️ VACUUM: MVCC returned 0 records while indexMap has \(collection.indexMap.count) entries; falling back to no-sync legacy fetch.")
-                    activeRecords = try collection._fetchAllNoSync()
-                } else {
-                    activeRecords = mvccRecords
-                }
-            } else {
-                activeRecords = try collection._fetchAllNoSync()
-            }
-            BlazeLogger.info("   📊 Found \(activeRecords.count) active records")
             // The compacted file replaces this one, so a record that cannot be read now would be gone.
+            // We are on collection.queue already, so this must not enter it again.
+            let activeRecords = try (collection.mvccReport() ?? collection._readAllNoSync()).requireComplete()
             guard activeRecords.count >= collection.indexMap.count else {
                 throw BlazeDBError.corruptedData(
                     location: collection.store.fileURL.path,
                     reason: "VACUUM stopped: \(collection.indexMap.count - activeRecords.count) records cannot be read and would be lost"
                 )
             }
+            BlazeLogger.info("   📊 Found \(activeRecords.count) active records")
             
             // Create temporary database
             let tempURL = collection.store.fileURL

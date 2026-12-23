@@ -1254,16 +1254,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             var deletedCount = 0
             try performSafeWrite {
-                #if !BLAZEDB_LINUX_CORE
                 deletedCount = try collection.deleteBatch(allowedIDs)
-                #else
-                for id in allowedIDs {
-                    if try collection.fetch(id: id) != nil {
-                        try collection.delete(id: id)
-                        deletedCount += 1
-                    }
-                }
-                #endif
                 
                 // Log to transaction log
                 for id in allowedIDs {
@@ -1436,14 +1427,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let records = try readCollection { try $0.fetchAll() }.filter { record in
-                // Exclude soft-deleted records
-                guard let isDeleted = record.storage["isDeleted"]?.boolValue else { return true }
-                return !isDeleted
-            }
-            let visibleRecords = shouldEnforceRLS
-                ? rls.filterRecords(operation: .select, records: records)
-                : records
+            let visibleRecords = visible(try readCollection { try $0.fetchAll() })
 
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1462,6 +1446,33 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
     
+    /// Reads every record, and says which ones could not be read and why.
+    ///
+    /// `fetchAll()` returns the readable records and logs the rest. Use this when a missing record
+    /// matters:
+    /// ```swift
+    /// let report = try db.readAll()
+    /// show(report.records)
+    /// for lost in report.unreadable { print(lost.id, lost.reason) }
+    ///
+    /// // All records or an error
+    /// let all = try db.readAll().requireComplete()
+    /// ```
+    /// Nothing is repaired or removed. With row-level security on, `unreadable` can list records
+    /// the current user may not see, because their contents are needed to decide that.
+    public func readAll() throws -> RecordReadReport {
+        try ensureNotClosed()
+        var report = try readCollection { try $0.readAll() }
+        report.records = visible(report.records)
+        return report
+    }
+
+    /// Without soft-deleted records and those the RLS select policy hides.
+    private func visible(_ records: [BlazeDataRecord]) -> [BlazeDataRecord] {
+        let kept = records.filter { $0.storage["isDeleted"]?.boolValue != true }
+        return shouldEnforceRLS ? rls.filterRecords(operation: .select, records: kept) : kept
+    }
+
     /// Get distinct values for a field
     /// - Parameter field: Field name to get unique values for
     /// - Returns: Array of unique field values
@@ -2119,11 +2130,10 @@ public final class BlazeDBClient: @unchecked Sendable {
         // race concurrent reads or collection mutations.
         let snapshot = try collection.queue.sync(flags: .barrier) {
             let indexMap = collection.indexMap
+            // Rollback leaves the pages of a record it has no copy of as they are.
             var baselineRecords: [UUID: BlazeDataRecord] = [:]
-            for id in indexMap.keys {
-                if let record = try collection._fetchNoSync(id: id) {
-                    baselineRecords[id] = record
-                }
+            for record in try collection._fetchAllNoSync() {
+                if let id = record.storage["id"]?.uuidValue { baselineRecords[id] = record }
             }
             return (indexMap, collection.secondaryIndexes, baselineRecords,
                     collection.cachedDeletedPages, collection.nextPageIndex)
