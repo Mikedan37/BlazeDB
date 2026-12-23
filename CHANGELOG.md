@@ -27,6 +27,8 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
+- With MVCC enabled (experimental), every acknowledged write is kept after a crash. The last writes since the catalog was saved used to be lost.
+- `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
 
 ## [2.8.2] - 2026-08-31
 
