@@ -1,8 +1,3 @@
-// Known-issue reproductions. Each test behind a `guard ... BLAZEDB_RUN_KNOWN_ISSUES` line asserts
-// the intended behavior, fails on origin/main, and is skipped unless BLAZEDB_RUN_KNOWN_ISSUES=1,
-// so the suite stays green until the fix lands. The PR that fixes an issue deletes that guard line,
-// and the test then gates every run. Tests without the guard are controls and always run.
-
 import Foundation
 import XCTest
 #if canImport(CryptoKit)
@@ -39,7 +34,6 @@ final class LegacyLayoutPasswordReproTests: XCTestCase {
     }
 
     func testOpenV1Layout_WrongPassword_RefusesAndLeavesMetaUntouched() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: a wrong password opens a database whose .meta is a legacy v1 secure layout") }
         let ids = try makeV1Database()
         let meta = dbURL.deletingPathExtension().appendingPathExtension("meta")
         let metaBefore = try Data(contentsOf: meta)
@@ -71,6 +65,28 @@ final class LegacyLayoutPasswordReproTests: XCTestCase {
         for (i, id) in ids.enumerated() {
             XCTAssertEqual(try db.fetch(id: id)?.storage["value"]?.intValue, i)
         }
+    }
+
+    /// Older versions signed page lists sorted. A record whose first page is not its lowest page then
+    /// has a signature that only matches the sorted form; the right password must still open it.
+    func testOpenV1Layout_SignedWithSortedPages_CorrectPasswordOpensAndWrongPasswordDoesNot() throws {
+        let key = SymmetricKey(data: Data(repeating: 7, count: 32)), other = SymmetricKey(data: Data(repeating: 8, count: 32))
+        let id = UUID()
+        let stored = StorageLayout(indexMap: [id: [9, 2, 5]], nextPageIndex: 10, secondaryIndexes: [:])
+        let sorted = StorageLayout(indexMap: [id: [2, 5, 9]], nextPageIndex: 10, secondaryIndexes: [:])
+        let signature = try StorageLayout.SecureLayout(
+            secureLayoutVersion: 1, layout: sorted, signedPayload: nil, signature: Data(), signedAt: Date()
+        ).expectedSignature(using: key)
+        let v1 = StorageLayout.SecureLayout(
+            secureLayoutVersion: 1, layout: stored, signedPayload: nil, signature: signature, signedAt: Date()
+        )
+        XCTAssertTrue(v1.verify(using: key))
+        XCTAssertFalse(v1.verify(using: other))
+
+        let tampered = StorageLayout(indexMap: [id: [9, 2, 6]], nextPageIndex: 10, secondaryIndexes: [:])
+        XCTAssertFalse(StorageLayout.SecureLayout(
+            secureLayoutVersion: 1, layout: tampered, signedPayload: nil, signature: signature, signedAt: Date()
+        ).verify(using: key), "a changed page list must not verify")
     }
 
     /// Creates a database, then rewrites its .meta in the v1 shape (pattern from
