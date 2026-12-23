@@ -24,6 +24,8 @@ public struct StorageHealth {
     public let wastedSpaceBytes: Int
     public let totalPages: Int
     public let activePages: Int
+    /// Pages no live record uses, including MVCC pages waiting to be reused.
+    /// `wastedSpaceBytes` leaves those reusable pages out while MVCC is on.
     public let obsoletePages: Int
     
     public var wastedPercentage: Double {
@@ -64,16 +66,18 @@ extension BlazeDBClient {
             let pageGCStats = collection.versionManager.pageGC.getStats()
             let persistedDeletedPages = layout.deletedPages.count
             
-            // Persisted deleted pages are true on-disk slack. MVCC `pageGC.freePages` are
-            // reusable slots inside the current file — counting them as "wasted" triggers
-            // auto-vacuum after normal update/GC churn (free list ≫ active data).
+            // Both pools hold pages no live record uses, so both are obsolete. Only
+            // persisted deleted pages count as waste while MVCC is on: its free pages are
+            // reused by the next writes, and counting them would trigger auto-vacuum
+            // after normal update/GC churn (free list ≫ active data).
             let pageSize = 4096
             let totalPages = fileSize / pageSize
-            let reusableMVCCPages = collection.mvccEnabled ? 0 : pageGCStats.freePagesAvailable
-            let obsoletePages = persistedDeletedPages + reusableMVCCPages
+            let freeMVCCPages = pageGCStats.freePagesAvailable
+            let obsoletePages = persistedDeletedPages + freeMVCCPages
+            let wastedPages = persistedDeletedPages + (collection.mvccEnabled ? 0 : freeMVCCPages)
             
             let activeDataBytes = activePages * pageSize
-            let wastedBytes = obsoletePages * pageSize
+            let wastedBytes = wastedPages * pageSize
             
             return StorageHealth(
                 fileSizeBytes: fileSize,
