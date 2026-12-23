@@ -293,6 +293,16 @@ public final class BlazeDBClient: @unchecked Sendable {
         return (candidateKey, nil)
     }
 
+    /// With the data file and the catalog both gone, someone deleted the database and left its WAL.
+    /// This is a new database: the old log must not be replayed into it, and is kept under another name.
+    private static func setAsideLeftoverWAL(of fileURL: URL) throws {
+        let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
+        guard ((try? FileManager.default.attributesOfItem(atPath: walURL.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0 else { return }
+        let asideURL = walURL.appendingPathExtension("orphaned-\(UUID().uuidString)")
+        try FileManager.default.moveItem(at: walURL, to: asideURL)
+        BlazeLogger.warn("Found a WAL without its database; kept it as \(asideURL.lastPathComponent)")
+    }
+
     /// Refuse to open an existing database whose catalog is missing or cannot be loaded,
     /// or whose data file is gone.
     /// Runs before anything writes to the data file or the WAL.
@@ -305,6 +315,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         kdfSalt: Data
     ) throws {
         guard FileManager.default.fileExists(atPath: metaURL.path) else {
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                try setAsideLeftoverWAL(of: fileURL)
+            }
             guard !existingDatabaseArtifactsPresent(for: fileURL) else {
                 throw StorageLayout.missingCatalogError(metaURL: metaURL)
             }
@@ -1576,18 +1589,20 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///   - fields: Dictionary of fields to update
     /// - Throws: BlazeDBError if record not found
     public func updateFields(id: UUID, fields: [String: BlazeDocumentField]) throws {
-        // Fetch current record
+        // Fetch and write under the write lock: update replaces the whole record, so a
+        // concurrent updateFields between our fetch and write would lose its fields.
+        // The plain lock, not performSafeWrite: update's own write already rolls back a
+        // failed store write, and a missing id or a validation error (RLS, constraints,
+        // schema, trigger veto) is not a failed write to roll back.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         guard var record = try fetch(id: id) else {
             throw BlazeDBError.recordNotFound(id: id)
         }
-        
-        // Update specified fields
         for (key, value) in fields {
             record.storage[key] = value
         }
         record.storage["updatedAt"] = .date(Date())
-        
-        // Save
         try update(id: id, with: record)
         BlazeLogger.debug("Partial update: Updated \(fields.count) fields for record \(id)")
     }

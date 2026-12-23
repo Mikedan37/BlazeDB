@@ -109,6 +109,24 @@ final class DamagedCatalogTests: XCTestCase {
         try assertRefused(isCorruptCatalog)
     }
 
+    /// Deleting the two main files is a common way to reset a database.
+    func testWALOfADeletedDatabaseIsKeptAsideAndNotReplayed() throws {
+        let old = try open(url)
+        for i in 0..<5 { try old.insert(BlazeDataRecord(["value": .int(i)])) }
+        old.collection.store.simulateCrashForTests()
+        let log = try Data(contentsOf: wal)
+        XCTAssertGreaterThan(log.count, 0)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.removeItem(at: meta)
+        try withExtendedLifetime(old) {
+            let db = try open(url)
+            XCTAssertEqual(try db.fetchAll().count, 0)
+            try db.insert(BlazeDataRecord(["value": .int(1)]))
+            try db.close()
+            XCTAssertEqual(try files().filter { $0.key.contains(".wal.orphaned-") }.map(\.value), [log])
+        }
+    }
+
     /// `.meta` has complete file protection on iOS, so it cannot be read while the device is locked.
     func testCatalogThatCannotBeReadForNowIsLeftAlone() throws {
         let records = try seed()
