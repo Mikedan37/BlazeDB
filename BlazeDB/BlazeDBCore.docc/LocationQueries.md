@@ -63,7 +63,7 @@ let result = try db.query()
 let records = try result.records
 ```
 
-Filter by `_blazeKind` when multiple ``BlazeStorable`` types share one database file.
+Filter by `_blazeKind` when multiple ``BlazeStorable`` types share one database file. Typed reads such as `fetchAll(User.self)` and `query(User.self)` already skip rows stamped with a different kind.
 
 ## 4. Decode to `[Job]`
 
