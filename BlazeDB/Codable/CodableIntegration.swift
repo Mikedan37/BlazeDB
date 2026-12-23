@@ -30,6 +30,21 @@ import CoreFoundation
 /// - You need custom field translation logic
 public protocol BlazeStorable: Codable, Identifiable where ID == UUID {
     var id: UUID { get set }
+
+    /// Names this type had before. Every row stores the name of its type, and typed reads return
+    /// only rows of their own type, so rows written under an old name need it listed here:
+    /// ```swift
+    /// struct Member: BlazeStorable {          // was: struct User
+    ///     static let previousTypeNames = ["User"]
+    ///     var id: UUID
+    /// }
+    /// ```
+    /// Saving a value stores it under the current name.
+    static var previousTypeNames: [String] { get }
+}
+
+extension BlazeStorable {
+    public static var previousTypeNames: [String] { [] }
 }
 
 // MARK: - Automatic Conversion Helpers
@@ -249,7 +264,7 @@ extension BlazeDBClient {
         guard let record = try self.fetch(id: id) else {
             return nil
         }
-        guard BlazeRecordKind.recordAllowsType(record, T.self) else {
+        guard TypedRows<T>().accepts(record) else {
             return nil
         }
         return try T.fromBlazeRecord(record)
@@ -260,7 +275,7 @@ extension BlazeDBClient {
         guard let record = try await self.fetch(id: id) else {
             return nil
         }
-        guard BlazeRecordKind.recordAllowsType(record, T.self) else {
+        guard TypedRows<T>().accepts(record) else {
             return nil
         }
         return try T.fromBlazeRecord(record)
@@ -268,27 +283,22 @@ extension BlazeDBClient {
     
     /// Fetch all models of a given type.
     ///
-    /// Rows stamped with another type's `_blazeKind` are omitted. Legacy rows
-    /// that have no stored kind are still decoded when their fields match `T`.
+    /// Rows of another type are left out. If you rename a type, see
+    /// ``BlazeStorable/previousTypeNames``. Rows without a stored type are returned when their
+    /// fields match `T`. Rows of `T` that cannot be decoded are left out and logged as an error.
     ///
     /// ```swift
     /// let users = try db.fetchAll(User.self)
     /// ```
     public func fetchAll<T: BlazeStorable>(_ type: T.Type) throws -> [T] {
         let records = try self.fetchAll()
-        return records.compactMap { record in
-            guard BlazeRecordKind.recordAllowsType(record, T.self) else { return nil }
-            return try? T.fromBlazeRecord(record)
-        }
+        return TypedRows<T>().decode(records)
     }
     
     /// Fetch all models of a given type (async).
     public func fetchAll<T: BlazeStorable>(_ type: T.Type) async throws -> [T] {
         let records = try await self.fetchAll()
-        return records.compactMap { record in
-            guard BlazeRecordKind.recordAllowsType(record, T.self) else { return nil }
-            return try? T.fromBlazeRecord(record)
-        }
+        return TypedRows<T>().decode(records)
     }
     
     // MARK: - Update

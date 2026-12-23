@@ -253,8 +253,8 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     
     /// Execute and return typed results
     public func all() throws -> [T] {
-        var query = db.query()
-        query = query.where { BlazeRecordKind.recordAllowsType($0, T.self) }
+        let rows = TypedRows<T>()
+        var query = db.query().where(rows.accepts)
         
         // Apply filters
         for filter in filters {
@@ -275,16 +275,13 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
         }
         
         let records = try query.all()
-        return records.compactMap { record in
-            guard BlazeRecordKind.recordAllowsType(record, T.self) else { return nil }
-            return try? T.fromBlazeRecord(record)
-        }
+        return rows.decode(records)
     }
     
     /// Execute async
     public func all() async throws -> [T] {
-        var query = db.query()
-        query = query.where { BlazeRecordKind.recordAllowsType($0, T.self) }
+        let rows = TypedRows<T>()
+        var query = db.query().where(rows.accepts)
         
         for filter in filters {
             query = query.where(filter)
@@ -302,10 +299,7 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
         }
         
         let records = try await query.all()
-        return records.compactMap { record in
-            guard BlazeRecordKind.recordAllowsType(record, T.self) else { return nil }
-            return try? T.fromBlazeRecord(record)
-        }
+        return rows.decode(records)
     }
     
     /// Get first result

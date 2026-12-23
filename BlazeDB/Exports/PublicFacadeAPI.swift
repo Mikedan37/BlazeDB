@@ -144,7 +144,9 @@ extension BlazeDBClient {
         guard let record = try fetch(id: id) else { return nil }
         if let ns {
             let want = ns.lowercased()
-            if let have = record.storage[BlazeRecordKind.storageKey]?.stringValue?.lowercased(), have != want {
+            let names = BlazeRecordKind.names(of: T.self)
+            if let have = record.storage[BlazeRecordKind.storageKey]?.stringValue?.lowercased(), have != want,
+               !(names.contains(want) && names.contains(have)) {
                 return nil
             }
         }
