@@ -207,6 +207,9 @@ final class GraphQueryTool: BaseMCPTool {
             return ISO8601DateFormatter().string(from: date)
         } else if let uuid = value as? UUID {
             return uuid.uuidString
+        } else if let double = value as? Double, !double.isFinite {
+            // JSON has no NaN or infinity, and JSONSerialization raises on them
+            return String(double)
         } else {
             return value
         }

@@ -228,6 +228,52 @@ final class RecordCacheLifecycleTests: XCTestCase {
         RecordCache.release(forDatabase: registryPath, token: successor.token)
     }
 
+    /// #455: a public caller cannot unregister or empty the cache of a database that is still open.
+    func testRemoveForDatabaseLeavesALiveOwnersCacheAlone() throws {
+        let recordID = UUID()
+        let client = try makeClient("record-cache-live-owner",
+                                    at: tempDir.appendingPathComponent("record-cache-live-owner.blazedb"))
+        try client.insert(BlazeDataRecord(["payload": .string("live")]), id: recordID)
+        XCTAssertNotNil(try client.fetch(id: recordID), "fixture must cache a decoded record")
+        let registryPath = client.collection.fileURL.path
+
+        RecordCache.removeForDatabase(registryPath)
+        XCTAssertTrue(RecordCache.forDatabase(registryPath) === client.collection.recordCache,
+                      "the open database must keep the registry entry for its path")
+        XCTAssertEqual(client.collection.recordCache.get(id: recordID)?.storage["payload"]?.stringValue, "live",
+                       "the open database's cache must keep its records")
+        try client.close()
+    }
+
+    /// #455: an entry that no database owns is still emptied and unregistered.
+    func testRemoveForDatabaseRemovesAnUnownedEntry() {
+        let registryPath = tempDir.appendingPathComponent("registry-unowned.blazedb").path
+        let recordID = UUID()
+        let unowned = RecordCache.forDatabase(registryPath)
+        unowned.set(id: recordID, record: BlazeDataRecord(["payload": .string("unowned")]))
+
+        RecordCache.removeForDatabase(registryPath)
+        defer { RecordCache.removeForDatabase(registryPath) }
+        XCTAssertNil(unowned.get(id: recordID), "a removed cache must be emptied, not merely unregistered")
+        XCTAssertFalse(RecordCache.forDatabase(registryPath) === unowned,
+                       "a removed cache must not stay registered")
+    }
+
+    /// #455: a decode written through `forDatabase` after a release must not reach the next owner.
+    func testAcquireNeverInheritsADecodeWrittenToAReleasedPath() {
+        let registryPath = tempDir.appendingPathComponent("registry-released.blazedb").path
+        let recordID = UUID()
+        let released = RecordCache.acquire(forDatabase: registryPath)
+        RecordCache.release(forDatabase: registryPath, token: released.token)
+        RecordCache.forDatabase(registryPath)
+            .set(id: recordID, record: BlazeDataRecord(["payload": .string("between-sessions")]))
+
+        let reopened = RecordCache.acquire(forDatabase: registryPath)
+        XCTAssertNil(reopened.cache.get(id: recordID),
+                     "a new acquisition must not see a decode written while the path was unowned")
+        RecordCache.release(forDatabase: registryPath, token: reopened.token)
+    }
+
     /// #307: lazy-field fetches must use the owning database's cache, not the
     /// process-global UUID-only cache shared by unrelated databases.
     func testLazyFieldFetchDoesNotReuseSharedCacheAcrossDatabaseInstances() throws {

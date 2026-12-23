@@ -356,7 +356,8 @@ public final class GraphQuery<T> {
     /// Execute graph query and return XY points
     /// 
     /// Returns: Array of BlazeGraphPoint<X, Y> where:
-    /// - X is Date (if date binning) or the field type
+    /// - X is Date (if date binning) or the grouped value as String, Int, Double, Bool, Date or UUID;
+    ///   any other value, or a missing field, is its group key text (see `GroupedAggregationResult.groups`)
     /// - Y is Double (for numeric aggregations) or Int (for count)
     public func toPoints() throws -> [BlazeGraphPoint<any Sendable, any Sendable>] {
         guard let xField = xField else {
@@ -482,7 +483,8 @@ public final class GraphQuery<T> {
         // Convert grouped results to graph points
         var points: [BlazeGraphPoint<any Sendable, any Sendable>] = []
         
-        for (groupKey, aggregationResult) in groupedResult.groups {
+        // Key order, which the stable sort by X keeps for equal X values (5 and 5.0).
+        for (groupKey, aggregationResult) in groupedResult.groups.sorted(by: { $0.key < $1.key }) {
             BlazeLogger.trace("Graph query: Processing group: key=\(groupKey), aggregationResult=\(aggregationResult)")
             // Extract X value (must be Sendable)
             let xValue: any Sendable
@@ -497,8 +499,8 @@ public final class GraphQuery<T> {
                     continue
                 }
             } else {
-                // Category grouping: use group key as-is (String is Sendable)
-                xValue = groupKey as String
+                // Category grouping: use the grouped value itself, or its key text if it has no scalar type
+                xValue = scalarValue(groupedResult.fieldValues[groupKey]) ?? groupKey
             }
             
             // Extract Y value (must be Sendable)
@@ -591,9 +593,22 @@ public final class GraphQuery<T> {
         return pathString
     }
     
+    /// The single grouped value as its Swift type, or nil if it is missing or not a scalar
+    private func scalarValue(_ fieldValues: [BlazeDocumentField?]?) -> (any Sendable)? {
+        guard let fieldValues = fieldValues, fieldValues.count == 1, let value = fieldValues[0] else { return nil }
+        switch value {
+        case .string(let v): return v
+        case .int(let v): return v
+        case .double(let v): return v
+        case .bool(let v): return v
+        case .date(let v): return v
+        case .uuid(let v): return v
+        case .data, .array, .dictionary, .vector, .null: return nil
+        }
+    }
+    
     private func parseDateFromGroupKey(_ key: String, bin: BlazeDateBin) -> Date? {
-        // Group key format depends on how AggregationEngine formats it
-        // It uses fieldToString which returns ISO8601 for dates
+        // toPoints() spells binned dates as ISO8601
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         
@@ -681,26 +696,38 @@ public final class GraphQuery<T> {
         ascending: Bool
     ) -> [BlazeGraphPoint<any Sendable, any Sendable>] {
         return points.sorted { p1, p2 in
-            let comparison: Bool
-            // Compare X values
-            if let d1 = p1.x as? Date, let d2 = p2.x as? Date {
-                comparison = d1 < d2
-            } else if let s1 = p1.x as? String, let s2 = p2.x as? String {
-                comparison = s1 < s2
-            } else if let n1 = p1.x as? (any Numeric), let n2 = p2.x as? (any Numeric) {
-                // Numeric comparison
-                if let d1 = n1 as? Double, let d2 = n2 as? Double {
-                    comparison = d1 < d2
-                } else if let i1 = n1 as? Int, let i2 = n2 as? Int {
-                    comparison = i1 < i2
-                } else {
-                    return false
-                }
-            } else {
-                return false
-            }
-            // Apply sort order
-            return ascending ? comparison : !comparison
+            ascending ? xPrecedes(p1.x, p2.x) : xPrecedes(p2.x, p1.x)
+        }
+    }
+    
+    /// Ascending X order: false before true, then numbers (NaN last), dates, UUIDs and strings
+    private func xPrecedes(_ lhs: any Sendable, _ rhs: any Sendable) -> Bool {
+        switch (lhs, rhs) {
+        case let (l as Bool, r as Bool): return !l && r
+        case let (l as Date, r as Date): return l < r
+        case let (l as UUID, r as UUID): return l.uuidString < r.uuidString
+        case let (l as String, r as String): return l < r
+        default:
+            if let l = numericSortKey(lhs), let r = numericSortKey(rhs) { return l < r }
+            return kindRank(lhs) < kindRank(rhs)
+        }
+    }
+    
+    /// NaN after the rest, then the value as a Double, then as an Int, since large Ints can share a Double
+    private func numericSortKey(_ x: any Sendable) -> (Int, Double, Int)? {
+        if let int = x as? Int { return (0, Double(int), int) }
+        guard let double = x as? Double else { return nil }
+        if double.isNaN { return (1, 0, 0) }
+        return (0, double, Int(exactly: double) ?? Int.max)
+    }
+    
+    private func kindRank(_ x: any Sendable) -> Int {
+        switch x {
+        case is Bool: return 0
+        case is Int, is Double: return 1
+        case is Date: return 2
+        case is UUID: return 3
+        default: return 4
         }
     }
 }
