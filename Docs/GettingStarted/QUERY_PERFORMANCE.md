@@ -168,14 +168,14 @@ Different values never share a key in `grouped.groups`. For one field the key is
 | missing field | `null` |
 | `.null` | `null:` |
 | int, double, bool, uuid | its text: `5`, `5.0`, `true`, uppercase UUID |
-| date | ISO 8601 (`2026-01-01T00:00:00Z`); with a fraction of a second, `date:` + seconds since the reference date |
+| date | ISO 8601 (`2026-01-01T00:00:00Z`); `date:` + seconds since the reference date when that text does not read back as the same date, as with a fraction of a second |
 | data | `data:` + base64 |
 | array | `array:` + each element's key as a component |
 | dictionary | `dict:` + each name and its value's key as components, in name order |
 | vector | `vector:` + its numbers joined by `,` |
 | string | the string itself; `string:` + the string when that text is another value's key (`5`, `true`, `null`) or starts with one of these tags |
 
-A component is `<length>:<text>`, with `%` and non-ASCII bytes percent-encoded, so `[1, "a"]` is `array:1:11:a`.
+A component is `<length>:<text>`: the text is Unicode-normalized (NFC), then its `%` and non-ASCII bytes are percent-encoded, and the length is that of the encoded text. `[1, "a"]` is `array:1:11:a`, and `["é"]` is `array:6:%C3%A9`.
 
 Keys of several GROUP BY fields are joined by `+`; inside each field's key `%` becomes `%25` and `+` becomes `%2B`. A single field is not escaped, so `groups["C++"]` works.
 

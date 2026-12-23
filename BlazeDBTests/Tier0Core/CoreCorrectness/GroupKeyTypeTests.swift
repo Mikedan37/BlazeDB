@@ -115,9 +115,11 @@ final class GroupKeyTypeTests: XCTestCase {
         return db
     }
 
-    /// Dynamic type and text of every X, in the order the graph presents them.
-    private func plottedX(_ values: [BlazeDocumentField?]) throws -> [String] {
-        try seed(values, field: "bucket").graph().x("bucket").y(.count).toPoints().map { point in
+    /// Dynamic type and text of every X in `bucket`, in the order the graph presents them.
+    /// Dates read as seconds since the reference date, so that fractions show.
+    private func plottedX(_ db: BlazeDBClient, ascending: Bool = true) throws -> [String] {
+        try db.graph().x("bucket").y(.count).sorted(ascending: ascending).toPoints().map { point in
+            if let date = point.x as? Date { return "Date \(date.timeIntervalSinceReferenceDate)" }
             let x: Any = point.x
             return "\(type(of: x)) \(x)"
         }
@@ -198,8 +200,12 @@ final class GroupKeyTypeTests: XCTestCase {
         XCTAssertEqual(grouped(separators).groups.count, separators.count)
     }
 
-    func testUnambiguousKeysKeepTheirSpelling() throws {
+    func testKeysHaveTheirDocumentedSpelling() throws {
         let uuid = try XCTUnwrap(UUID(uuidString: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"))
+        let letters: [String: BlazeDocumentField] = [
+            "a": .int(1), "b": .int(2), "c": .int(3), "d": .int(4),
+            "e": .int(5), "f": .int(6), "g": .int(7), "h": .int(8)
+        ]
         let expected: [(BlazeDocumentField?, String)] = [
             (.string("open"), "open"),
             (.string("C++"), "C++"),
@@ -210,7 +216,14 @@ final class GroupKeyTypeTests: XCTestCase {
             (.uuid(uuid), "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"),
             (.date(wholeSecond), "2026-01-01T00:00:00Z"),
             (.data(Data("open".utf8)), "data:b3Blbg=="),
-            (nil, "null")
+            (nil, "null"),
+            // Tagged, because the bare text would be another value's key.
+            (.string("5"), "string:5"),
+            (.date(wholeSecond.addingTimeInterval(0.25)), "date:788918400.25"),
+            (.vector([1, 2]), "vector:1.0,2.0"),
+            (.dictionary(letters), "dict:1:a1:11:b1:21:c1:31:d1:41:e1:51:f1:61:g1:71:h1:8"),
+            // Composed to one letter first; the length counts the encoded text.
+            (.array([.string("e\u{301}%")]), "array:9:%C3%A9%25")
         ]
         for (value, key) in expected {
             XCTAssertEqual(grouped(column: [value]).keys, [key])
@@ -278,22 +291,42 @@ final class GroupKeyTypeTests: XCTestCase {
         XCTAssertEqual(try db.graph().x("owner").y(.count).toPoints().map { $0.x as? UUID }, [low, high])
     }
 
-    func testMixedNumbersAndStringsHaveOneOrder() throws {
-        // The two integers share one nearest Double, so they only order as integers.
+    func testMixedKindsHaveOneOrderInEachDirection() throws {
+        let low = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let high = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000000"))
+        // The two large integers share one nearest Double, and they and the two dates have keys
+        // that sort the other way round, so neither pair is ordered by its Double or its key.
         let values: [BlazeDocumentField?] = [
-            .string("b"), .double(.nan), .int(9_007_199_254_740_993), .double(2.5), .string("10"), .double(3),
-            .int(10), .int(9_007_199_254_740_992), .string("a"), .int(3), .int(2)
+            .string("b"), .double(.nan), .int(-9_007_199_254_740_992), .uuid(high), .double(2.5), .bool(true),
+            .string("10"), .double(3), .date(wholeSecond.addingTimeInterval(1)), .int(10), .uuid(low),
+            .int(-9_007_199_254_740_993), .string("a"), .bool(false), .int(3),
+            .date(wholeSecond.addingTimeInterval(0.25)), .int(2)
         ]
+        let db = try seed(values, field: "bucket")
 
-        XCTAssertEqual(try plottedX(values), [
-            "Int 2", "Double 2.5", "Int 3", "Double 3.0", "Int 10",
-            "Int 9007199254740992", "Int 9007199254740993", "Double nan",
+        XCTAssertEqual(try plottedX(db), [
+            "Bool false", "Bool true",
+            "Int -9007199254740993", "Int -9007199254740992",
+            "Int 2", "Double 2.5", "Int 3", "Double 3.0", "Int 10", "Double nan",
+            "Date 788918400.25", "Date 788918401.0",
+            "UUID 00000000-0000-0000-0000-000000000001", "UUID F0000000-0000-0000-0000-000000000000",
             "String 10", "String a", "String b"
+        ])
+        // Equal X values (3 and 3.0) keep their order in both directions.
+        XCTAssertEqual(try plottedX(db, ascending: false), [
+            "String b", "String a", "String 10",
+            "UUID F0000000-0000-0000-0000-000000000000", "UUID 00000000-0000-0000-0000-000000000001",
+            "Date 788918401.0", "Date 788918400.25",
+            "Double nan", "Int 10", "Int 3", "Double 3.0", "Double 2.5", "Int 2",
+            "Int -9007199254740992", "Int -9007199254740993",
+            "Bool true", "Bool false"
         ])
     }
 
     func testValuesWithoutAScalarXKeepTheirKeyText() throws {
-        XCTAssertEqual(try plottedX([nil, .null, .data(Data("open".utf8)), .array([.int(1)])]), [
+        let db = try seed([nil, .null, .data(Data("open".utf8)), .array([.int(1)])], field: "bucket")
+
+        XCTAssertEqual(try plottedX(db), [
             "String array:1:1", "String data:b3Blbg==", "String null", "String null:"
         ])
     }

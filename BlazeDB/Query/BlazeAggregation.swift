@@ -74,7 +74,7 @@ public struct GroupedAggregationResult: Codable, Equatable {
     /// - missing field: `null`; `.null`: `null:`
     /// - int, double, bool, uuid: the value's text (`5`, `5.0`, `true`, uppercase UUID)
     /// - date: ISO 8601 (`2026-01-01T00:00:00Z`), or `date:` + seconds since the reference date
-    ///   when that text would lose a fraction of a second
+    ///   when that text does not read back as the same date
     /// - data: `data:` + base64
     /// - vector: `vector:` + its numbers joined by `,`
     /// - array: `array:` + each element's key as a component
@@ -82,7 +82,8 @@ public struct GroupedAggregationResult: Codable, Equatable {
     /// - string: the string itself, or `string:` + the string when it is the key of another kind
     ///   of value (`5`, `true`, `null`) or starts with one of these tags
     ///
-    /// A component is `<length>:<text>`, with `%` and non-ASCII bytes percent-encoded. Several
+    /// A component is `<length>:<text>`: the text is Unicode-normalized (NFC), then its `%` and
+    /// non-ASCII bytes are percent-encoded, and the length is that of the encoded text. Several
     /// GROUP BY fields are joined by `+`, with `%` and `+` inside a field's key written `%25` and `%2B`.
     public var groups: [String: AggregationResult]
     
