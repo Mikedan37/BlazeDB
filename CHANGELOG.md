@@ -27,6 +27,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
+- In the opt-in unified WAL mode of `PageStore`, a commit, abort or checkpoint whose `fsync` fails now throws, and recovery does not bring that commit back ([#459](https://github.com/Mikedan37/BlazeDB/issues/459)). `BlazeDBClient` does not use this mode.
 
 ## [2.8.2] - 2026-08-31
 
