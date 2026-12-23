@@ -122,6 +122,7 @@ if (db == NULL) {
 | The catalog cannot be decoded, or is missing next to a data file that is not empty. This includes a file that is not a BlazeDB database | `CORRUPT` |
 | The data file is missing or empty and the write-ahead log (`.wal`) is empty, but the catalog lists records | `CORRUPT` |
 | The salt file of an existing database is empty, or the write-ahead log is damaged in the middle | `CORRUPT` |
+| The write-ahead log holds records that this database's key cannot decrypt, for example because it belongs to another database. A log written by v2.8.2 or earlier is not checked for this | `CORRUPT` |
 | The format version of the database is not supported or cannot be read | `UNSUPPORTED_VERSION` |
 | A file could not be opened, the catalog or the salt could not be read, or a file other than the data file could not be written, for example because of its permissions | `IO_ERROR` |
 | The database is already open, in this process or another | `IO_ERROR` |
@@ -132,12 +133,12 @@ if (db == NULL) {
 Some causes cannot be told apart, or hide another one:
 
 - **Wrong password or altered files.** The password is checked through the catalog's signature. An altered catalog and an altered or lost salt fail the same check, so all of them are `AUTH_FAILED`, and the message says so. Once a process has opened a database, it recognizes a wrong password for it directly, as long as the salt has not changed.
-- **Unsigned catalogs.** BlazeDB 1.0 did not sign the catalog, and later versions could leave an unsigned one behind when the process was killed soon after a restore or an async vacuum. A wrong password for a database with an unsigned catalog, if it has records, is `CORRUPT`, because the records then do not match the catalog.
+- **Unsigned catalogs.** BlazeDB 1.0 did not sign the catalog, and later versions could leave an unsigned one behind when the process was killed soon after a restore or an async vacuum. A wrong password for a database with an unsigned catalog, if it has records, is `CORRUPT`, because its records cannot be decrypted.
 - **Weak passwords.** A password that fails the policy is `INVALID_ARGUMENT` before the catalog, the data file or the write-ahead log is checked, also for an existing database. Once the process has opened that database, it is `AUTH_FAILED` like any other wrong password.
 - **Unreachable directories.** A parent directory that the process may not reach, because of the permissions of a directory above it, is reported as missing, so it is `INVALID_ARGUMENT` and not `IO_ERROR`. A parent directory that can be reached but not written is `IO_ERROR`.
 - **Paths with `..`.** A relative path is first resolved against the working directory, which removes its `..` components, so `../app.blazedb` opens. An absolute path with a `..` component is `INVALID_ARGUMENT`, and so is any path with `..` inside a name, such as `a..b.blazedb`.
 - **Damaged records.** Open does not check the data pages of a database with a signed catalog, so one with a damaged page still opens. A write-ahead log that is cut off at its end opens too, without the incomplete write.
-- **Failed log replay.** The engine does not tell the C layer why writing the log back to the data file failed. That failure, a full disk included, is `INTERNAL_ERROR` for now. A later release may give it, or any other `INTERNAL_ERROR`, a more specific code, so treat an unknown code as a failure.
+- **Failed log replay.** The engine does not always tell the C layer why writing the log back to the data file failed. Such a failure, a full disk included, can be `INTERNAL_ERROR` for now. A later release may give it, or any other `INTERNAL_ERROR`, a more specific code, so treat an unknown code as a failure.
 
 Ownership, lifetime and threads:
 
