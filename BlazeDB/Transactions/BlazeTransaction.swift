@@ -144,7 +144,7 @@ public final class BlazeTransaction {
             ])
         }
 
-        let stagedPages = context.commitUnified().sorted { $0.key < $1.key }
+        let stagedPages = context.pagesForUnifiedCommit().sorted { $0.key < $1.key }
 
         // Phase 1: Encrypt all pages and append to WAL
         var encryptedBuffers: [(index: Int, buffer: Data)] = []
@@ -171,6 +171,8 @@ public final class BlazeTransaction {
 
         // Phase 2: WAL commit — this fsyncs the WAL. Durability guarantee.
         try dm.appendCommit(transactionID: txID)
+        // From here on recovery applies it, so an error below must not leave it open for a rollback.
+        state = .committed
 
         // Phase 3: Apply pages to the main file (WAL is now durable)
         for pageID in deletedPageIDs {
@@ -182,6 +184,7 @@ public final class BlazeTransaction {
 
         // Phase 4: fsync main file
         try store.fileHandle.compatSynchronize()
+        context.finishUnifiedCommit()
     }
 
     /// Legacy commit: delegate to TransactionContext → TransactionLog → PageStore.

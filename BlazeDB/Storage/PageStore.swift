@@ -423,6 +423,9 @@ public final class PageStore: @unchecked Sendable {
             }
             stagedPageImages.removeAll()
             stagedPlaintext.removeAll()
+            // Without a commit record, recovery ignores what the unified WAL holds of them.
+            pendingUnifiedAutoTransactionID = nil
+            pendingUnifiedBufferedWrites.removeAll()
         }
     }
 
