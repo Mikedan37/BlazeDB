@@ -363,15 +363,10 @@ extension BlazeDBClient {
     public func clearReuseablePages() throws {
         BlazeLogger.warn("⚠️  Clearing reuseable pages pool")
         
-        var layout = try StorageLayout.loadSecure(
-            from: metaURL,
-            signingKey: encryptionKey,
-            password: collection.password,
-            salt: collection.kdfSalt,
-            allowUnsignedLayoutFallback: true
-        )
-        layout.deletedPages.removeAll()
-        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+        try collection.exclusively {
+            collection.cachedDeletedPages.removeAll()
+            try collection.saveLayout()
+        }
         
         BlazeLogger.info("✅ Reuseable pages cleared")
     }

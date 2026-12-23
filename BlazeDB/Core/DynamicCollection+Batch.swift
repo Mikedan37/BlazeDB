@@ -505,27 +505,9 @@ extension DynamicCollection {
             // Phase 3: Update search index (batch mode)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Updating search index...")
             let searchStart = Date()
-            // CRITICAL: Use loadSecure to maintain signature consistency
-            // Use inline salt since defaultSalt is fileprivate
-            if let layout = try? StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt),
-               let index = layout.searchIndex,
-               !layout.searchIndexedFields.isEmpty {
-                // Batch index all records at once
-                index.indexRecords(insertedRecords, fields: layout.searchIndexedFields)
-                // Keep runtime cache consistent so search sees batch writes immediately.
-                cachedSearchIndex = index
-                cachedSearchIndexedFields = layout.searchIndexedFields
-                
-                var updatedLayout = layout
-                updatedLayout.searchIndex = index
-                do {
-                    // CRITICAL: Use saveSecure to maintain HMAC signature protection
-                    // This ensures signature verification succeeds on next database open
-                    try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                } catch {
-                    // Log warning but don't fail batch insert - search index update is non-critical
-                    BlazeLogger.warn("⚠️ Failed to save search index after batch insert: \(error)")
-                }
+            // Phase 4 saves the index together with the rest of the catalog.
+            if let index = cachedSearchIndex, !cachedSearchIndexedFields.isEmpty {
+                index.indexRecords(insertedRecords, fields: cachedSearchIndexedFields)
             }
             let searchDuration = Date().timeIntervalSince(searchStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Search index update complete in \(String(format: "%.2f", searchDuration * 1000))ms")
