@@ -117,6 +117,13 @@ final class TypedFetchKindIsolationTests: XCTestCase {
         let byInvoiceKey: Member? = try db.get("invoice:\(old.id.uuidString)")
         XCTAssertNil(byInvoiceKey)
 
+        let inNewNamespace: [Member] = try db.query("member").all()
+        XCTAssertEqual(inNewNamespace, [member])
+        let inOldNamespace: [Member] = try db.query("user").where("name", equals: "Ada").limit(1).all()
+        XCTAssertEqual(inOldNamespace, [member])
+        let inOtherNamespace: Member? = try db.query("invoice").first()
+        XCTAssertNil(inOtherNamespace)
+
         // Saving moves the row to the new name.
         member.name = "Ada L."
         try db.update(member)

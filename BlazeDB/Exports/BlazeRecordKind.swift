@@ -21,10 +21,15 @@ public enum BlazeRecordKind {
 /// Picks the rows of one typed read. Rows of another kind are not `T`, even when they would decode:
 /// Codable ignores fields it does not know, and writing such a value back would replace the row.
 final class TypedRows<T: BlazeStorable>: @unchecked Sendable {
-    private let names = BlazeRecordKind.names(of: T.self)
+    private let names: Set<String>
     private let lock = NSLock()
     private var foundOwnKind = false
     private var otherKinds: Set<String> = []
+
+    /// - Parameter namespace: Another kind the caller asked for by name.
+    init(also namespace: String? = nil) {
+        names = BlazeRecordKind.names(of: T.self).union(namespace.map { [$0] } ?? [])
+    }
 
     /// Rows without a kind come from versions that did not store one, or from untyped inserts.
     func accepts(_ record: BlazeDataRecord) -> Bool {
