@@ -264,6 +264,24 @@ final class DamagedCatalogTests: XCTestCase {
         XCTAssertThrowsError(try open(url, password: "Another-Password-2026!"))
     }
 
+    /// A disk error in the middle of a large record says nothing about the record.
+    func testUnsignedCatalogIsNotCalledCorruptWhenAnOverflowPageCannotBeRead() throws {
+        try seed()
+        let key = try signingKey()
+        var layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
+        layout.indexMap = layout.indexMap.filter { $0.value.count > 1 }
+        let main = try XCTUnwrap(layout.indexMap.values.first?.first)
+        let store = try PageStore(fileURL: url, key: key)
+        defer { store.close() }
+        XCTAssertNotNil(try store.readPage(index: main), "cached now, so only its overflow pages are still read from the file")
+
+        PageStore._setReadFailureForTests(EIO)
+        defer { PageStore._setReadFailureForTests(nil) }
+        XCTAssertThrowsError(try layout.checked(against: store, metaURL: meta)) { error in
+            XCTAssertTrue(error is PageStore.IOError, "unexpected error: \(error)")
+        }
+    }
+
     private func signingKey() throws -> SymmetricKey {
         let db = try open(url)
         defer { try? db.close() }
