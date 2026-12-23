@@ -342,7 +342,10 @@ public final class BlazeDBClient: @unchecked Sendable {
             guard StorageLayout.unsignedLayout(at: metaURL) == nil else { return }
             let failure = StorageLayout.openFailure(for: error, metaURL: metaURL)
             if failure is BlazeDBError { throw failure }
-            throw BlazeDBError.transactionFailed("❌ Failed to initialize storage: \(failure.localizedDescription)")
+            throw BlazeDBError.transactionFailed(
+                "❌ Failed to initialize storage: \(failure.localizedDescription)",
+                underlyingError: failure
+            )
         }
     }
 
@@ -670,7 +673,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             if let blazeError = error as? BlazeDBError {
                 throw blazeError
             }
-            throw BlazeDBError.transactionFailed(errorMsg)
+            throw BlazeDBError.transactionFailed(errorMsg, underlyingError: error)
         }
 
         // Migration and recovery
@@ -713,7 +716,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             // Log lifecycle event (structured)
             BlazeLogger.error("📊 [LIFECYCLE] recovery_failed reason=\(error.localizedDescription)")
 
-            throw BlazeDBError.transactionFailed(errorMsg)
+            throw BlazeDBError.transactionFailed(errorMsg, underlyingError: error)
         }
 
         Self.commitSessionIfNeeded(

@@ -35,6 +35,15 @@
  *     finished closing the database.
  *   - Buffers from blazedb_get stay valid after blazedb_close and still need
  *     blazedb_free.
+ *
+ * Open errors:
+ *   - blazedb_last_error and blazedb_last_error_message describe the most recent
+ *     blazedb_open on the calling thread. No other function changes them.
+ *   - Both are per thread: call them on the thread that called blazedb_open. A
+ *     Go program needs runtime.LockOSThread around the calls.
+ *   - The library owns the message. Do not free it. It is valid until the next
+ *     blazedb_open on the same thread or until that thread ends.
+ *   - Branch on the code. The text may change between releases.
  */
 
 #include <stddef.h>
@@ -58,13 +67,34 @@ typedef enum {
     BLAZEDB_UNSUPPORTED_VERSION = 7 /* only from blazedb_last_error */
 } BlazeDBResult;
 
-/** Open or create an encrypted database at path. Returns NULL on failure. */
+/**
+ * Open or create an encrypted database at path. Returns NULL on failure;
+ * blazedb_last_error then says why.
+ */
 BlazeDB *blazedb_open(const char *path, const char *password);
 
-/** Result of the most recent blazedb_open on the calling thread. */
+/**
+ * Result of the most recent blazedb_open on the calling thread. BLAZEDB_OK after
+ * a success, or when this thread has not called blazedb_open.
+ *
+ *   BLAZEDB_AUTH_FAILED          Wrong password. A catalog (.meta) or salt (.salt)
+ *                                that was altered, or a lost salt, looks the same.
+ *   BLAZEDB_CORRUPT              A database file is damaged or missing, or the
+ *                                file is not a BlazeDB database.
+ *   BLAZEDB_UNSUPPORTED_VERSION  The format version is not supported.
+ *   BLAZEDB_IO_ERROR             Permission or I/O error, or the database is
+ *                                already open.
+ *   BLAZEDB_INVALID_ARGUMENT     NULL or empty argument, weak password, a path
+ *                                with "..", or a missing parent directory.
+ *   BLAZEDB_INTERNAL_ERROR       Anything else; see the message.
+ */
 BlazeDBResult blazedb_last_error(void);
 
-/** Text for blazedb_last_error. Never NULL. Owned by the library: do not free it. */
+/**
+ * UTF-8 detail for blazedb_last_error. Never NULL; "" when the code is
+ * BLAZEDB_OK. Never contains the password; can contain file paths and line
+ * breaks.
+ */
 const char *blazedb_last_error_message(void);
 
 /** Close a database opened with blazedb_open. NULL, closed and never-issued handles are ignored. */
