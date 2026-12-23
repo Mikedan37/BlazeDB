@@ -88,6 +88,16 @@ public func blazedb_open(
     }
 }
 
+@_cdecl("blazedb_last_error")
+public func blazedb_last_error() -> Int32 {
+    0
+}
+
+@_cdecl("blazedb_last_error_message")
+public func blazedb_last_error_message() -> UnsafePointer<CChar> {
+    UnsafeRawPointer(("" as StaticString).utf8Start).assumingMemoryBound(to: CChar.self)
+}
+
 @_cdecl("blazedb_close")
 public func blazedb_close(_ db: OpaquePointer?) {
     registryLock.lock()

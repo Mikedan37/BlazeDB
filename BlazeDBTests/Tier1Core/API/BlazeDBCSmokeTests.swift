@@ -29,6 +29,32 @@ private func deleteValue(_ db: OpaquePointer?, _ key: String) -> Int32 {
     blazedb_delete(db, key)
 }
 
+private func lastErrorMessage() -> String {
+    String(cString: blazedb_last_error_message())
+}
+
+/// Checks that open returns NULL and reports `code` with a message, and returns the message.
+@discardableResult
+private func assertOpenFails(
+    _ path: String?,
+    password: String? = "DemoPass123!",
+    code: Int32,
+    _ cause: String,
+    line: UInt = #line
+) -> String {
+    let db = blazedb_open(path, password)
+    XCTAssertNil(db, "\(cause): open must return NULL", line: line)
+    blazedb_close(db)
+
+    let message = lastErrorMessage()
+    XCTAssertEqual(blazedb_last_error(), code, "\(cause): \(message)", line: line)
+    XCTAssertFalse(message.isEmpty, "\(cause): a failed open must have a message", line: line)
+    if let password, !password.isEmpty {
+        XCTAssertFalse(message.contains(password), "\(cause): the message must not contain the password", line: line)
+    }
+    return message
+}
+
 /// Exercises the stable C ABI via the Swift @_cdecl entry points.
 final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
     func testOpenPutGetFreeDeleteClose() throws {
@@ -98,6 +124,172 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         XCTAssertNil(path.withCString { pathC in
             "".withCString { blazedb_open(pathC, $0) }
         })
+    }
+
+    // MARK: - Last open error
+
+    /// A closed database with one value, alone in its directory.
+    private func makeClosedDatabase() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("c-abi-last-error-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+
+        let url = directory.appendingPathComponent("app.blazedb")
+        let db = try openDatabase(at: url)
+        XCTAssertEqual(putValue(db, "key", [1]), 0)
+        blazedb_close(db)
+        return url
+    }
+
+    private func sidecar(_ ext: String, of url: URL) -> URL {
+        url.deletingPathExtension().appendingPathExtension(ext)
+    }
+
+    func testLastErrorReportsWrongPassword() throws {
+        let url = try makeClosedDatabase()
+        assertOpenFails(url.path, password: "WrongPass456!", code: 5, "wrong password after a successful open")
+
+        // As in a new process: the engine then finds a wrong password only through the catalog signature.
+        BlazeDBClient.clearSessionKeys()
+        let message = assertOpenFails(url.path, password: "WrongPass456!", code: 5, "wrong password on a first open")
+        for cause in ["password", ".meta", ".salt"] {
+            XCTAssertTrue(message.contains(cause), "the message must name every possible cause: \(message)")
+        }
+    }
+
+    func testLastErrorReportsDamagedFiles() throws {
+        let damages: [(cause: String, ext: String, content: Data?, mention: String)] = [
+            ("garbage catalog", "meta", Data("garbage".utf8), "app.meta"),
+            ("missing catalog", "meta", nil, "app.meta"),
+            ("damage in the middle of the write-ahead log", "wal", Data(repeating: 0x5A, count: 64), "write-ahead log")
+        ]
+
+        for (cause, ext, content, mention) in damages {
+            let url = try makeClosedDatabase()
+            let file = sidecar(ext, of: url)
+            if let content {
+                try content.write(to: file)
+            } else {
+                try FileManager.default.removeItem(at: file)
+            }
+            let message = assertOpenFails(url.path, code: 3, cause)
+            XCTAssertTrue(message.contains(mention), "\(cause): \(message)")
+        }
+    }
+
+    func testLastErrorReportsUnsupportedVersion() throws {
+        let url = try makeClosedDatabase()
+        let meta = sidecar("meta", of: url)
+        let db = try openDatabase(at: url)
+        let call = try XCTUnwrap(beginCall(on: db))
+        let key = call.client.encryptionKey
+        let salt = call.client.kdfSalt
+        call.callsInProgress.leave()
+        blazedb_close(db)
+
+        for version in ["2.0.0", "unknown"] {
+            var layout = try StorageLayout.loadSecure(from: meta, signingKey: key, password: "DemoPass123!", salt: salt)
+            layout.metaData["formatVersion"] = .string(version)
+            try layout.saveSecure(to: meta, signingKey: key)
+            let message = assertOpenFails(url.path, code: 7, "format version \(version)")
+            XCTAssertTrue(message.contains(version), "the message must name the version: \(message)")
+        }
+    }
+
+    func testLastErrorReportsDatabaseInUse() throws {
+        let url = try makeClosedDatabase()
+        let db = try openDatabase(at: url)
+        defer { blazedb_close(db) }
+
+        let message = assertOpenFails(url.path, code: 2, "second open of an open database")
+        XCTAssertTrue(message.contains("app.blazedb"), "the message must name the file: \(message)")
+        XCTAssertEqual(getValue(db, "key").value, [1], "the first handle must keep working")
+    }
+
+    /// A directory in place of a file cannot be opened by any user, root included.
+    func testLastErrorReportsDirectoryInPlaceOfAFile() throws {
+        for ext in ["salt", "wal"] {
+            let url = try makeClosedDatabase()
+            let file = sidecar(ext, of: url)
+            try? FileManager.default.removeItem(at: file)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+
+            let message = assertOpenFails(url.path, code: 2, "a directory in place of .\(ext)")
+            XCTAssertTrue(message.contains("app.\(ext)"), "the message must name the file: \(message)")
+        }
+    }
+
+    func testLastErrorReportsUnreadableFiles() throws {
+        for ext in ["meta", "blazedb"] {
+            let url = try makeClosedDatabase()
+            let file = sidecar(ext, of: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+            try XCTSkipIf((try? Data(contentsOf: file)) != nil, "file permissions do not apply to this user")
+
+            let message = assertOpenFails(url.path, code: 2, "unreadable .\(ext)")
+            XCTAssertTrue(message.contains("app.\(ext)"), "the message must name the file: \(message)")
+        }
+    }
+
+    func testLastErrorReportsInvalidArguments() throws {
+        let path = try makeClosedDatabase().path
+        let missingParent = URL(fileURLWithPath: path).deletingLastPathComponent().path + "/missing/app.blazedb"
+
+        assertOpenFails(nil, code: 4, "NULL path")
+        assertOpenFails("", code: 4, "empty path")
+        assertOpenFails(path, password: nil, code: 4, "NULL password")
+        assertOpenFails(path, password: "", code: 4, "empty password")
+        assertOpenFails(missingParent, code: 4, "missing parent directory")
+
+        BlazeDBClient.clearSessionKeys()
+        assertOpenFails(path, password: "short1", code: 4, "weak password")
+    }
+
+    func testOnlyOpenChangesTheLastError() throws {
+        let url = try makeClosedDatabase()
+        let db = try openDatabase(at: url)
+        XCTAssertEqual(putValue(db, "", [1]), 4, "BLAZEDB_INVALID_ARGUMENT")
+        XCTAssertEqual(blazedb_last_error(), 0, "a failed put must not set the last error")
+        XCTAssertEqual(lastErrorMessage(), "")
+
+        let message = assertOpenFails(url.path, code: 2, "second open of an open database")
+        let pointer = blazedb_last_error_message()
+        XCTAssertEqual(putValue(db, "other", [2]), 0)
+        XCTAssertEqual(putValue(db, "", [2]), 4)
+        XCTAssertEqual(getValue(db, "missing").code, 1)
+        XCTAssertEqual(deleteValue(db, ""), 4)
+        XCTAssertEqual(deleteValue(db, "other"), 0)
+        blazedb_close(db)
+        XCTAssertEqual(putValue(db, "key", [2]), 4)
+        XCTAssertEqual(blazedb_last_error(), 2, "only open may change the last error")
+        XCTAssertEqual(blazedb_last_error_message(), pointer)
+        XCTAssertEqual(String(cString: pointer), message, "the message must stay valid until the next open")
+
+        let reopened = try openDatabase(at: url)
+        defer { blazedb_close(reopened) }
+        XCTAssertEqual(blazedb_last_error(), 0, "a successful open must reset the last error")
+        XCTAssertEqual(lastErrorMessage(), "")
+    }
+
+    func testLastErrorIsPerThread() throws {
+        let url = try makeClosedDatabase()
+        let db = try openDatabase(at: url)
+        defer { blazedb_close(db) }
+        let message = assertOpenFails(url.path, code: 2, "second open of an open database")
+
+        let finished = DispatchGroup()
+        finished.enter()
+        Thread.detachNewThread {
+            defer { finished.leave() }
+            XCTAssertEqual(blazedb_last_error(), 0, "a new thread has not opened anything")
+            XCTAssertEqual(lastErrorMessage(), "")
+            assertOpenFails(nil, code: 4, "NULL path on another thread")
+        }
+        finished.wait()
+
+        XCTAssertEqual(blazedb_last_error(), 2, "another thread's open must not change this thread's error")
+        XCTAssertEqual(lastErrorMessage(), message)
     }
 
     // MARK: - Handle lifetime

@@ -54,11 +54,18 @@ typedef enum {
     BLAZEDB_CORRUPT = 3,
     BLAZEDB_INVALID_ARGUMENT = 4,
     BLAZEDB_AUTH_FAILED = 5,
-    BLAZEDB_INTERNAL_ERROR = 6
+    BLAZEDB_INTERNAL_ERROR = 6,
+    BLAZEDB_UNSUPPORTED_VERSION = 7 /* only from blazedb_last_error */
 } BlazeDBResult;
 
 /** Open or create an encrypted database at path. Returns NULL on failure. */
 BlazeDB *blazedb_open(const char *path, const char *password);
+
+/** Result of the most recent blazedb_open on the calling thread. */
+BlazeDBResult blazedb_last_error(void);
+
+/** Text for blazedb_last_error. Never NULL. Owned by the library: do not free it. */
+const char *blazedb_last_error_message(void);
 
 /** Close a database opened with blazedb_open. NULL, closed and never-issued handles are ignored. */
 void blazedb_close(BlazeDB *db);
