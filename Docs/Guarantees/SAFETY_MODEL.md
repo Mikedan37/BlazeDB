@@ -28,8 +28,8 @@ This document exists to calm fear and set expectations.
 
 ### What BlazeDB Does NOT Guarantee
 
-- **In-flight writes may be lost** if crash occurs before `persist()` or `close()`
-- **Metadata updates** may be lost if crash occurs mid-update (the previous catalog stays in place)
+- **A write that has not returned yet** may be missing after a crash. One that returned is in the write-ahead log and survives, with MVCC on or off
+- **Settings changes** (schema version, index definitions) may be missing if the crash happens before that call returned; the previous catalog stays in place
 - **Concurrent process writers** are not supported; a second writer must fail with a clear lock error rather than proceed
 
 ---
