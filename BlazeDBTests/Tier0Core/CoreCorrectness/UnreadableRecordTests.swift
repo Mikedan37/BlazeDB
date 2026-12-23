@@ -110,6 +110,28 @@ final class UnreadableRecordTests: XCTestCase {
         try assertReads(ids, lost: [ids[3]: .authenticationFailed, ids[6]: .damaged])
     }
 
+    func testEmptyPageIsReportedAsEmpty() throws {
+        let (ids, pages) = try makeDatabase()
+        try patch(page: pages[ids[4]]![0], with: Data(repeating: 0, count: 4096))
+        for mvcc in [false, true] {
+            let db = try open()
+            db.setMVCCEnabled(mvcc)
+            XCTAssertEqual(try db.readAll().unreadable.map(\.reason), [.empty], "mvcc=\(mvcc)")
+            XCTAssertEqual(try db.fetchAll().count, ids.count - 1)
+            try db.close()
+        }
+    }
+
+    func testFileCutOffInsideALargeRecord() throws {
+        let (ids, pages) = try makeDatabase(count: 4)
+        let last = pages[ids[3]]!
+        XCTAssertGreaterThan(last.count, 1)
+        let handle = try FileHandle(forUpdating: url)
+        try handle.truncate(atOffset: UInt64((last[0] + 1) * 4096))
+        try handle.close()
+        try assertReads(ids, lost: [ids[3]: .damaged])
+    }
+
     func testNewerPageFormatIsUnsupportedNotDamaged() throws {
         let (ids, pages) = try makeDatabase()
         try patch(page: pages[ids[4]]![0], at: 4, with: Data([0x09]))
@@ -170,5 +192,128 @@ final class UnreadableRecordTests: XCTestCase {
             XCTAssertEqual(try db.readAll().requireComplete().count, ids.count, "readable again")
             try db.close()
         }
+    }
+
+    private func dropCaches(_ db: BlazeDBClient) {
+        db.collection.store.pageCache.clear()
+        db.collection.recordCache.clear()
+        #if !BLAZEDB_LINUX_CORE
+        db.collection.clearFetchAllCache()
+        #endif
+    }
+
+    /// An I/O error on some pages is not a reason to withhold the records that were read.
+    func testReadErrorOnSomeRecordsReturnsTheOthers() throws {
+        let (ids, _) = try makeDatabase()
+        let db = try open()
+        defer { try? db.close() }
+        dropCaches(db)
+        for id in ids.prefix(5) { _ = try db.fetch(id: id) }
+        PageStore._setReadFailureForTests(EIO)
+        defer { PageStore._setReadFailureForTests(nil) }
+        XCTAssertEqual(try db.fetchAll().count, 5)
+        XCTAssertEqual(try db.readAll().unreadable.map(\.reason), Array(repeating: .inaccessible, count: 15))
+        XCTAssertThrowsError(try db.readAll().requireComplete())
+        dropCaches(db)
+        XCTAssertThrowsError(try db.fetchAll(), "nothing could be read")
+    }
+
+    /// The backup of a transaction that never started must not be restored by the next open.
+    func testFailedBeginTransactionDoesNotDropLaterWrites() throws {
+        let (ids, _) = try makeDatabase()
+        var db = try open()
+        dropCaches(db)
+        PageStore._setReadFailureForTests(EPERM)
+        XCTAssertThrowsError(try db.beginTransaction())
+        PageStore._setReadFailureForTests(nil)
+        let later = try db.insert(BlazeDataRecord(["n": .int(99)]))
+        try db.close()
+        db = try open()
+        XCTAssertNotNil(try db.fetch(id: later))
+        XCTAssertEqual(try db.fetchAll().count, ids.count + 1)
+        try db.beginTransaction()
+        try db.rollbackTransaction()
+        try db.close()
+    }
+
+    func testTransactionsWorkNextToADamagedRecord() throws {
+        let (ids, pages) = try makeDatabase()
+        try patch(page: pages[ids[4]]![0], at: 60, with: Data(repeating: 0xA5, count: 8))
+        let db = try open()
+        try db.beginTransaction()
+        try db.delete(id: ids[3])
+        _ = try db.insert(BlazeDataRecord(["n": .int(99)]))
+        try db.rollbackTransaction()
+        XCTAssertEqual(try db.fetchAll().count, ids.count - 1)
+        XCTAssertEqual(try db.readAll().unreadable.map(\.id), [ids[4]])
+        // The way to get rid of it
+        XCTAssertThrowsError(try db.delete(id: ids[4]))
+        XCTAssertEqual(try db.deleteMany(ids: [ids[4]]), 1)
+        XCTAssertTrue(try db.readAll().isComplete)
+        try db.vacuum()
+        try db.close()
+    }
+
+    #if !BLAZEDB_LINUX_CORE
+    func testIndexedSearchSaysWhenItCannotRead() throws {
+        let db = try open()
+        let ids = try db.insertMany((0..<6).map { BlazeDataRecord(["title": .string("apple \($0)")]) })
+        try db.collection.enableSearch(on: ["title"])
+        try db.persist()
+        let page = db.collection.indexMap[ids[2]]![0]
+        XCTAssertEqual(try db.collection.searchOptimized(query: "apple", in: ["title"]).count, 6)
+        dropCaches(db)
+        PageStore._setReadFailureForTests(EPERM)
+        XCTAssertThrowsError(try db.collection.searchOptimized(query: "apple", in: ["title"]))
+        PageStore._setReadFailureForTests(nil)
+        try patch(page: page, with: Data(repeating: 0xFF, count: 4096))
+        XCTAssertEqual(try db.collection.searchOptimized(query: "apple", in: ["title"]).count, 5)
+        try db.close()
+    }
+    #endif
+
+    func testLazyQuerySaysWhenItStoppedEarly() throws {
+        let (ids, pages) = try makeDatabase()
+        try patch(page: pages[ids[4]]![0], with: Data(repeating: 0xFF, count: 4096))
+        let db = try open()
+        let whole = try db.query().lazy()
+        XCTAssertEqual(whole.reduce(0) { n, _ in n + 1 }, ids.count - 1)
+        XCTAssertNil(whole.error)
+
+        let interrupted = try db.query().lazy()
+        XCTAssertNotNil(interrupted.next())
+        try db.deleteMany(ids: [ids[4]])
+        try db.vacuum()
+        XCTAssertNil(interrupted.next())
+        XCTAssertNotNil(interrupted.error)
+
+        let blocked = try db.query().lazy()
+        dropCaches(db)
+        PageStore._setReadFailureForTests(EPERM)
+        XCTAssertNil(blocked.next())
+        PageStore._setReadFailureForTests(nil)
+        XCTAssertNotNil(blocked.error)
+        try db.close()
+    }
+
+    /// A record deleted while readAll() runs is gone, not damaged.
+    func testDeletesDuringMVCCReadsAreNotReportedAsLoss() throws {
+        let db = try open()
+        db.setMVCCEnabled(true)
+        let ids = try db.insertMany((0..<300).map { BlazeDataRecord(["n": .int($0)]) })
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            for id in ids.prefix(200) {
+                try? db.delete(id: id)
+                _ = try? db.insert(BlazeDataRecord(["n": .int(-1)]))
+            }
+        }
+        while group.wait(timeout: .now()) == .timedOut {
+            dropCaches(db)
+            let report = try db.readAll()
+            XCTAssertEqual(report.unreadable.count, 0, "\(report.unreadable.first.map { "\($0)" } ?? "")")
+        }
+        XCTAssertEqual(try db.readAll().requireComplete().count, 300)
+        try db.close()
     }
 }

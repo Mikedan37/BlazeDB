@@ -29,6 +29,7 @@ extension BlazeDBClient {
     ///
     /// - Parameter enabled: true to enable MVCC, false for legacy mode (default)
     public func setMVCCEnabled(_ enabled: Bool) {
+        let collection = self.collection
         collection.queue.sync(flags: .barrier) {
             let previous = collection.mvccEnabled
             collection.mvccEnabled = enabled
@@ -47,6 +48,7 @@ extension BlazeDBClient {
     
     /// Check if MVCC is currently enabled
     public func isMVCCEnabled() -> Bool {
+        let collection = self.collection
         return collection.queue.sync {
             collection.mvccEnabled
         }
@@ -58,6 +60,7 @@ extension BlazeDBClient {
     ///
     /// - Parameter config: MVCC GC configuration
     public func configureGC(_ config: MVCCGCConfiguration) {
+        let collection = self.collection
         collection.queue.sync(flags: .barrier) {
             collection.gcManager.updateConfig(config)
         }
@@ -68,6 +71,7 @@ extension BlazeDBClient {
     /// - Returns: Number of versions removed
     @discardableResult
     public func runGarbageCollection() -> Int {
+        let collection = self.collection
         return collection.queue.sync(flags: .barrier) {
             let removed = collection.gcManager.forceGC()
             BlazeLogger.info("🗑️ Manual GC: Removed \(removed) old versions")
@@ -79,6 +83,7 @@ extension BlazeDBClient {
     
     /// Get MVCC version statistics
     public func getMVCCStats() -> VersionStats {
+        let collection = self.collection
         return collection.queue.sync {
             collection.versionManager.getStats()
         }
@@ -86,6 +91,7 @@ extension BlazeDBClient {
     
     /// Get garbage collection statistics
     public func getGCStats() -> MVCCGCStats {
+        let collection = self.collection
         return collection.queue.sync {
             collection.gcManager.getStats()
         }
