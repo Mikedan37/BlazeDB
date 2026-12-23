@@ -116,7 +116,8 @@ private func openFailure(for error: Error) -> OpenFailure {
         return OpenFailure(code: 2, message: error.localizedDescription)
     case NSCocoaErrorDomain:
         // Foundation's own text can lack the file and, on Linux, the reason.
-        let reason = (ns.userInfo[NSUnderlyingErrorKey] as? NSError ?? ns).localizedDescription
+        // It can store a Swift POSIXError there, which casts to Error but, on Linux, not to NSError.
+        let reason = (ns.userInfo[NSUnderlyingErrorKey] as? Error ?? error).localizedDescription
         let path = (ns.userInfo[NSURLErrorKey] as? URL)?.path ?? ns.userInfo[NSFilePathErrorKey] as? String
         return OpenFailure(code: mapError(error), message: path.map { "\($0): \(reason)" } ?? reason)
     default:

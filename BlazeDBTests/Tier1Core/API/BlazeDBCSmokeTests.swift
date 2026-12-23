@@ -158,22 +158,37 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         }
     }
 
-    func testLastErrorReportsDamagedFiles() throws {
-        let damages: [(cause: String, ext: String, content: Data?, mention: String)] = [
-            ("garbage catalog", "meta", Data("garbage".utf8), "app.meta"),
-            ("missing catalog", "meta", nil, "app.meta"),
-            ("damage in the middle of the write-ahead log", "wal", Data(repeating: 0x5A, count: 64), "write-ahead log")
+    /// The same catalog with a signature that no key made.
+    private func withOtherSignature(_ catalog: Data) throws -> Data {
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: catalog) as? [String: Any])
+        json["signature"] = Data(count: 32).base64EncodedString()
+        return try JSONSerialization.data(withJSONObject: json)
+    }
+
+    func testLastErrorReportsDamagedAndMissingFiles() throws {
+        // `damage` maps the file's content to its new content; nil removes the file.
+        let cases: [(cause: String, ext: String, code: Int32, mention: String, damage: (Data) throws -> Data?)] = [
+            ("garbage catalog", "meta", 3, "app.meta", { _ in Data("garbage".utf8) }),
+            ("missing catalog", "meta", 3, "app.meta", { _ in nil }),
+            ("altered catalog", "meta", 5, ".meta", withOtherSignature),
+            ("altered salt", "salt", 5, ".salt", { Data($0.map { ~$0 }) }),
+            ("missing salt", "salt", 5, ".salt", { _ in nil }),
+            ("empty salt", "salt", 3, "app.salt", { _ in Data() }),
+            ("missing data file", "blazedb", 3, "app.blazedb", { _ in nil }),
+            ("damage in the middle of the write-ahead log", "wal", 3, "write-ahead log", { _ in
+                Data(repeating: 0x5A, count: 64)
+            })
         ]
 
-        for (cause, ext, content, mention) in damages {
+        for (cause, ext, code, mention, damage) in cases {
             let url = try makeClosedDatabase()
             let file = sidecar(ext, of: url)
-            if let content {
+            if let content = try damage(Data(contentsOf: file)) {
                 try content.write(to: file)
             } else {
                 try FileManager.default.removeItem(at: file)
             }
-            let message = assertOpenFails(url.path, code: 3, cause)
+            let message = assertOpenFails(url.path, code: code, cause)
             XCTAssertTrue(message.contains(mention), "\(cause): \(message)")
         }
     }
@@ -217,6 +232,7 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
 
             let message = assertOpenFails(url.path, code: 2, "a directory in place of .\(ext)")
             XCTAssertTrue(message.contains("app.\(ext)"), "the message must name the file: \(message)")
+            XCTAssertTrue(message.contains("Is a directory"), "the message must give the reason: \(message)")
         }
     }
 
@@ -234,13 +250,18 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
 
     func testLastErrorReportsInvalidArguments() throws {
         let path = try makeClosedDatabase().path
-        let missingParent = URL(fileURLWithPath: path).deletingLastPathComponent().path + "/missing/app.blazedb"
+        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
 
         assertOpenFails(nil, code: 4, "NULL path")
         assertOpenFails("", code: 4, "empty path")
         assertOpenFails(path, password: nil, code: 4, "NULL password")
         assertOpenFails(path, password: "", code: 4, "empty password")
-        assertOpenFails(missingParent, code: 4, "missing parent directory")
+        assertOpenFails(directory.path + "/missing/app.blazedb", code: 4, "missing parent directory")
+        assertOpenFails(
+            directory.path + "/../\(directory.lastPathComponent)/app.blazedb",
+            code: 4,
+            "absolute path with '..' to an existing database"
+        )
 
         BlazeDBClient.clearSessionKeys()
         assertOpenFails(path, password: "short1", code: 4, "weak password")
