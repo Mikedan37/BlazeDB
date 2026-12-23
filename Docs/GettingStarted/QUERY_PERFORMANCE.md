@@ -160,6 +160,27 @@ let grouped = try db.query().groupBy("unknown_field").count().execute().grouped
 // Best-effort hints may be logged at debug level; execution does not throw.
 ```
 
+### Group Keys
+Different values never share a group in `grouped.groups`. A group's key is its plain key, unless another group of the same result would have the same key. Those groups get their tagged keys.
+
+| Value | Plain key | Tagged key |
+|---|---|---|
+| missing field | `null` | `null` |
+| `.null` | `null` | `null:` |
+| int, double, bool, uuid | its text: `5`, `5.0`, `true`, uppercase UUID | same |
+| date | ISO 8601 (`2026-01-01T00:00:00Z`) | same, or `date:` + seconds since the reference date when that text does not read back as the same date, as with a fraction of a second |
+| data | `data:` + base64 | same |
+| array | `array` | `array:` + each element's tagged key as a component |
+| dictionary | `dict` | `dict:` + each name and its value's tagged key as components, in name order |
+| vector | `vector[<count>]` | `vector:` + its numbers joined by `,` |
+| string | the string | the string, or `string:` + the string when that text is another kind of value's tagged key (`5`, `true`, `null`) or starts with one of these tags |
+
+So a key's spelling depends on the rows in the result. In a zip-code column of strings, `groups["90210"]` finds the string `"90210"`. If one row holds the int `90210`, that lookup finds the int, and the string is under `string:90210`. HAVING never changes a key: keys are chosen before it runs.
+
+A component is `<length>:<text>`: the text is Unicode-normalized (NFC), then its `%` and non-ASCII bytes are percent-encoded, and the length is that of the encoded text. `[1, "a"]` is `array:1:11:a`, and `["é"]` is `array:6:%C3%A9`.
+
+Keys of several GROUP BY fields are joined by `+`. A tagged key also writes `%` as `%25` and `+` as `%2B` inside each field, so `("a+b", "c")` next to `("a", "b+c")` gives `a%2Bb+c` and `a+b%2Bc`; either one alone is `a+b+c`.
+
 ## Performance Monitoring
 
 Use `db.stats()` to monitor query performance:

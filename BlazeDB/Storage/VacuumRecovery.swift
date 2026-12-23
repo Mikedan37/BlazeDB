@@ -31,7 +31,8 @@ extension BlazeDBClient {
         let dataBackupURL = baseURL.appendingPathExtension("vacuum_backup.blazedb")
         let metaBackupURL = baseURL.appendingPathExtension("vacuum_backup.meta")
         
-        let hasBackup = FileManager.default.fileExists(atPath: dataBackupURL.path)
+        let fm = FileManager.default
+        let hasBackup = fm.fileExists(atPath: dataBackupURL.path)
         let successMarkerURL = baseURL.appendingPathExtension("vacuum_success")
         let hasSuccess = FileManager.default.fileExists(atPath: successMarkerURL.path)
         
@@ -43,17 +44,16 @@ extension BlazeDBClient {
             BlazeAuthoritativeFileOps.removeItemIfExists(at: vacuumLogURL, context: "VacuumRecovery(success cleanup intent)")
             BlazeAuthoritativeFileOps.removeItemIfExists(at: successMarkerURL, context: "VacuumRecovery(success marker)")
             
-        } else if hasBackup {
+        } else if hasBackup || fm.fileExists(atPath: metaBackupURL.path) {
             BlazeLogger.warn("VACUUM was interrupted, restoring from backup...")
-            
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: fileURL, context: "VacuumRecovery(interrupted remove partial data)")
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: metaURL, context: "VacuumRecovery(interrupted remove partial meta)")
-            
-            if FileManager.default.fileExists(atPath: dataBackupURL.path) {
-                try FileManager.default.moveItem(at: dataBackupURL, to: fileURL)
-            }
-            if FileManager.default.fileExists(atPath: metaBackupURL.path) {
-                try FileManager.default.moveItem(at: metaBackupURL, to: metaURL)
+
+            // Each file is replaced only when its own backup exists. VACUUM renames the data file
+            // first, so a crash right after that leaves the original catalog in place. A crash
+            // during this restore leaves the catalog backup for the next open.
+            for (backup, original) in [(dataBackupURL, fileURL), (metaBackupURL, metaURL)]
+            where fm.fileExists(atPath: backup.path) {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: original, context: "VacuumRecovery(interrupted remove partial)")
+                try fm.moveItem(at: backup, to: original)
             }
             
             BlazeAuthoritativeFileOps.removeItemIfExists(at: vacuumLogURL, context: "VacuumRecovery(post-restore intent)")

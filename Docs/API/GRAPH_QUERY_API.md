@@ -25,6 +25,10 @@ let points = try db.graph()
 // Each point has x: String (category) and y: Int (count)
 ```
 
+### X Values
+
+With date binning X is a `Date`. Without it, X is the grouped value itself: a `String`, `Int`, `Double`, `Bool`, `Date` or `UUID`. Anything else (a missing field, `.null`, data, an array, a dictionary or a vector) is the text of its [group key](../GettingStarted/QUERY_PERFORMANCE.md#group-keys).
+
 ### Date Binning
 
 ```swift
@@ -137,7 +141,7 @@ let points = try db.graph()
 
 ## Sorting
 
-Returned points are presented in ascending X order by default. You can reverse presentation with `.sorted(ascending: false)`:
+Returned points are presented in ascending X order by default: numbers numerically, dates chronologically, `false` before `true`, strings and UUIDs as text. If X mixes kinds, the order is booleans, numbers (NaN last), dates, UUIDs, strings. You can reverse presentation with `.sorted(ascending: false)`:
 
 ```swift
 let points = try db.graph()

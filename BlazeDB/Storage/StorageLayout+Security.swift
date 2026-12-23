@@ -6,6 +6,13 @@
 //  Prevents unauthorized modification of database structure
 //
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Android)
+import Android
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -390,10 +397,12 @@ extension StorageLayout {
         return layout
     }
 
-    private static func canonicalLayout(from layout: StorageLayout) -> CanonicalStorageLayout {
+    private static func canonicalLayout(from layout: StorageLayout, sortingPages: Bool = false) -> CanonicalStorageLayout {
         return CanonicalStorageLayout(
             indexMap: layout.indexMap
-                .map { CanonicalStorageLayout.IndexEntry(id: $0.key.uuidString, pages: $0.value.sorted()) }
+                // Page order is the overflow chain. Sorting it makes the lowest
+                // page number look like the main page after reopen.
+                .map { CanonicalStorageLayout.IndexEntry(id: $0.key.uuidString, pages: sortingPages ? $0.value.sorted() : $0.value) }
                 .sorted { $0.id < $1.id },
             nextPageIndex: layout.nextPageIndex,
             secondaryIndexes: layout.secondaryIndexes
@@ -425,10 +434,11 @@ extension StorageLayout {
         )
     }
 
-    private static func canonicalSignaturePayload(for layout: StorageLayout) throws -> Data {
+    /// `sortingPages` reproduces the payload signed before page order was kept.
+    private static func canonicalSignaturePayload(for layout: StorageLayout, sortingPages: Bool = false) throws -> Data {
         // Canonicalize non-string-key dictionaries into sorted arrays so signatures
         // are stable across process restarts and hash-seed changes.
-        let canonicalLayout = canonicalLayout(from: layout)
+        let canonicalLayout = canonicalLayout(from: layout, sortingPages: sortingPages)
 
         // Step 1: Encode canonical layout with stable date strategy.
         let encoder = JSONEncoder()
@@ -582,7 +592,14 @@ extension StorageLayout {
                 let expectedSignature = try expectedSignature(using: signingKey)
                 
                 // Compare signatures using constant-time semantics.
-                let matches = StorageLayout.constantTimeEquals(expectedSignature, signature)
+                var matches = StorageLayout.constantTimeEquals(expectedSignature, signature)
+                if !matches && signedPayload == nil {
+                    // A v1 layout stores no signed bytes, so its payload is rebuilt here. Older
+                    // versions signed each record's page list sorted; accept that form too.
+                    let sortedPayload = try StorageLayout.canonicalSignaturePayload(for: layout, sortingPages: true)
+                    let sortedSignature = Data(HMAC<SHA256>.authenticationCode(for: sortedPayload, using: signingKey))
+                    matches = StorageLayout.constantTimeEquals(sortedSignature, signature)
+                }
                 
                 if !matches && !BlazeDBForensics.enabled {
                     BlazeLogger.error("❌ [VERIFY] Signature verification failed")
@@ -686,18 +703,40 @@ extension StorageLayout {
         encoder.outputFormatting = [.sortedKeys]  // Ensure deterministic encoding for SecureLayout wrapper too
         let data = try encoder.encode(secureLayout)
         
-        // Use atomic write with platform-appropriate file protection.
-        #if os(iOS) || os(tvOS) || os(watchOS)
-        try data.write(to: url, options: [.atomic, .completeFileProtection])
-        #else
-        try data.write(to: url, options: [.atomic])
-        #endif
-        
-        // CRITICAL: Ensure file is fully synced to disk before returning
-        // This prevents signature verification failures when reopening immediately after save
-        if let fileHandle = FileHandle(forWritingAtPath: url.path) {
-            fileHandle.synchronizeFile()
-            fileHandle.closeFile()
+        // Sync the new file before it takes the old one's place. Renaming first could leave an
+        // empty catalog after a power loss, and open refuses a database without a usable one.
+        // One fixed name: only one process writes a database, and the next save replaces a leftover.
+        let tempURL = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp")
+        let isFirstSave = !FileManager.default.fileExists(atPath: url.path)
+        do {
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "saveSecure(leftover)")
+            #if os(iOS) || os(tvOS) || os(watchOS)
+            try data.write(to: tempURL, options: .completeFileProtection)
+            #else
+            try data.write(to: tempURL)
+            #endif
+            let handle = try FileHandle(forWritingTo: tempURL)
+            defer { handle.compatClose() }
+            if let mode = try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] {
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: tempURL.path)
+            }
+            try handle.compatSynchronize()
+            guard rename(tempURL.path, url.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                    NSLocalizedDescriptionKey: "Could not replace the catalog: \(String(cString: strerror(errno)))"
+                ])
+            }
+            if isFirstSave {
+                // Make the new name durable before any record depends on it.
+                let directory = open(url.deletingLastPathComponent().path, O_RDONLY)
+                if directory >= 0 {
+                    _ = fsync(directory)
+                    _ = close(directory)
+                }
+            }
+        } catch {
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "saveSecure(temp)")
+            throw error
         }
     }
     
@@ -764,10 +803,6 @@ extension StorageLayout {
             if let password = password, let salt = salt {
                 BlazeLogger.debug("🔍 Signature verification failed, trying alternative KDF methods (password provided)...")
                 
-                // CRITICAL: Also try the provided signingKey's raw data to see if it matches
-                // This handles the case where the key was derived correctly but verification failed for another reason
-                let signingKeyData = signingKey.withUnsafeBytes { Data($0) }
-                
                 // Try Argon2 key (if current key was from PBKDF2)
                 do {
                     BlazeLogger.debug("🔍 Trying Argon2 key derivation...")
@@ -776,7 +811,6 @@ extension StorageLayout {
                         salt: salt,
                         parameters: Argon2KDF.Parameters.default
                     )
-                    let argon2KeyData = argon2Key.withUnsafeBytes { Data($0) }
                     
                     if secureLayout.verify(using: argon2Key) {
                         BlazeLogger.debug("✅ Signature verified with Argon2 key (auto-detected KDF method)")
@@ -784,19 +818,6 @@ extension StorageLayout {
                         return try secureLayout.resolvedLayout(using: decoder)
                     } else {
                         BlazeLogger.debug("❌ Argon2 key did not match signature")
-                        // Check if Argon2 key matches the provided signingKey
-                        if argon2KeyData == signingKeyData {
-                            BlazeLogger.debug("⚠️ Argon2 key matches provided signingKey but signature verification still failed")
-                            if secureLayout.secureLayoutVersion >= 2 {
-                                throw NSError(
-                                    domain: "StorageLayout",
-                                    code: 5,
-                                    userInfo: [NSLocalizedDescriptionKey: "secure_layout_v2_signature_mismatch_strict"]
-                                )
-                            }
-                            BlazeLogger.debug("🔧 Accepting legacy v1 layout with matching key bytes despite signature mismatch")
-                            return try secureLayout.resolvedLayout(using: decoder)
-                        }
                     }
                 } catch {
                     BlazeLogger.debug("❌ Argon2 key derivation failed: \(error)")
@@ -815,26 +836,12 @@ extension StorageLayout {
                         keyLength: 32
                     )
                     let pbkdf2Key10k = SymmetricKey(data: pbkdf2KeyData10k)
-                    let pbkdf2KeyDataForCompare10k = pbkdf2Key10k.withUnsafeBytes { Data($0) }
                     
                     if secureLayout.verify(using: pbkdf2Key10k) {
                         BlazeLogger.debug("✅ Signature verified with PBKDF2 key (auto-detected KDF method)")
                         return try secureLayout.resolvedLayout(using: decoder)
                     } else {
                         BlazeLogger.debug("❌ PBKDF2 key did not match signature")
-                        // Check if PBKDF2 key matches the provided signingKey
-                        if pbkdf2KeyDataForCompare10k == signingKeyData {
-                            BlazeLogger.debug("⚠️ PBKDF2 key matches provided signingKey but signature verification still failed")
-                            if secureLayout.secureLayoutVersion >= 2 {
-                                throw NSError(
-                                    domain: "StorageLayout",
-                                    code: 5,
-                                    userInfo: [NSLocalizedDescriptionKey: "secure_layout_v2_signature_mismatch_strict"]
-                                )
-                            }
-                            BlazeLogger.debug("🔧 Accepting legacy v1 layout with matching key bytes despite signature mismatch")
-                            return try secureLayout.resolvedLayout(using: decoder)
-                        }
                     }
                     
                     // Also try 100,000 iterations for backward compatibility
@@ -846,26 +853,12 @@ extension StorageLayout {
                         keyLength: 32
                     )
                     let pbkdf2Key100k = SymmetricKey(data: pbkdf2KeyData100k)
-                    let pbkdf2KeyDataForCompare100k = pbkdf2Key100k.withUnsafeBytes { Data($0) }
                     
                     if secureLayout.verify(using: pbkdf2Key100k) {
                         BlazeLogger.debug("✅ Signature verified with PBKDF2 (100k) key (auto-detected KDF method)")
                         return try secureLayout.resolvedLayout(using: decoder)
                     } else {
                         BlazeLogger.debug("❌ PBKDF2 (100k) key did not match signature")
-                        // Check if PBKDF2 (100k) key matches the provided signingKey
-                        if pbkdf2KeyDataForCompare100k == signingKeyData {
-                            BlazeLogger.debug("⚠️ PBKDF2 (100k) key matches provided signingKey but signature verification still failed")
-                            if secureLayout.secureLayoutVersion >= 2 {
-                                throw NSError(
-                                    domain: "StorageLayout",
-                                    code: 5,
-                                    userInfo: [NSLocalizedDescriptionKey: "secure_layout_v2_signature_mismatch_strict"]
-                                )
-                            }
-                            BlazeLogger.debug("🔧 Accepting legacy v1 layout with matching key bytes despite signature mismatch")
-                            return try secureLayout.resolvedLayout(using: decoder)
-                        }
                     }
                 } catch {
                     BlazeLogger.debug("❌ PBKDF2 key derivation failed: \(error)")

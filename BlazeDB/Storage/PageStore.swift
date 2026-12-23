@@ -818,6 +818,9 @@ public final class PageStore: @unchecked Sendable {
             let offset = off_t(index * pageSize)
             BlazeLogger.trace("Deleting page at index \(index), zeroing bytes at offset \(offset)")
             let zeroed = Data(repeating: 0, count: pageSize)
+            // The WAL may hold an older image of this page. Checkpoint and replay would copy
+            // it back, so the deleted record would return. Record the zeroed page there too.
+            try _noteMainFilePageImageLocked(index: index, buffer: zeroed)
             try atomicWrite(offset: offset, data: zeroed)
             try fileHandle.compatSynchronize()
             BlazeLogger.trace("Page \(index) deleted (zeroed)")
@@ -981,6 +984,50 @@ public final class PageStore: @unchecked Sendable {
             try _writeEncryptedBuffer(index: entry.index, buffer: entry.buffer)
         }
         pendingUnifiedBufferedWrites.removeAll(keepingCapacity: false)
+    }
+
+    /// Remember a raw page image that was just written to the main file.
+    ///
+    /// Overflow pages are not BZDB records, but they occupy page indexes that may
+    /// already have an older WAL image. Checkpoint replays those images onto the
+    /// main file. Without a newer image, that replay restores the previous record
+    /// over the overflow page and the chain cannot be read.
+    internal func _noteMainFilePageImageLocked(index: Int, buffer: Data) throws {
+        guard buffer.count == pageSize else {
+            throw NSError(domain: "PageStore", code: 4004, userInfo: [
+                NSLocalizedDescriptionKey: "Page image for index \(index) is \(buffer.count) bytes, expected \(pageSize)"
+            ])
+        }
+        pageCache.remove(index)
+        stagedPlaintext.removeValue(forKey: index)
+        uncheckpointedPlaintext.removeValue(forKey: index)
+
+        if let wal = wal {
+            try wal.appendDeferred(pageIndex: index, data: buffer)
+            stagedPageImages[index] = buffer
+            // Replace a previously published image now. Checkpoint applies this map
+            // after WAL replay, so an older image must not survive there.
+            uncheckpointedPageImages[index] = buffer
+            logicalPageCount = max(logicalPageCount, index + 1)
+        } else if let dm = durabilityManager {
+            let txID: UUID
+            if let existing = pendingUnifiedAutoTransactionID {
+                txID = existing
+            } else {
+                let created = UUID()
+                try dm.appendBegin(transactionID: created)
+                pendingUnifiedAutoTransactionID = created
+                txID = created
+            }
+            guard index >= 0, index <= Int(UInt32.max) else {
+                throw NSError(domain: "PageStore", code: -1, userInfo: [
+                    NSLocalizedDescriptionKey: "Page index \(index) out of UInt32 range for WAL entry"
+                ])
+            }
+            try dm.appendWrite(transactionID: txID, pageIndex: UInt32(index), data: buffer)
+            pendingUnifiedBufferedWrites.append((index: index, buffer: buffer))
+            logicalPageCount = max(logicalPageCount, index + 1)
+        }
     }
 
     // Write without fsyncing (for batch operations)

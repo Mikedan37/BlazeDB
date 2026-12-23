@@ -302,12 +302,19 @@ public final class DynamicCollection {
                 // If password is provided, try alternative KDF methods if signature verification fails
                 BlazeLogger.debug("Attempting to load secure layout with signature verification...")
                 let layout = try OpenProfileCollector.measure("collection.layout_load_secure") {
-                    try StorageLayout.loadSecure(
-                        from: metaURL,
-                        signingKey: encryptionKey,
-                        password: password,
-                        salt: self.kdfSalt
-                    )
+                    do {
+                        return try StorageLayout.loadSecure(
+                            from: metaURL,
+                            signingKey: encryptionKey,
+                            password: password,
+                            salt: self.kdfSalt
+                        )
+                    } catch {
+                        guard let unsigned = StorageLayout.unsignedLayout(at: metaURL) else { throw error }
+                        let layout = try unsigned.checked(against: store, metaURL: metaURL)
+                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                        return layout
+                    }
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
                 layoutSignatureVerified = true
@@ -468,161 +475,16 @@ public final class DynamicCollection {
                 BlazeLogger.error("Failed to load layout from disk: \(error.localizedDescription) (type: \(type(of: error)), domain: \((error as NSError).domain), code: \((error as NSError).code))")
                 BlazeLogger.error("Meta file path: \(metaURL.path), exists: \(FileManager.default.fileExists(atPath: metaURL.path))")
                 
-                // Try to extract index definitions from corrupted meta file BEFORE deleting it
-                // (even if signature verification fails, we can still decode the JSON)
-                var preservedIndexDefinitions: [String: [String]] = [:]
-                if FileManager.default.fileExists(atPath: metaURL.path) {
-                    BlazeLogger.info("Attempting to extract index definitions from corrupted meta file...")
-                    do {
-                        let metaData = try Data(contentsOf: metaURL)
-                        BlazeLogger.info("Meta file size: \(metaData.count) bytes")
-                        // Try JSON parsing first (most reliable, doesn't require full decode)
-                        if let json = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any] {
-                            BlazeLogger.info("Successfully parsed JSON, top-level keys: \(json.keys.joined(separator: ", "))")
-                            
-                            // Check if it's a SecureLayout structure (has "layout" key)
-                            if let layoutDict = json["layout"] as? [String: Any] {
-                                BlazeLogger.info("Found 'layout' key in JSON (SecureLayout structure)")
-                                if let indexDefs = layoutDict["secondaryIndexDefinitions"] as? [String: [String]] {
-                                    preservedIndexDefinitions = indexDefs
-                                    BlazeLogger.info("Preserved \(preservedIndexDefinitions.count) index definitions from SecureLayout JSON: \(preservedIndexDefinitions.keys.joined(separator: ", "))")
-                                } else {
-                                    BlazeLogger.warn("'layout' dict found but no secondaryIndexDefinitions key")
-                                    let layoutKeys = Set(layoutDict.keys)
-                                    BlazeLogger.info("Layout keys: \(layoutKeys.joined(separator: ", "))")
-                                }
-                            }
-                            // Or if it's a plain StorageLayout (has secondaryIndexDefinitions at top level)
-                            else if let indexDefs = json["secondaryIndexDefinitions"] as? [String: [String]] {
-                                preservedIndexDefinitions = indexDefs
-                                BlazeLogger.info("Preserved \(preservedIndexDefinitions.count) index definitions from plain StorageLayout JSON: \(preservedIndexDefinitions.keys.joined(separator: ", "))")
-                            }
-                        }
-                        
-                        // If JSON parsing didn't work or didn't find index definitions, try Codable decoding
-                        if preservedIndexDefinitions.isEmpty {
-                            let decoder = JSONDecoder()
-                            
-                            // Strategy 1: Try SecureLayout
-                            if let secureLayout = try? decoder.decode(StorageLayout.SecureLayout.self, from: metaData) {
-                                preservedIndexDefinitions = secureLayout.layout.secondaryIndexDefinitions
-                                BlazeLogger.info("Preserved \(preservedIndexDefinitions.count) index definitions from SecureLayout: \(preservedIndexDefinitions.keys.joined(separator: ", "))")
-                            }
-                            // Strategy 2: Try plain StorageLayout (backward compatibility)
-                            else if let layout = try? decoder.decode(StorageLayout.self, from: metaData) {
-                                preservedIndexDefinitions = layout.secondaryIndexDefinitions
-                                BlazeLogger.info("Decoded as plain StorageLayout with \(layout.secondaryIndexDefinitions.count) index definitions")
-                                if !layout.secondaryIndexDefinitions.isEmpty {
-                                    BlazeLogger.info("Preserved \(preservedIndexDefinitions.count) index definitions from plain StorageLayout: \(preservedIndexDefinitions.keys.joined(separator: ", "))")
-                                } else {
-                                    BlazeLogger.warn("Plain StorageLayout decoded but secondaryIndexDefinitions is empty")
-                                }
-                            }
-                        }
-                        
-                        // Final fallback: Try to extract index definitions using string search
-                        // This works even if JSON is partially corrupted
-                        if preservedIndexDefinitions.isEmpty {
-                            // Try to find "secondaryIndexDefinitions" in the raw data
-                            if let jsonString = String(data: metaData, encoding: .utf8) {
-                                // Look for the secondaryIndexDefinitions key and try to extract its value
-                                if let defsRange = jsonString.range(of: "\"secondaryIndexDefinitions\""),
-                                   let colonRange = jsonString.range(of: ":", range: defsRange.upperBound..<jsonString.endIndex),
-                                   let openBraceRange = jsonString.range(of: "{", range: colonRange.upperBound..<jsonString.endIndex) {
-                                    
-                                    // Try to extract the dictionary content
-                                    var braceCount = 1
-                                    var currentPos = openBraceRange.upperBound
-                                    var endPos = currentPos
-                                    
-                                    while braceCount > 0 && currentPos < jsonString.endIndex {
-                                        let char = jsonString[currentPos]
-                                        if char == "{" {
-                                            braceCount += 1
-                                        } else if char == "}" {
-                                            braceCount -= 1
-                                            if braceCount == 0 {
-                                                endPos = jsonString.index(after: currentPos)
-                                                break
-                                            }
-                                        }
-                                        currentPos = jsonString.index(after: currentPos)
-                                    }
-                                    
-                                    if braceCount == 0 {
-                                        let dictString = String(jsonString[openBraceRange.lowerBound..<endPos])
-                                        // Try to parse just this dictionary
-                                        if let dictData = dictString.data(using: .utf8),
-                                           let dict = try? JSONSerialization.jsonObject(with: dictData) as? [String: Any] {
-                                            // Convert to [String: [String]] format
-                                            var extracted: [String: [String]] = [:]
-                                            for (key, value) in dict {
-                                                if let fields = value as? [String] {
-                                                    extracted[key] = fields
-                                                } else if let fieldsArray = value as? [Any] {
-                                                    extracted[key] = fieldsArray.compactMap { $0 as? String }
-                                                }
-                                            }
-                                            if !extracted.isEmpty {
-                                                preservedIndexDefinitions = extracted
-                                                BlazeLogger.info("Extracted \(extracted.count) index definitions using string search")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            
-                            // If still empty, try to see if it's valid JSON at all
-                            if preservedIndexDefinitions.isEmpty {
-                                if let jsonString = String(data: metaData.prefix(200), encoding: .utf8) {
-                                    BlazeLogger.warn("Failed to parse as JSON. First 200 bytes: \(jsonString)")
-                                } else {
-                                    BlazeLogger.warn("Failed to decode or parse meta file - not valid JSON or UTF-8")
-                                }
-                            }
-                        }
-                    } catch {
-                        BlazeLogger.warn("Could not extract index definitions from corrupted meta file: \(error)")
-                    }
-                } else {
-                    BlazeLogger.warn("Meta file does not exist, cannot extract index definitions")
-                }
-                
-                let nsError = error as NSError
-                let isSignatureFailure = nsError.domain == "StorageLayout" && nsError.code == 1
-
-                if isSignatureFailure {
-                    BlazeLogger.error("SIGNATURE VERIFICATION FAILURE: .meta signing key mismatch or tampering. Refusing to mutate metadata during open; caller must reopen with the correct password.")
-                    layoutSignatureVerified = false
-                    throw error
-                } else {
-                    BlazeLogger.error("❌ [INIT] Metadata load failed — removing .meta and rebuilding from data pages...")
-                }
-
-                do {
-                    try FileManager.default.removeItem(at: metaURL)
-                    BlazeLogger.info("✅ [INIT] Removed meta file prior to authoritative page-scan rebuild")
-                } catch let deleteError {
-                    BlazeLogger.error("❌ [INIT] Failed to delete meta file (may already be missing): \(deleteError)")
-                }
-
-                BlazeLogger.info("📋 [INIT] Rebuilding metadata from data file...")
-                do {
-                    try performInitMetadataRebuildFromPages(preservedIndexDefinitions: preservedIndexDefinitions)
-                } catch let rebuildError {
-                    BlazeLogger.error("❌ [INIT] Failed to rebuild layout: \(rebuildError)")
-                    BlazeLogger.warn("⚠️ [INIT] Starting with empty layout (data may be lost)")
-                    self.indexMap = [:]
-                    self.nextPageIndex = 0
-                    self.secondaryIndexes = [:]
-                    self.cachedSearchIndex = nil
-                    self.cachedSearchIndexedFields = []
-                    self.secondaryIndexDefinitions = preservedIndexDefinitions
-                    layoutSignatureVerified = false
-                    try saveLayout()
-                }
+                // Never repair here. A rebuild from pages can bring back deleted records, and the
+                // catalog may only be unreadable for now (a locked iPhone). Every file stays as it is.
+                layoutSignatureVerified = false
+                throw StorageLayout.openFailure(for: error, metaURL: metaURL)
             }
         } else {
+                guard try store.fileSize() == 0 else {
+                    layoutSignatureVerified = false
+                    throw StorageLayout.missingCatalogError(metaURL: metaURL)
+                }
                 BlazeLogger.info("No layout found. Starting fresh.")
                 self.indexMap = [:]
                 self.nextPageIndex = 0
@@ -942,6 +804,9 @@ public final class DynamicCollection {
                     gcManager.onTransactionCommit()
                     
                     indexMap[id] = pageIndices
+                    // MVCC writes take fresh pages from the page store, not from nextPageIndex.
+                    // Keep nextPageIndex past them so insertMany cannot allocate a live page.
+                    nextPageIndex = max(nextPageIndex, (pageIndices.max() ?? -1) + 1)
                     BlazeLogger.trace("📝 [INSERT] Single record: id=\(id.uuidString.prefix(8)), pages=\(pageIndices), indexMap now has \(indexMap.count) entries")
                     
                     // Update all configured secondary indexes in memory immediately
@@ -1175,11 +1040,7 @@ public final class DynamicCollection {
                     layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
 
                     // Persist per-insert metadata update to preserve crash-prefix durability.
-                    if password != nil {
-                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    } else {
-                        try layout.save(to: metaURL)
-                    }
+                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                     cachedDeletedPages = layout.deletedPages
                 }
                 if forensicsEnabled {
@@ -1343,6 +1204,11 @@ public final class DynamicCollection {
                                 for (mapID, mapPages) in indexMapSnapshot where mapPages.contains(firstPageIndex) {
                                     BlazeLogger.error("  indexMap[\(mapID.uuidString.prefix(8))] = \(mapPages)")
                                 }
+                                // Never return or cache another record's data under this id.
+                                throw BlazeDBError.corruptedData(
+                                    location: "fetch(id: \(id.uuidString))",
+                                    reason: "The catalog points at a page that holds record \(actualID.uuidString)."
+                                )
                             } else {
                                 BlazeLogger.debug("✅ [FETCH] Record \(id.uuidString.prefix(8)) from page \(firstPageIndex) matches (value: \(record.storage["value"]?.intValue ?? -1))")
                             }
@@ -1486,15 +1352,12 @@ public final class DynamicCollection {
                         throw BlazeDBError.recordNotFound(id: id)
                     }
                     
-                    // Merge updates with current data
-                    var merged = current.storage
-                    for (key, value) in data.storage {
-                        merged[key] = value
-                    }
-                    
+                    // Replace, exactly as the legacy path does (fields not in `data` are dropped).
+                    let document = Self.replacementDocument(id: id, data: data)
+
                     // Write new version. Publish the pages write() allocated, not a
                     // lookup of indexMap from before this version existed.
-                    let updatedRecord = BlazeDataRecord(merged)
+                    let updatedRecord = BlazeDataRecord(document)
                     let pageIndices = try tx.write(recordID: id, record: updatedRecord)
                     try tx.commit()
                     
@@ -1502,6 +1365,7 @@ public final class DynamicCollection {
                     gcManager.onTransactionCommit()
                     
                     indexMap[id] = pageIndices
+                    nextPageIndex = max(nextPageIndex, (pageIndices.max() ?? -1) + 1)
                     
                     // Update secondary indexes: remove old entry, add new entry
                     // Remove old keys from indexes
@@ -1545,11 +1409,11 @@ public final class DynamicCollection {
                     // Add new keys to indexes
                     for (compound, _) in secondaryIndexes {
                         let fields = compound.components(separatedBy: "+")
-                        guard fields.allSatisfy({ merged[$0] != nil }) else {
+                        guard fields.allSatisfy({ document[$0] != nil }) else {
                             BlazeLogger.warn("Skipping index \(compound) for id \(id) — missing one or more fields.")
                             continue
                         }
-                        let rawKey = CompoundIndexKey.fromFields(merged, fields: fields)
+                        let rawKey = CompoundIndexKey.fromFields(document, fields: fields)
                         let normalizedComponents = rawKey.components.map { component -> AnyBlazeCodable in
                             switch component {
                             case .string(let s): return AnyBlazeCodable(s)
@@ -1573,7 +1437,7 @@ public final class DynamicCollection {
                     }
                     
                     // Index in B-tree indexes (Phase 4: range query support)
-                    btreeIndexManager.indexRecord(id: id, fields: merged)
+                    btreeIndexManager.indexRecord(id: id, fields: document)
                     
                     // Invalidate cache (record was updated)
                     recordCache.remove(id: id)
@@ -1761,6 +1625,12 @@ public final class DynamicCollection {
                 // Update layout with deleted pages and indexMap
                 layout.indexMap = indexMap
                 layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
+                // `loadLayoutForMutation` reads the last saved high-water mark. An overflow
+                // update can advance `nextPageIndex` in memory without flushing. Publishing
+                // the stale mark hands that live page to the next insert.
+                let maxReferencedPage = indexMap.values.lazy.flatMap { $0 }.max() ?? -1
+                layout.nextPageIndex = max(layout.nextPageIndex, nextPageIndex, maxReferencedPage + 1)
+                nextPageIndex = layout.nextPageIndex
                 
                 // Invalidate cache (record was deleted)
                 recordCache.remove(id: id)
@@ -1775,11 +1645,7 @@ public final class DynamicCollection {
                 // This significantly improves delete performance for bulk operations
                 if unsavedChanges >= metadataFlushThreshold {
                     // Save layout with updated deletedPages
-                    if password != nil {
-                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    } else {
-                        try layout.save(to: metaURL)
-                    }
+                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                     unsavedChanges = 0
                     // Clear fetchAll cache when we save layout (batch operation)
                     #if !BLAZEDB_LINUX_CORE
@@ -1825,6 +1691,10 @@ public final class DynamicCollection {
                     let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
                     try tx.delete(recordID: id)
                     try tx.commit()
+                    // From here the delete owns every page of every version of this record
+                    // (freed below). Dropping the versions keeps version GC from freeing them
+                    // again after another record reuses them.
+                    let versionPages = versionManager.removeRecord(id)
                     
                     // Trigger automatic GC (Phase 4)
                     gcManager.onTransactionCommit()
@@ -1845,9 +1715,10 @@ public final class DynamicCollection {
                     
                     // Track deleted pages for reuse
                     if let pageIndices = pageIndices, !pageIndices.isEmpty {
-                        // MVCC: Add pages to pageGC.freePages directly (not layout.deletedPages)
-                        // This prevents double-counting since version GC might also add pages
-                        for pageIdx in pageIndices {
+                        // MVCC: Add pages to pageGC.freePages directly (not layout.deletedPages).
+                        // The record's versions are already gone (removeRecord above), so version
+                        // GC can no longer free these pages a second time.
+                        for pageIdx in Set(pageIndices).union(versionPages) {
                             versionManager.pageGC.markPageObsolete(pageIdx)
                         }
                         BlazeLogger.debug("🗑️ [DELETE] MVCC: Added \(pageIndices.count) pages to pageGC.freePages for reuse")
@@ -1906,11 +1777,7 @@ public final class DynamicCollection {
                         }
                         BlazeLogger.debug("💾 [DELETE] Saving layout with \(layout.deletedPages.count) deleted pages, nextPageIndex=\(layout.nextPageIndex) (maxUsedPage=\(maxUsedPage))")
                         // Save using secure method if password is available
-                        if password != nil {
-                            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                        } else {
-                            try layout.save(to: metaURL)
-                        }
+                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                         BlazeLogger.debug("💾 [DELETE] ✅ Layout saved with \(layout.deletedPages.count) deleted pages, nextPageIndex=\(layout.nextPageIndex)")
                         // Layout already saved above, so we don't need to save again
                         // But we still track unsavedChanges for other metadata updates
@@ -2276,6 +2143,16 @@ public final class DynamicCollection {
             }
         }
         
+        /// The record update(id:with:) stores, on the legacy and MVCC paths alike: `data`
+        /// plus the record's own id and a fresh updatedAt. Fields not in `data` (including
+        /// createdAt and project) are dropped; updateFields is the partial update.
+        private static func replacementDocument(id: UUID, data: BlazeDataRecord) -> [String: BlazeDocumentField] {
+            var document = data.storage
+            document["id"] = .uuid(id)
+            document["updatedAt"] = .date(Date())
+            return document
+        }
+
         internal func _updateNoSync(id: UUID, with data: BlazeDataRecord) throws {
             // Use snapshot to avoid concurrent modification issues
             let indexMapSnapshot = indexMap
@@ -2343,11 +2220,8 @@ public final class DynamicCollection {
                     }
                 }
                 
-                // Apply new data
-                var document = data.storage
-                document["id"] = .uuid(id)
-                document["updatedAt"] = .date(Date())
-                
+                let document = Self.replacementDocument(id: id, data: data)
+
                 // Add to indexes (use same normalization as insert for consistency)
                 for (compound, _) in secondaryIndexes {
                     let fields = compound.components(separatedBy: "+")
@@ -2418,11 +2292,20 @@ public final class DynamicCollection {
                 
                 // Update indexMap with new page indices (now pointing to the freshly written record)
                 indexMap[id] = newPageIndices
-                
-                unsavedChanges += 1
-                if unsavedChanges >= metadataFlushThreshold {
+
+                // Overflow pages are already on the main file. The catalog high-water
+                // mark is otherwise deferred until 100 updates. A crash in that window
+                // leaves nextPageIndex on a live overflow page, and the next insert
+                // overwrites it because that page is not in the persisted indexMap.
+                if allocatedPageCount > 0 {
                     try saveLayout()
                     unsavedChanges = 0
+                } else {
+                    unsavedChanges += 1
+                    if unsavedChanges >= metadataFlushThreshold {
+                        try saveLayout()
+                        unsavedChanges = 0
+                    }
                 }
                 
                 // CRITICAL: Invalidate cache AFTER saveLayout() succeeds

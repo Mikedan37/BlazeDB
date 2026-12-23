@@ -66,6 +66,7 @@ final class TxnLogRecoveryBoundaryTests: XCTestCase {
     func testManagerMountRemovesUnauthenticatedTxnLogWithoutReplay() throws {
         let dbURL = tempDir.appendingPathComponent("mount-txnlog.blazedb")
 
+        try createDatabase(at: dbURL)
         let store1 = try PageStore(fileURL: dbURL, key: try key(for: dbURL))
         let original = Data(repeating: 0xAB, count: 64)
         try store1.writePage(index: 7, plaintext: original)
@@ -88,6 +89,7 @@ final class TxnLogRecoveryBoundaryTests: XCTestCase {
     func testManagerMountRemovesNamespacedTxnLogSidecarWithoutReplay() throws {
         let dbURL = tempDir.appendingPathComponent("namespaced-txnlog.blazedb")
 
+        try createDatabase(at: dbURL)
         let store1 = try PageStore(fileURL: dbURL, key: try key(for: dbURL))
         try store1.writePage(index: 3, plaintext: Data(repeating: 0x11, count: 32))
         store1.close()
@@ -108,6 +110,7 @@ final class TxnLogRecoveryBoundaryTests: XCTestCase {
     func testManagerMountWithoutTxnLogSidecarPreservesExistingPages() throws {
         let dbURL = tempDir.appendingPathComponent("clean-mount.blazedb")
 
+        try createDatabase(at: dbURL)
         let store1 = try PageStore(fileURL: dbURL, key: try key(for: dbURL))
         let payload = Data(repeating: 0xCD, count: 48)
         try store1.writePage(index: 2, plaintext: payload)
@@ -152,6 +155,11 @@ final class TxnLogRecoveryBoundaryTests: XCTestCase {
             XCTAssertEqual(ns.code, 3650)
         }
         manager.unmountAllDatabases()
+    }
+
+    /// Mounting refuses a data file without a catalog, so start from a real database.
+    private func createDatabase(at dbURL: URL) throws {
+        try BlazeDBClient(name: "fixture", fileURL: dbURL, password: password).close()
     }
 
     private func key(for dbURL: URL) throws -> SymmetricKey {

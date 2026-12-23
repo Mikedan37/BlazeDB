@@ -12,11 +12,10 @@ final class BlazeDBCrashSimTests: XCTestCase {
     var testFileURL: URL!
 
     override func setUpWithError() throws {
-        let tempDir = FileManager.default.temporaryDirectory
+        // A directory of its own: leftover .wal or .meta files from another run are not this database.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("crash-sim-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         testFileURL = tempDir.appendingPathComponent("test_crash_sim.blazedb")
-        if FileManager.default.fileExists(atPath: testFileURL.path) {
-            try FileManager.default.removeItem(at: testFileURL)
-        }
         dbClient = try BlazeDBClient(
             name: "CrashSimTestDB",
             fileURL: testFileURL,
@@ -25,9 +24,8 @@ final class BlazeDBCrashSimTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: testFileURL.path) {
-            try FileManager.default.removeItem(at: testFileURL)
-        }
+        try dbClient.close()
+        try FileManager.default.removeItem(at: testFileURL.deletingLastPathComponent())
     }
 
     func testSimulatedCrashDuringWrite_rollsBack() throws {

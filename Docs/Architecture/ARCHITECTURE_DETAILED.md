@@ -129,7 +129,7 @@ Determinism and debuggability are core principles. Encoding is deterministic (id
 
 Fail-fast error handling means invalid operations are rejected immediately rather than silently corrupting data. Type-safe query builders prevent injection attacks, schema validation prevents invalid states, and corruption detection triggers automatic recovery.
 
-Transparent corruption recovery ensures that when corruption is detected, the system attempts automatic recovery (metadata rebuild from data pages) before failing. This has proven valuable in practice, recovering from issues that would have required manual intervention in other systems.
+Corruption is never repaired silently. A database whose catalog is damaged or missing refuses to open and its files stay as they are. `BlazeDBClient.recoverDatabase(at:password:to:)` then writes the readable records to a new database, because a rebuild from pages can bring back deleted records.
 
 ---
 
@@ -688,7 +688,7 @@ graph TB
 
 **Storage Attack Vectors:**
 - **Physical Access / Device Theft:** AES-256-GCM per-page encryption, Argon2id key derivation, Secure Enclave integration (iOS/macOS). Secure Enclave provides hardware-backed key protection.
-- **Metadata Tampering:** HMAC-SHA256 signatures on metadata, integrity checks on load, CRC32 checksums. Automatic rebuild on corruption implemented.
+- **Metadata Tampering:** HMAC-SHA256 signatures on metadata, integrity checks on load, CRC32 checksums. A damaged catalog is refused on open.
 - **Memory Dumps:** Secure Enclave stores keys outside app memory, forward secrecy limits exposure window. Gap: Explicit memory clearing not implemented.
 
 **Access Control Attack Vectors:**
@@ -783,7 +783,7 @@ Local database encryption protects stored data from physical access, device thef
 
 4. **Tag Verification:** GCM automatically verifies the authentication tag during decryption. If the tag does not match (indicating corruption or tampering), decryption fails immediately with a clear error. This provides integrity protection: modified pages cannot be decrypted.
 
-5. **Failure Behavior:** Tag mismatches trigger automatic corruption detection. The system attempts metadata rebuild from data pages if possible, or fails with a clear error message if corruption is unrecoverable.
+5. **Failure Behavior:** Tag mismatches trigger automatic corruption detection. The operation fails with a clear error message.
 
 ```mermaid
 graph TB
@@ -1273,10 +1273,10 @@ WAL replay verification after simulated crashes, metadata rebuild from data page
 - Durability: Committed data is fsync'd before acknowledgment
 
 **Crash Recovery:**
-WAL durability means all writes go through Write-Ahead Log. WAL entries are fsync'd before commit acknowledgment. Crash recovery replays committed transactions and discards uncommitted ones. If metadata is corrupted, BlazeDB automatically rebuilds it from data pages.
+WAL durability means all writes go through Write-Ahead Log. WAL entries are fsync'd before commit acknowledgment. Crash recovery replays committed transactions and discards uncommitted ones. If metadata is corrupted, open refuses and leaves every file unchanged.
 
 **Data Corruption Detection:**
-BlazeBinary encoding includes CRC32 checksums. Page headers include version and checksum fields. Invalid data triggers corruption detection. Metadata corruption triggers automatic rebuild from data pages.
+BlazeBinary encoding includes CRC32 checksums. Page headers include version and checksum fields. Invalid data triggers corruption detection. A database with corrupted metadata refuses to open; `recoverDatabase` writes what can be read to a new one.
 
 **Index Integrity:**
 All index types remain consistent with data. Index updates are atomic with data writes. Query results match manual filtering. Cross-index validation ensures all indexes match actual data.

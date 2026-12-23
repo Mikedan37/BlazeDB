@@ -133,9 +133,10 @@ final class CompleteGCValidationTests: XCTestCase {
             
             print("   ✏️  Updating \(updatesPerMonth) records...")
             for id in ids.prefix(updatesPerMonth).shuffled() {
-                try requireFixture(db).update(id: id, with: BlazeDataRecord([
+                // updateFields keeps the 500-byte payload, so each update still rewrites it.
+                try requireFixture(db).updateFields(id: id, fields: [
                     "updated": .bool(true)
-                ]))
+                ])
             }
             
             print("   🗑️ Deleting \(deletesPerMonth) old records...")
@@ -180,9 +181,34 @@ final class CompleteGCValidationTests: XCTestCase {
         print("   Active records: \(try requireFixture(db).count())")
         print(String(repeating: "=", count: 60))
         
-        // With complete GC, growth should be bounded
-        // Even after 6 months of heavy usage, file should not 10x
-        XCTAssertLessThan(totalGrowth, 10.0, "File should not grow 10x even after months")
+        // Every record here fits one page, so the most pages the workload ever needs at once is
+        // the warmup file, the records alive before the last month's deletes, and one month of
+        // superseded versions waiting for GC. Growth relative to the small warmup file only
+        // measures how many records are still alive.
+        let pageSize: Int64 = 4096
+        let peakPages = sizeInitial / pageSize
+            + Int64(monthCount * insertsPerMonth - (monthCount - 1) * deletesPerMonth)
+            + Int64(updatesPerMonth)
+        XCTAssertLessThanOrEqual(
+            sizeFinal, peakPages * pageSize * 11 / 10,
+            "File should stay within 10% of the pages the workload needed at its peak"
+        )
+
+        // Steady state: as many deletes as inserts. Freed pages must be reused, not leaked.
+        for _ in 1...3 {
+            for i in 0..<deletesPerMonth {
+                ids.append(try requireFixture(db).insert(BlazeDataRecord([
+                    "index": .int(i), "data": .string(String(repeating: "y", count: 500))
+                ])))
+            }
+            for id in ids.prefix(deletesPerMonth) { try requireFixture(db).delete(id: id) }
+            ids.removeFirst(deletesPerMonth)
+            try requireFixture(db).persist()
+            _ = try requireFixture(db).runGarbageCollection()
+        }
+        let sizeSteady = try databaseFileSizeBytes()
+        print("   After steady churn: \(sizeSteady) bytes (was \(sizeFinal), peak bound \(peakPages * pageSize))")
+        XCTAssertLessThanOrEqual(sizeSteady, sizeFinal, "Replacing records one for one must not grow the file")
         
         // Get final stats
         let mvccStats = try requireFixture(db).getMVCCStats()
@@ -228,9 +254,10 @@ final class CompleteGCValidationTests: XCTestCase {
         for cycle in 0..<10 {
             // Update all
             for id in ids {
-                try requireFixture(db).update(id: id, with: BlazeDataRecord([
+                // updateFields keeps the 2,000-byte payload, so the churn stays large-record.
+                try requireFixture(db).updateFields(id: id, fields: [
                     "cycle": .int(cycle)
-                ]))
+                ])
             }
             
             // Delete half, insert half
@@ -306,9 +333,9 @@ final class CompleteGCValidationTests: XCTestCase {
             // Updates (random existing records)
             for _ in 0..<updatesPerMonth {
                 if let id = ids.randomElement() {
-                    try? requireFixture(db).update(id: id, with: BlazeDataRecord([
+                    try? requireFixture(db).updateFields(id: id, fields: [
                         "lastUpdate": .date(Date())
-                    ]))
+                    ])
                     totalOperations += 1
                 }
             }

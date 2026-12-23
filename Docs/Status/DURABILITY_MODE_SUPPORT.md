@@ -33,10 +33,12 @@ For the default `BlazeDBClient` path, durability is provided by the **legacy bin
 
 Large records that do not fit in a single page are stored using an **overflow chain**:
 
-- Overflow pages are allocated and written **before** the main page. These pages are **not** individually appended to the legacy binary WAL.
+- Overflow pages are allocated and written **before** the main page. Each overflow page image is also recorded in the WAL (legacy and unified), because the page index may be reused and still have an older image there; without the newer image, checkpoint or replay would copy the old one over it.
+- Page 0 is never used as an overflow page. A next-page value of 0 means end of chain. If the free list offers page 0 to a chain, it is skipped and stays unused until vacuum.
+- The catalog stores each record's page list in chain order, main page first.
 - The main page stores a committed overflow pointer and checksum (`OverflowReferenceV2`); this main page **is** WAL-protected and acts as the **publish point** for the chain.
 - On crash **before** the main page is durably written, it is possible to have orphan overflow pages on disk that are not referenced by any catalog entry. These pages are not visible via normal APIs and may be reclaimed by garbage collection or vacuum.
-- On crash **after** the main page and metadata are durably written, recovery treats the record as committed and uses the main page pointer+checksum to reconstruct the overflow chain. Any WAL replay operates on the main page image and does not log overflow pages separately.
+- On crash **after** the main page and metadata are durably written, recovery treats the record as committed and uses the main page pointer+checksum to reconstruct the overflow chain. WAL replay restores the main page and the overflow page images recorded with it.
 
 This means:
 

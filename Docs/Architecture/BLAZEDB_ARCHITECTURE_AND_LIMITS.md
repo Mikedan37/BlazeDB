@@ -986,13 +986,13 @@ BlazeDB is a layered embedded database system with the following architecture:
 - Mitigation: Page read fails, record marked as corrupted
 
 5. **Metadata Corruption:** Detected via signature verification or format validation
-- Test: `FailureRecoveryScenarios.swift:208-249` - `testCorruption_MetadataRecovery()`
-- Mitigation: Automatic rebuild from data pages (`StorageLayout.rebuildFromDataPages()`)
+- Test: `DamagedCatalogTests.swift`
+- Mitigation: Open refuses and changes no file; `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records to a new database
 
 **Code References:**
 - `BlazeDB/Utils/BlazeBinaryDecoder.swift` - Magic byte and format validation
 - `BlazeDB/Storage/PageStore+Overflow.swift:49-94` - Overflow page header validation
-- `BlazeDB/Storage/StorageLayout.swift` - Metadata rebuild logic
+- `BlazeDB/Storage/DatabaseRecovery.swift` - Refusal errors and explicit recovery
 
 ### 6.2 Crash Points
 
@@ -1006,8 +1006,8 @@ BlazeDB is a layered embedded database system with the following architecture:
 - Mitigation: Overflow chain validation on read, corrupted chains fail gracefully
 
 3. **Crash During Metadata Write:** Metadata file may be corrupted
-- Test: `FailureRecoveryScenarios.swift:208-249` - `testCorruption_MetadataRecovery()`
-- Mitigation: Automatic rebuild from data pages
+- Test: `DamagedCatalogTests.swift`
+- Mitigation: The new catalog is synced before it replaces the old one
 
 4. **Crash During WAL Checkpoint:** Some writes may be in WAL but not in main file
 - Test: `TransactionDurabilityTests.swift:120-144` - `testCrashRecovery_NoPartialOutcomes_AllOrNothing()`
@@ -1016,7 +1016,7 @@ BlazeDB is a layered embedded database system with the following architecture:
 **Code References:**
 - `BlazeDB/Transactions/TransactionLog.swift:106-114` - WAL replay on startup
 - `BlazeDB/Storage/WriteAheadLog.swift:114-150` - Checkpoint implementation
-- `BlazeDB/Storage/StorageLayout.swift` - Metadata rebuild
+- `BlazeDB/Storage/StorageLayout+Security.swift` - Catalog save and load
 
 ### 6.3 Sync Failure Modes
 

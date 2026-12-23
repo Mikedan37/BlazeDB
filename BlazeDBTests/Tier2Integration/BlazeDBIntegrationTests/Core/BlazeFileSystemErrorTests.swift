@@ -508,17 +508,19 @@ final class BlazeFileSystemErrorTests: XCTestCase {
         let metaURL = try requireFixture(tempURL).deletingPathExtension().appendingPathExtension("meta")
         try Data(repeating: 0xFF, count: 100).write(to: try requireFixture(metaURL))
         
-        // Current behavior: metadata corruption triggers layout rebuild from data pages.
-        let reloadedDB = try BlazeDBClient(name: "ReloadTest", fileURL: try requireFixture(tempURL), password: "SecureTestDB-456!")
-        
-        // Original record should still be recoverable from page scan.
-        let record = try? reloadedDB.fetch(id: id)
-        XCTAssertNotNil(record, "Database should recover records when metadata is corrupted")
-        
-        let allRecords = try reloadedDB.fetchAll()
-        XCTAssertEqual(allRecords.count, 1, "Recovered layout should include existing data pages")
-        
-        print("✅ Corrupted metadata handled gracefully (no crash, data recovered)")
+        // A damaged catalog is refused; the records are still there for an explicit recovery.
+        let source = try requireFixture(tempURL)
+        XCTAssertThrowsError(try BlazeDBClient(name: "ReloadTest", fileURL: source, password: "SecureTestDB-456!"))
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("recovered-\(UUID().uuidString).blazedb")
+        defer {
+            for ext in ["blazedb", "meta", "wal", "salt"] {
+                try? FileManager.default.removeItem(at: copy.deletingPathExtension().appendingPathExtension(ext))
+            }
+        }
+        XCTAssertEqual(try BlazeDBClient.recoverDatabase(at: source, password: "SecureTestDB-456!", to: copy).recoveredRecords, 1)
+        let recovered = try BlazeDBClient(name: "ReloadTest", fileURL: copy, password: "SecureTestDB-456!")
+        XCTAssertNotNil(try recovered.fetch(id: id))
+        try recovered.close()
     }
 }
 

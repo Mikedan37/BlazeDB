@@ -82,6 +82,8 @@ extension QueryBuilder {
     // MARK: - Async JOIN
     
     /// Join with another collection (async)
+    /// - Note: Inner and left joins on `id` read only the records of the other collection that this side
+    ///   references; every other join reads the other collection in full.
     @discardableResult
     public func join(
         _ other: DynamicCollection,

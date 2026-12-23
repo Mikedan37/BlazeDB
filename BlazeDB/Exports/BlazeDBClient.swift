@@ -257,25 +257,25 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// The verified key becomes the client key for both signing and page
     /// encryption, so a database written in one KDF context opens in the other.
     /// Falls back to the given key when no meta exists, the meta is not a
-    /// decodable secure layout, or no candidate verifies (existing error paths
-    /// then report the failure).
+    /// decodable secure layout, or no candidate verifies (`requireReadableCatalog`
+    /// then reports the failure). Also returns the layout that verified, if any.
     private static func reconcileKeyWithStoredLayout(
         candidateKey: SymmetricKey,
         metaURL: URL,
         password: String,
         kdfSalt: Data
-    ) -> SymmetricKey {
+    ) -> (key: SymmetricKey, layout: StorageLayout?) {
         guard FileManager.default.fileExists(atPath: metaURL.path),
               let data = try? Data(contentsOf: metaURL) else {
-            return candidateKey
+            return (candidateKey, nil)
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let secureLayout = try? decoder.decode(StorageLayout.SecureLayout.self, from: data) else {
-            return candidateKey
+            return (candidateKey, nil)
         }
         if secureLayout.verify(using: candidateKey) {
-            return candidateKey
+            return (candidateKey, secureLayout.layout)
         }
         for iterations in KeyManager.crossContextPBKDF2IterationCandidates {
             guard let derived = try? KeyManager.deriveKeyPBKDF2(
@@ -287,10 +287,63 @@ public final class BlazeDBClient: @unchecked Sendable {
             let crossContextKey = SymmetricKey(data: derived)
             if secureLayout.verify(using: crossContextKey) {
                 BlazeLogger.warn("Layout was signed under a different KDF context; adopting key derived with \(iterations) PBKDF2 iterations")
-                return crossContextKey
+                return (crossContextKey, secureLayout.layout)
             }
         }
-        return candidateKey
+        return (candidateKey, nil)
+    }
+
+    /// With the data file and the catalog both gone, someone deleted the database and left its WAL.
+    /// This is a new database: the old log must not be replayed into it, and is kept under another name.
+    private static func setAsideLeftoverWAL(of fileURL: URL) throws {
+        let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
+        guard ((try? FileManager.default.attributesOfItem(atPath: walURL.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0 else { return }
+        let asideURL = walURL.appendingPathExtension("orphaned-\(UUID().uuidString)")
+        try FileManager.default.moveItem(at: walURL, to: asideURL)
+        BlazeLogger.warn("Found a WAL without its database; kept it as \(asideURL.lastPathComponent)")
+    }
+
+    /// Refuse to open an existing database whose catalog is missing or cannot be loaded,
+    /// or whose data file is gone.
+    /// Runs before anything writes to the data file or the WAL.
+    internal static func requireReadableCatalog(
+        fileURL: URL,
+        metaURL: URL,
+        verifiedLayout: StorageLayout? = nil,
+        key: SymmetricKey,
+        password: String?,
+        kdfSalt: Data
+    ) throws {
+        guard FileManager.default.fileExists(atPath: metaURL.path) else {
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                try setAsideLeftoverWAL(of: fileURL)
+            }
+            guard !existingDatabaseArtifactsPresent(for: fileURL) else {
+                throw StorageLayout.missingCatalogError(metaURL: metaURL)
+            }
+            return
+        }
+        do {
+            let layout = try verifiedLayout
+                ?? StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
+            let hasPages = [fileURL, fileURL.deletingPathExtension().appendingPathExtension("wal")].contains {
+                ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
+            }
+            guard layout.indexMap.isEmpty || hasPages else {
+                throw BlazeDBError.corruptedData(
+                    location: fileURL.path,
+                    reason: "the data file is missing or empty but the catalog lists \(layout.indexMap.count) records; no file was changed"
+                )
+            }
+        } catch let error as BlazeDBError {
+            throw error
+        } catch {
+            // DynamicCollection compares an unsigned catalog with the pages, which needs the store.
+            guard StorageLayout.unsignedLayout(at: metaURL) == nil else { return }
+            let failure = StorageLayout.openFailure(for: error, metaURL: metaURL)
+            if failure is BlazeDBError { throw failure }
+            throw BlazeDBError.transactionFailed("❌ Failed to initialize storage: \(failure.localizedDescription)")
+        }
     }
 
     private static func commitSessionIfNeeded(
@@ -542,9 +595,19 @@ public final class BlazeDBClient: @unchecked Sendable {
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot
         // re-derive from password+salt alone. Adopt the key that verifies it.
-        let key = Self.reconcileKeyWithStoredLayout(
+        let reconciled = Self.reconcileKeyWithStoredLayout(
             candidateKey: keyResolution.key,
             metaURL: metaURL,
+            password: password,
+            kdfSalt: kdfSalt
+        )
+        let key = reconciled.key
+        // PageStore replays the WAL as soon as it opens, so refuse before that point.
+        try Self.requireReadableCatalog(
+            fileURL: fileURL,
+            metaURL: metaURL,
+            verifiedLayout: reconciled.layout,
+            key: key,
             password: password,
             kdfSalt: kdfSalt
         )
@@ -769,14 +832,14 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startedAtISO8601: String
     }
 
-    private func writeDurableTransactionState(phase: String) throws {
+    internal func writeDurableTransactionState(phase: String) throws {
         let formatter = ISO8601DateFormatter()
         let state = DurableTransactionState(phase: phase, startedAtISO8601: formatter.string(from: Date()))
         let data = try JSONEncoder().encode(state)
         try data.write(to: transactionStateURL, options: .atomic)
     }
 
-    private func createDurableTransactionBackups() throws {
+    internal func createDurableTransactionBackups() throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: transactionBackupURL.path) {
             try fm.removeItem(at: transactionBackupURL)
@@ -790,10 +853,22 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
 
-    private func clearDurableTransactionArtifacts() {
+    /// Puts the pre-transaction files back in this process, as the next open would.
+    internal func restoreDurableTransactionBackup() throws {
+        try Self.restoreDurableTransactionBackupIfPresent(
+            fileURL: fileURL,
+            metaURL: metaURL,
+            backupURL: transactionBackupURL,
+            metaBackupURL: transactionMetaBackupURL,
+            stateURL: transactionStateURL
+        )
+    }
+
+    internal func clearDurableTransactionArtifacts() {
+        // The state file marks the backup as the version to restore, so it goes first.
+        BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionBackupURL, context: "clearDurableTransactionArtifacts(backup)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionMetaBackupURL, context: "clearDurableTransactionArtifacts(metaBackup)")
-        BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
     }
 
     private static func restoreDurableTransactionBackupIfPresent(
@@ -807,6 +882,15 @@ public final class BlazeDBClient: @unchecked Sendable {
         let hasBackup = fm.fileExists(atPath: backupURL.path)
         let hasState = fm.fileExists(atPath: stateURL.path)
         guard hasBackup || hasState else { return }
+
+        // beginTransaction writes the state file only after both copies are complete. Without it
+        // the backup may be half written, or belong to a transaction that already committed.
+        guard hasState else {
+            BlazeLogger.warn("Discarding transaction backup without a state file")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: backupURL, context: "restoreDurableTransactionBackupIfPresent(incomplete backup)")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "restoreDurableTransactionBackupIfPresent(incomplete metaBackup)")
+            return
+        }
 
         let state: DurableTransactionState? = {
             guard fm.fileExists(atPath: stateURL.path) else { return nil }
@@ -840,9 +924,16 @@ public final class BlazeDBClient: @unchecked Sendable {
             try fm.copyItem(at: metaBackupURL, to: metaURL)
         }
 
+        // beginTransaction empties the WAL before it takes the backup, so everything in the WAL
+        // now belongs to the interrupted transaction. Replaying it would undo this restore.
+        let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
+        if fm.fileExists(atPath: walURL.path) {
+            try fm.removeItem(at: walURL)
+        }
+
+        BlazeAuthoritativeFileOps.removeItemIfExists(at: stateURL, context: "restoreDurableTransactionBackupIfPresent(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: backupURL, context: "restoreDurableTransactionBackupIfPresent(backup)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "restoreDurableTransactionBackupIfPresent(metaBackup)")
-        BlazeAuthoritativeFileOps.removeItemIfExists(at: stateURL, context: "restoreDurableTransactionBackupIfPresent(state)")
     }
 
     internal func legacyTransactionLogNoOp(_ operation: String, payload: [String: BlazeDocumentField]) {
@@ -1498,18 +1589,20 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///   - fields: Dictionary of fields to update
     /// - Throws: BlazeDBError if record not found
     public func updateFields(id: UUID, fields: [String: BlazeDocumentField]) throws {
-        // Fetch current record
+        // Fetch and write under the write lock: update replaces the whole record, so a
+        // concurrent updateFields between our fetch and write would lose its fields.
+        // The plain lock, not performSafeWrite: update's own write already rolls back a
+        // failed store write, and a missing id or a validation error (RLS, constraints,
+        // schema, trigger veto) is not a failed write to roll back.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         guard var record = try fetch(id: id) else {
             throw BlazeDBError.recordNotFound(id: id)
         }
-        
-        // Update specified fields
         for (key, value) in fields {
             record.storage[key] = value
         }
         record.storage["updatedAt"] = .date(Date())
-        
-        // Save
         try update(id: id, with: record)
         BlazeLogger.debug("Partial update: Updated \(fields.count) fields for record \(id)")
     }
@@ -1680,7 +1773,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///   - primaryKey: Field name in the other database to match against (default: "id")
     ///   - type: Type of join operation (default: .inner)
     /// - Returns: Array of joined records
-    /// - Note: Uses batch fetching for optimal performance
+    /// - Note: Reads both databases in full for every join type
     ///
     /// Example:
     /// ```swift
@@ -1709,7 +1802,18 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         let leftRecords = try fetchAll()
         let rightRecords = try other.fetchAll()
+        return Self.joinRecords(left: leftRecords, right: rightRecords, on: foreignKey, equals: primaryKey, type: type)
+    }
 
+    /// Matches `leftRecords` to `rightRecords` for `join(with:on:equals:type:)`; a `QueryBuilder` join
+    /// runs it too when executed, so both APIs match rows the same way.
+    internal static func joinRecords(
+        left leftRecords: [BlazeDataRecord],
+        right rightRecords: [BlazeDataRecord],
+        on foreignKey: String,
+        equals primaryKey: String,
+        type: JoinType
+    ) -> [JoinedRecord] {
         var rightIndexByField: [BlazeDocumentField: [BlazeDataRecord]] = [:]
         var rightIndexByUUID: [UUID: [BlazeDataRecord]] = [:]
         for right in rightRecords {
@@ -1896,7 +2000,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         // Reopen the PageStore from the restored file
         let store = try PageStore(fileURL: fileURL, key: encryptionKey)
 
-        // Try to load a valid layout from the meta file; if that fails, rebuild from pages
+        // Load the layout from the meta file. Only an empty data file may go without one.
         do {
             if FileManager.default.fileExists(atPath: metaURL.path) {
                 // Use loadSecure to handle HMAC-signed metadata files
@@ -1920,14 +2024,16 @@ public final class BlazeDBClient: @unchecked Sendable {
                 BlazeLogger.info("✅ Successfully reloaded collection from disk")
                 return
             } else {
-                BlazeLogger.warn("Meta file does not exist at: \(metaURL.path)")
+                guard try store.fileSize() == 0 else {
+                    throw StorageLayout.missingCatalogError(metaURL: metaURL)
+                }
             }
         } catch let loadError {
-            BlazeLogger.warn("Failed to load layout from meta, will rebuild: \(loadError)")
-            throw loadError  // Re-throw to trigger rebuild fallback
+            BlazeLogger.warn("Failed to load layout from meta: \(loadError)")
+            throw loadError
         }
 
-        // Fallback: rebuild a fresh layout by scanning the store, then persist it to meta
+        // Empty data file: start with an empty layout and persist it
         let rebuilt = try StorageLayout.rebuild(from: store)
         do {
             // Persist the rebuilt layout so future opens are fast (use saveSecure for consistency)

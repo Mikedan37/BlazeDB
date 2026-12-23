@@ -108,7 +108,14 @@ public class MVCCTransaction {
         }
         
         // Deserialize using static method
-        return try BlazeBinaryDecoder.decode(data)
+        let record = try BlazeBinaryDecoder.decode(data)
+        if let storedID = record.storage["id"]?.uuidValue, storedID != recordID {
+            throw BlazeDBError.corruptedData(
+                location: "fetch(id: \(recordID.uuidString))",
+                reason: "Page \(version.pageNumber) holds record \(storedID.uuidString)."
+            )
+        }
+        return record
     }
     
     /// Read all visible records

@@ -14,6 +14,8 @@ extension BlazeDBClient {
     ///
     /// Creates a deterministic, verifiable dump of the entire database.
     /// The dump includes schema version, metadata, and all records.
+    /// `Data` fields are written with an explicit type tag so import restores the bytes;
+    /// a bare JSON string would come back as text and `dataValue` would be nil.
     ///
     /// - Parameter url: File URL to write dump to
     /// - Throws: Error if export fails

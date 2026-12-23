@@ -20,6 +20,21 @@
  * Memory:
  *   - On BLAZEDB_OK, blazedb_get allocates; caller must blazedb_free the buffer.
  *   - blazedb_free(NULL) is a no-op.
+ *
+ * Handles:
+ *   - A handle is valid from blazedb_open until blazedb_close. It is not an
+ *     address: never dereference it. Handle values are never reused within a
+ *     process.
+ *   - blazedb_close is idempotent: NULL, closed and never-issued handles are
+ *     ignored. put/get/delete on them return BLAZEDB_INVALID_ARGUMENT.
+ *   - blazedb_close may run concurrently with other calls on the handle. It
+ *     first invalidates the handle, so new calls return
+ *     BLAZEDB_INVALID_ARGUMENT. It then waits for the calls in progress, which
+ *     complete normally, and closes the database.
+ *   - A repeated blazedb_close does not wait: it may return before the first has
+ *     finished closing the database.
+ *   - Buffers from blazedb_get stay valid after blazedb_close and still need
+ *     blazedb_free.
  */
 
 #include <stddef.h>
@@ -45,7 +60,7 @@ typedef enum {
 /** Open or create an encrypted database at path. Returns NULL on failure. */
 BlazeDB *blazedb_open(const char *path, const char *password);
 
-/** Close a database opened with blazedb_open. NULL is ignored. */
+/** Close a database opened with blazedb_open. NULL, closed and never-issued handles are ignored. */
 void blazedb_close(BlazeDB *db);
 
 /** Store opaque bytes under key. Overwrites any previous value. */
