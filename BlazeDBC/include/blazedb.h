@@ -81,8 +81,8 @@ BlazeDB *blazedb_open(const char *path, const char *password);
  *                                altered or lost salt (.salt), can look the same.
  *   BLAZEDB_CORRUPT              A database file is damaged or missing, or the
  *                                file is not a BlazeDB database. Also a wrong
- *                                password for a database last written by BlazeDB
- *                                1.0, which did not sign the catalog.
+ *                                password for a database whose catalog is not
+ *                                signed, for example one written by BlazeDB 1.0.
  *   BLAZEDB_UNSUPPORTED_VERSION  The format version is not supported or cannot be
  *                                read.
  *   BLAZEDB_IO_ERROR             Permission or I/O error, or the database is
@@ -91,9 +91,7 @@ BlazeDB *blazedb_open(const char *path, const char *password);
  *                                that cannot be used: its parent directory is
  *                                missing or cannot be reached, or it contains
  *                                ".." after a relative path was made absolute.
- *   BLAZEDB_INTERNAL_ERROR       Any other failure, for example when the
- *                                write-ahead log cannot be written back to the
- *                                data file; see the message.
+ *   BLAZEDB_INTERNAL_ERROR       Any other failure; see the message.
  */
 BlazeDBResult blazedb_last_error(void);
 

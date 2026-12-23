@@ -127,16 +127,17 @@ if (db == NULL) {
 | The database is already open, in this process or another | `IO_ERROR` |
 | `NULL` or empty argument, or a password that fails the strength policy | `INVALID_ARGUMENT` |
 | The parent directory does not exist, or the path contains `..` (see below) | `INVALID_ARGUMENT` |
-| Any other failure, for example when the write-ahead log cannot be written back to the data file | `INTERNAL_ERROR` |
+| Any other failure; see the message | `INTERNAL_ERROR` |
 
 Some causes cannot be told apart, or hide another one:
 
 - **Wrong password or altered files.** The password is checked through the catalog's signature. An altered catalog and an altered or lost salt fail the same check, so all of them are `AUTH_FAILED`, and the message says so. Once a process has opened a database, it recognizes a wrong password for it directly, as long as the salt has not changed.
-- **Unsigned catalogs.** BlazeDB 1.0 did not sign the catalog. A wrong password for such a database, if it has records, is `CORRUPT`, because the records then do not match the catalog.
+- **Unsigned catalogs.** BlazeDB 1.0 did not sign the catalog, and later versions could leave an unsigned one behind when the process was killed soon after a restore or an async vacuum. A wrong password for a database with an unsigned catalog, if it has records, is `CORRUPT`, because the records then do not match the catalog.
 - **Weak passwords.** A password that fails the policy is `INVALID_ARGUMENT` before the catalog, the data file or the write-ahead log is checked, also for an existing database. Once the process has opened that database, it is `AUTH_FAILED` like any other wrong password.
 - **Unreachable directories.** A parent directory that the process may not reach, because of the permissions of a directory above it, is reported as missing, so it is `INVALID_ARGUMENT` and not `IO_ERROR`. A parent directory that can be reached but not written is `IO_ERROR`.
 - **Paths with `..`.** A relative path is first resolved against the working directory, which removes its `..` components, so `../app.blazedb` opens. An absolute path with a `..` component is `INVALID_ARGUMENT`, and so is any path with `..` inside a name, such as `a..b.blazedb`.
 - **Damaged records.** Open does not check the data pages of a database with a signed catalog, so one with a damaged page still opens. A write-ahead log that is cut off at its end opens too, without the incomplete write.
+- **Failed log replay.** The engine does not tell the C layer why writing the log back to the data file failed. That failure, a full disk included, is `INTERNAL_ERROR` for now and may get a more specific code later.
 
 Ownership, lifetime and threads:
 
