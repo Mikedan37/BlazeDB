@@ -521,12 +521,7 @@ extension DynamicCollection {
                 do {
                     // CRITICAL: Use saveSecure to maintain HMAC signature protection
                     // This ensures signature verification succeeds on next database open
-                    if password != nil {
-                        try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    } else {
-                        // No password = no encryption, use regular save
-                        try updatedLayout.save(to: metaURL)
-                    }
+                    try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
                 } catch {
                     // Log warning but don't fail batch insert - search index update is non-critical
                     BlazeLogger.warn("⚠️ Failed to save search index after batch insert: \(error)")
@@ -580,11 +575,7 @@ extension DynamicCollection {
                 BlazeLogger.debug("📦 [INSERT] Batch: Filtered out \(deletedPagesBeforeFilter - deletedPagesAfterFilter) pages from deletedPages")
             }
             // Use secure save if password is available
-            if password != nil {
-                try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-            } else {
-                try layout.save(to: metaURL)
-            }
+            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
             let saveDuration = Date().timeIntervalSince(saveStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Layout save complete in \(String(format: "%.2f", saveDuration * 1000))ms")
             // Update in-memory nextPageIndex to match layout

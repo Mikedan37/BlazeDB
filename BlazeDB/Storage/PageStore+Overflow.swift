@@ -1316,6 +1316,22 @@ extension PageStore {
         return .valid
     }
 
+    /// The record's pages in chain order: its main page, then its overflow pages.
+    /// Call only for a chain `validateOverflowChain` accepted.
+    internal func pageChain(rootPageID: Int) throws -> [Int] {
+        guard let main = try readPage(index: rootPageID),
+              let ref = OverflowReferenceV2.decodeIfPresent(from: main, maxDataPerPage: maxDataPerPage) else {
+            return [rootPageID]
+        }
+        var pages = [rootPageID]
+        var next = Int(ref.firstOverflowPageIndex)
+        while next > 0, pages.count <= Int(ref.chainPageCount), let page = try _readOverflowPage(index: next) {
+            pages.append(next)
+            next = Int(page.nextPageIndex)
+        }
+        return pages
+    }
+
     /// Scan file for overflow pages unreachable from any main-page root pointer.
     public func scanForOrphanOverflowPages() -> [Int] {
         guard let currentFileSize = try? self.fileSize() else { return [] }

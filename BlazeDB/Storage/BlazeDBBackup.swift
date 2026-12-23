@@ -221,52 +221,68 @@ extension BlazeDBClient {
             )
         }
         
-        // Persist any pending changes before restore
-        try persist()
-        
-        // Remove current files
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            try FileManager.default.removeItem(at: fileURL)
-        }
-        if FileManager.default.fileExists(atPath: metaURL.path) {
-            try FileManager.default.removeItem(at: metaURL)
-        }
-        
-        let indexesURL = metaURL.deletingPathExtension().appendingPathExtension("indexes")
-        if FileManager.default.fileExists(atPath: indexesURL.path) {
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: indexesURL, context: "restore(replace indexes)")
-        }
-        let saltURL = fileURL.deletingPathExtension().appendingPathExtension("salt")
-        if FileManager.default.fileExists(atPath: saltURL.path) {
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: saltURL, context: "restore(replace salt)")
-        }
-        
-        // Copy backup files
-        try FileManager.default.copyItem(at: url, to: fileURL)
-        try FileManager.default.copyItem(at: backupMetaURL, to: metaURL)
-        
-        let backupIndexesURL = backupMetaURL.deletingPathExtension().appendingPathExtension("indexes")
-        if FileManager.default.fileExists(atPath: backupIndexesURL.path) {
-            try FileManager.default.copyItem(at: backupIndexesURL, to: indexesURL)
-        }
+        // Check the backup before touching this database: same key, and a catalog that loads.
         let backupSaltURL = url.deletingPathExtension().appendingPathExtension("salt")
-        if FileManager.default.fileExists(atPath: backupSaltURL.path) {
-            try FileManager.default.copyItem(at: backupSaltURL, to: saltURL)
+        if let backupSalt = try? Data(contentsOf: backupSaltURL), backupSalt != kdfSalt {
+            throw BlazeDBError.invalidInput(reason: "The backup belongs to a database with a different .salt file, so its key differs. Open the backup directly instead.")
         }
-        
-        // Reload collection with restored files
-        // This will use the same encryption key, so backup must have been created with same key
-        let newStore = try PageStore(fileURL: fileURL, key: encryptionKey)
-        collection = try DynamicCollection(
-            store: newStore,
-            metaURL: metaURL,
-            project: project,
-            encryptionKey: encryptionKey
-        )
+        do {
+            _ = try StorageLayout.loadSecure(from: backupMetaURL, signingKey: encryptionKey, password: password, salt: kdfSalt)
+        } catch {
+            throw StorageLayout.openFailure(for: error, metaURL: backupMetaURL)
+        }
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard transactionIndexMapSnapshot == nil else {
+            throw BlazeDBError.transactionFailed("Cannot restore while a transaction is open; commit or rollback first")
+        }
+
+        // Keep the current database as a transaction backup until the restored one is open. After
+        // a crash or an error in between, that backup is put back.
+        try persist()
+        try createDurableTransactionBackups()
+        try writeDurableTransactionState(phase: "open")
+        do {
+            try collection.close()
+            try replaceFiles(withDatabaseAt: url)
+            collection = try reopenedCollection()
+        } catch {
+            BlazeLogger.error("Restore failed, putting the previous database back: \(error)")
+            try restoreDurableTransactionBackup()
+            collection = try reopenedCollection()
+            throw error
+        }
+        clearDurableTransactionArtifacts()
+        QueryCache.shared.clearAll()
         
         BlazeLogger.info("Database restored from backup")
     }
     
+    private func replaceFiles(withDatabaseAt backup: URL) throws {
+        for ext in [nil, "meta", "indexes"] as [String?] {
+            let source = ext.map { backup.deletingPathExtension().appendingPathExtension($0) } ?? backup
+            let target = ext.map { fileURL.deletingPathExtension().appendingPathExtension($0) } ?? fileURL
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: target, context: "restore(replace)")
+            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            try FileManager.default.copyItem(at: source, to: target)
+            let handle = try FileHandle(forUpdating: target)
+            defer { handle.compatClose() }
+            try handle.compatSynchronize()
+        }
+    }
+
+    private func reopenedCollection() throws -> DynamicCollection {
+        try DynamicCollection(
+            store: PageStore(fileURL: fileURL, key: encryptionKey),
+            metaURL: metaURL,
+            project: project,
+            encryptionKey: encryptionKey,
+            password: password,
+            kdfSalt: kdfSalt
+        )
+    }
+
     /// Restore database from a backup (async - convenience wrapper)
     ///
     /// Replaces the current database with a backup file.

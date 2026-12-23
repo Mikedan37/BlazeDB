@@ -273,9 +273,7 @@ final class BlazeCorruptionRecoveryTests: XCTestCase {
         }
     }
     
-    /// Test handling of missing .meta file
-    /// Note: v1.1 does NOT auto-rebuild indexes from data files
-    /// This is a known limitation - auto-recovery is planned for v2.0
+    /// A missing .meta next to existing data is refused; recovery writes a new database.
     func testRecoveryFromMissingMeta() throws {
         print("📊 Testing recovery from missing .meta file...")
         
@@ -299,19 +297,18 @@ final class BlazeCorruptionRecoveryTests: XCTestCase {
         let indexesURL = metaURL.appendingPathExtension("indexes")
         try? FileManager.default.removeItem(at: indexesURL)
         
-        // Reopen
-        print("🔄 Reopening without meta file...")
-        let recovered = try BlazeDBClient(name: "Test", fileURL: try corruptTestsFileURL(), password: "SecureTestDB-456!")
-        let records = try recovered.fetchAll()
-        
-        print("⚠️  Recovered \(records.count) records (v1.1 doesn't auto-rebuild indexes)")
-        
-        // v1.1 behavior: Creates fresh empty database (data pages are orphaned)
-        XCTAssertEqual(records.count, 0, "v1.1 does not auto-rebuild - returns fresh DB")
-        
-        // This is acceptable - metadata loss requires manual recovery in v1.1
-        // v2.0 will add auto-recovery by scanning data pages
-        print("✅ Missing metadata handled gracefully (fresh start, no crash)")
+        let url = try corruptTestsFileURL()
+        XCTAssertThrowsError(try BlazeDBClient(name: "Test", fileURL: url, password: "SecureTestDB-456!"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: metaURL.path), "a refused open must not write a new catalog")
+
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("recovered-\(UUID().uuidString).blazedb")
+        defer {
+            for ext in ["blazedb", "meta", "wal", "salt"] {
+                try? FileManager.default.removeItem(at: copy.deletingPathExtension().appendingPathExtension(ext))
+            }
+        }
+        let report = try BlazeDBClient.recoverDatabase(at: url, password: "SecureTestDB-456!", to: copy)
+        XCTAssertEqual(report.recoveredRecords, 10)
     }
     
     // MARK: - Empty/Zero Data Tests

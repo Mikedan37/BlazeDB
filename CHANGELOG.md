@@ -11,13 +11,22 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Changed
 
+- **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. An unsigned catalog, as 1.0 wrote, is accepted once its entries were checked against the encrypted records, and then signed.
+- `restore(from:)` checks the backup first and puts the current database back if anything fails or the process dies.
+- `vacuum() async` uses the crash-safe implementation. Both forms stop when a record cannot be read, instead of dropping it.
 - With MVCC enabled (experimental), `update(id:with:)` now replaces the record, as it always has with MVCC off: fields not in the new record are dropped, and `updatedAt` is set. It used to merge the new fields into the old record. If you do not send them, `createdAt`, `project` and `isDeleted` are now dropped too, the same as with MVCC off. For a partial update use `updateFields(id:fields:)`: if you enabled MVCC and pass partial records to `update` or `upsert`, switch to it.
 - `updateMany(ids:set:)` now skips ids that `fetch` hides (soft-deleted records and records the RLS select policy hides) and leaves them out of the returned count. It used to update them, and with MVCC off a soft-deleted record came back undeleted.
+
+### Added
+
+- `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
 
 ### Fixed
 
 - `updateMany(ids:set:)` no longer drops every field it does not set; it now goes through `updateFields`.
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
+- Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
+- `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 
 ## [2.8.2] - 2026-08-31
 

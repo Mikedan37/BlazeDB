@@ -98,51 +98,30 @@ final class KnownIssueReproTests: XCTestCase {
         XCTAssertEqual(try db.fetch(id: b)?.storage["id"]?.uuidValue, b, "control: fetch(id: B) must still return B")
     }
 
-    // MARK: - Unreadable .meta is deleted and rebuilt from a page scan
+    // MARK: - Damaged .meta: open refuses and leaves it untouched (see DamagedCatalogTests)
 
-    // The intended policy is an OPEN DECISION. Docs/Guarantees/SAFETY_MODEL.md:84-88 and :150-153 say
-    // refuse ("Refuses to open corrupted database"; rebuild is a user recovery step at :159);
-    // Docs/Architecture/ARCHITECTURE_DETAILED.md:132 says rebuild automatically. The assertion accepts
-    // either policy, provided the unreadable .meta is preserved (left untouched on refusal, or a
-    // byte-identical copy kept on rebuild) and nothing deleted comes back (the rebuilt catalog serves
-    // exactly the 9 live records with the updated value).
-    // Not covered: an AutoMigration failure inside the same do block (DynamicCollection.swift:331-339)
-    // has no deterministic test hook.
-
-    func testOpen_MetaIsNotJSON_RefusesOrKeepsOriginal() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: non-JSON .meta (code 3) is deleted and silently rebuilt from a page scan") }
-        try assertCorruptMetaNotSilentlyDiscarded { _, _, meta in
+    func testOpen_MetaIsNotJSON_RefusesAndKeepsOriginal() throws {
+        try assertCorruptMetaRefused { _, _, meta in
             try Data([0x00, 0xFF, 0x13, 0x37] + Array("garbage".utf8)).write(to: meta, options: .atomic)
         }
     }
 
-    func testOpen_MetaIsTruncatedJSON_RefusesOrKeepsOriginal() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: truncated .meta (code 2) is deleted and silently rebuilt from a page scan") }
-        try assertCorruptMetaNotSilentlyDiscarded { original, _, meta in
+    func testOpen_MetaIsTruncatedJSON_RefusesAndKeepsOriginal() throws {
+        try assertCorruptMetaRefused { original, _, meta in
             try original.prefix(original.count / 2).write(to: meta, options: .atomic)
         }
     }
 
-    func testOpen_MetaIsUnsignedPlainLayout_RefusesOrKeepsOriginal() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: unsigned plain-layout .meta (code 2) is deleted and silently rebuilt from a page scan") }
-        try assertCorruptMetaNotSilentlyDiscarded { _, key, meta in
-            let layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
-            try layout.save(to: meta)
-        }
-    }
-
-    func testOpen_MetaV2MissingSignedPayload_RefusesOrKeepsOriginal() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: v2 .meta without signedPayload (code 4) is deleted and silently rebuilt from a page scan") }
-        try assertCorruptMetaNotSilentlyDiscarded { original, _, meta in
+    func testOpen_MetaV2MissingSignedPayload_RefusesAndKeepsOriginal() throws {
+        try assertCorruptMetaRefused { original, _, meta in
             var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
             XCTAssertNotNil(object.removeValue(forKey: "signedPayload"))
             try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: meta, options: .atomic)
         }
     }
 
-    func testOpen_MetaV2SignedPayloadUndecodable_RefusesOrKeepsOriginal() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: validly signed v2 .meta with an undecodable payload (code 6) is deleted and silently rebuilt") }
-        try assertCorruptMetaNotSilentlyDiscarded { original, key, meta in
+    func testOpen_MetaV2SignedPayloadUndecodable_RefusesAndKeepsOriginal() throws {
+        try assertCorruptMetaRefused { original, key, meta in
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let secure = try decoder.decode(StorageLayout.SecureLayout.self, from: original)
@@ -162,7 +141,7 @@ final class KnownIssueReproTests: XCTestCase {
     }
 
     /// 10 records, r1 updated, r2 deleted, persisted and closed; then `corrupt` rewrites .meta.
-    private func assertCorruptMetaNotSilentlyDiscarded(
+    private func assertCorruptMetaRefused(
         _ corrupt: (_ original: Data, _ key: SymmetricKey, _ meta: URL) throws -> Void,
         file: StaticString = #filePath,
         line: UInt = #line
@@ -184,24 +163,12 @@ final class KnownIssueReproTests: XCTestCase {
         try corrupt(try Data(contentsOf: meta), key, meta)
         let corrupted = try Data(contentsOf: meta)
 
-        let db: BlazeDBClient
-        do {
-            db = try open(url)
-        } catch {
-            XCTAssertEqual(try? Data(contentsOf: meta), corrupted, "a refused open must leave .meta untouched", file: file, line: line)
-            return
+        XCTAssertThrowsError(try open(url), file: file, line: line) { error in
+            guard case BlazeDBError.corruptedData = error else {
+                return XCTFail("unexpected error: \(error)", file: file, line: line)
+            }
         }
-        defer { try? db.close() }
-
-        let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
-        XCTAssertTrue(
-            files.contains { (try? Data(contentsOf: $0)) == corrupted },
-            "open discarded the unreadable .meta (no copy kept) and rebuilt the catalog from a page scan",
-            file: file, line: line
-        )
-        XCTAssertEqual(try db.fetchAll().count, 9, "rebuilt catalog must list exactly the 9 live records", file: file, line: line)
-        XCTAssertEqual(try db.fetch(id: ids[1])?.storage["value"]?.intValue, 100, "rebuilt catalog must serve the updated value", file: file, line: line)
-        XCTAssertNil(try db.fetch(id: ids[2]), "rebuilt catalog must not resurrect a deleted record", file: file, line: line)
+        XCTAssertEqual(try Data(contentsOf: meta), corrupted, "a refused open must leave .meta untouched", file: file, line: line)
     }
 
     // MARK: - updateMany(ids:set:) drops unpatched fields
