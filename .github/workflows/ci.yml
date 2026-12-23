@@ -243,6 +243,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
 
+    env:
+      # XCTest is only detected on Apple platforms, so without this every open in a test runs
+      # the production 600,000 PBKDF2 rounds. This is the count the macOS job uses.
+      BLAZEDB_PBKDF2_ITERATIONS: "100000"
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
