@@ -28,7 +28,8 @@ This document exists to calm fear and set expectations.
 
 ### What BlazeDB Does NOT Guarantee
 
-- **A write that has not returned yet** may be missing after a crash. One that returned is in the write-ahead log and survives, with MVCC on or off
+- **A write that has not returned yet** may be missing after a crash. One that returned is in the write-ahead log and survives a crash of the process, with MVCC on or off
+- **The last moments before a power loss** may be missing on Apple platforms. BlazeDB uses `fsync`, which does not force the drive to write out its own cache
 - **Settings changes** (schema version, index definitions) may be missing if the crash happens before that call returned; the previous catalog stays in place
 - **Concurrent process writers** are not supported; a second writer must fail with a clear lock error rather than proceed
 
