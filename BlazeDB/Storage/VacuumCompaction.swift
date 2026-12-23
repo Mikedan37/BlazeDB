@@ -295,6 +295,19 @@ extension BlazeDBClient {
             let originalKey = collection.encryptionKey
             let originalPassword = collection.password
             let originalSalt = collection.kdfSalt
+            func reopen() throws {
+                let reopened = try DynamicCollection(
+                    store: PageStore(fileURL: originalDataURL, key: originalKey),
+                    metaURL: originalMetaURL,
+                    project: originalProject,
+                    encryptionKey: originalKey,
+                    password: originalPassword,
+                    kdfSalt: originalSalt
+                )
+                reopened.mvccEnabled = collection.mvccEnabled
+                reopened.rebuildMVCCFromIndexMapIfNeeded()
+                self.collection = reopened
+            }
             
             // We own the queue, so no thread that holds it can be waiting for this lock.
             collectionLock.lock()
@@ -324,15 +337,7 @@ extension BlazeDBClient {
                 
                 BlazeLogger.info("   ✅ New files activated")
 
-                let reloadedStore = try PageStore(fileURL: originalDataURL, key: originalKey)
-                self.collection = try DynamicCollection(
-                    store: reloadedStore,
-                    metaURL: originalMetaURL,
-                    project: originalProject,
-                    encryptionKey: originalKey,
-                    password: originalPassword,
-                    kdfSalt: originalSalt
-                )
+                try reopen()
                 
                 // Step 3: Success! Create success marker
                 let successMarkerURL = originalDataURL
@@ -372,15 +377,7 @@ extension BlazeDBClient {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(rollback temp meta)")
 
                 // store.close() ran above; reopen restored files so callers can keep using the DB.
-                let reloadedStore = try PageStore(fileURL: originalDataURL, key: originalKey)
-                self.collection = try DynamicCollection(
-                    store: reloadedStore,
-                    metaURL: originalMetaURL,
-                    project: originalProject,
-                    encryptionKey: originalKey,
-                    password: originalPassword,
-                    kdfSalt: originalSalt
-                )
+                try reopen()
                 
                 throw BlazeDBError.transactionFailed(
                     "VACUUM rollback: \(error.localizedDescription)",

@@ -39,6 +39,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `GROUP BY` no longer merges different values: a missing field, `.null` and `"null"`; `5` and `"5"`; two arrays, two dictionaries or two vectors of one length; dates within one second; or `("a+b", "c")` and `("a", "b+c")` over two fields. Only groups that would share a key get a new, tagged one, such as `string:5` for `"5"` next to an int `5`; every other key stays as it was. See [Group Keys](Docs/GettingStarted/QUERY_PERFORMANCE.md#group-keys).
 - `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
 - A read that overlaps `vacuum()` waits for the compacted file. It could use the old catalog on the new file, and return too few records or report corruption in a healthy database.
+- `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
 
 ## [2.8.2] - 2026-08-31
 

@@ -16,6 +16,7 @@ final class LifecycleConcurrencyTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
         dbURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("LifeConc-\(UUID().uuidString).blazedb")
         db = try! BlazeDBClient(
@@ -40,6 +41,7 @@ final class LifecycleConcurrencyTests: XCTestCase {
         }
         db = nil
         dbURL = nil
+        KeyManager.setTestPBKDF2IterationsOverride(nil)
         super.tearDown()
     }
 
@@ -134,7 +136,18 @@ final class LifecycleConcurrencyTests: XCTestCase {
             XCTAssertThrowsError(try replaced.fetchAll())
             XCTAssertThrowsError(try replaced.fetchBatch(ids: ids))
             XCTAssertEqual(try db.fetchBatch(ids: ids).count, ids.count)
+            XCTAssertEqual(db.isMVCCEnabled(), mvcc, "vacuum() must keep the mode (#456)")
         }
+    }
+
+    func testFailedVacuumKeepsRecordsAndMode() throws {
+        db.setMVCCEnabled(true)
+        let ids = try db.insertMany((0..<20).map { BlazeDataRecord(["n": .int($0)]) })
+        setenv("BLAZEDB_SIMULATE_VACUUM_RENAME_FAILURE", "1", 1)
+        defer { unsetenv("BLAZEDB_SIMULATE_VACUUM_RENAME_FAILURE") }
+        XCTAssertThrowsError(try db.vacuum())
+        XCTAssertTrue(db.isMVCCEnabled())
+        XCTAssertEqual(try db.fetchAll().count, ids.count)
     }
 
     /// #296: close concurrent with writers must not trap; post-close ops fail cleanly.
