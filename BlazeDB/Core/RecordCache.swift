@@ -63,7 +63,12 @@ public final class RecordCache: @unchecked Sendable {
         entry.cache.clear()
     }
 
-    /// Get or create a per-database cache
+    /// Get or create a per-database cache, without taking ownership of it.
+    ///
+    /// Safe to call and to read from at any time, but do not write records to it while a database is
+    /// open at the path: it is then that database's live cache, and a record written to it is what
+    /// the open database returns. Clearing it only drops decoded copies. With no database open, it
+    /// is an unowned cache, which opening a database at the path empties and takes over.
     /// - Parameter databasePath: The database file path
     /// - Returns: A RecordCache instance specific to this database
     public static func forDatabase(_ databasePath: String) -> RecordCache {
@@ -79,14 +84,18 @@ public final class RecordCache: @unchecked Sendable {
         return cache
     }
     
-    /// Remove per-database cache (called when database is closed)
+    /// Remove and empty the path's cache if no open database owns it.
+    ///
+    /// Safe to call at any time: it does nothing while an open database owns the path. Closing a
+    /// database already removes its own cache, so there is no need to call this at close.
+    /// - Parameter databasePath: The database file path
     public static func removeForDatabase(_ databasePath: String) {
         registryLock.lock()
         defer { registryLock.unlock() }
         
-        if let cache = perDatabaseCaches.removeValue(forKey: databasePath)?.cache {
-            cache.clear()
-        }
+        guard let entry = perDatabaseCaches[databasePath], entry.owner == OwnerToken(value: 0) else { return }
+        perDatabaseCaches.removeValue(forKey: databasePath)
+        entry.cache.clear()
     }
     
     /// Name/identifier for this cache instance
