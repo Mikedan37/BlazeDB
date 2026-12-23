@@ -193,8 +193,8 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         }
     }
 
-    /// Changes the catalog's metadata and signs it with the database's own key.
-    private func setMetadata(_ name: String, to value: BlazeDocumentField?, of url: URL) throws {
+    /// Changes the catalog and signs it with the database's own key, or leaves it unsigned as BlazeDB 1.0 did.
+    private func editCatalog(of url: URL, signed: Bool = true, _ edit: (inout StorageLayout) -> Void) throws {
         let meta = sidecar("meta", of: url)
         let db = try openDatabase(at: url)
         let call = try XCTUnwrap(beginCall(on: db))
@@ -204,14 +204,18 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         blazedb_close(db)
 
         var layout = try StorageLayout.loadSecure(from: meta, signingKey: key, password: "DemoPass123!", salt: salt)
-        layout.metaData[name] = value
-        try layout.saveSecure(to: meta, signingKey: key)
+        edit(&layout)
+        if signed {
+            try layout.saveSecure(to: meta, signingKey: key)
+        } else {
+            try layout.save(to: meta)
+        }
     }
 
     func testLastErrorReportsUnsupportedVersion() throws {
         for version in ["2.0.0", "unknown"] {
             let url = try makeClosedDatabase()
-            try setMetadata("formatVersion", to: .string(version), of: url)
+            try editCatalog(of: url) { $0.metaData["formatVersion"] = .string(version) }
             let message = assertOpenFails(url.path, code: 7, "format version \(version)")
             XCTAssertTrue(message.contains(version), "the message must name the version: \(message)")
         }
@@ -221,12 +225,38 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         for failure in [EIO, EACCES] {
             let url = try makeClosedDatabase()
             // Without its schema version the database is migrated, and that reads every record.
-            try setMetadata("schemaVersion", to: nil, of: url)
+            try editCatalog(of: url) { $0.metaData["schemaVersion"] = nil }
             PageStore._setReadFailureForTests(failure)
             defer { PageStore._setReadFailureForTests(nil) }
 
             let message = assertOpenFails(url.path, code: 2, "errno \(failure) on a page read")
             XCTAssertTrue(message.contains("app.blazedb"), "the message must name the file: \(message)")
+        }
+    }
+
+    /// Open compares an unsigned catalog with the pages before it accepts and signs it.
+    func testLastErrorReportsFailedReadsForAnUnsignedCatalog() throws {
+        for (listsRecord, failure) in [(true, EIO), (true, EACCES), (false, EIO), (false, EACCES)] {
+            let cause = "errno \(failure), unsigned catalog that lists \(listsRecord ? "the" : "no") record"
+            let url = try makeClosedDatabase()
+            try editCatalog(of: url, signed: false) {
+                if !listsRecord { $0.indexMap = [:] }
+            }
+            PageStore._setReadFailureForTests(failure)
+            defer { PageStore._setReadFailureForTests(nil) }
+
+            let message = assertOpenFails(url.path, code: 2, cause)
+            XCTAssertTrue(message.contains("app.blazedb"), "\(cause): \(message)")
+
+            // The failed open must not have changed the catalog.
+            PageStore._setReadFailureForTests(nil)
+            if listsRecord {
+                let db = try openDatabase(at: url)
+                XCTAssertEqual(getValue(db, "key").value, [1], cause)
+                blazedb_close(db)
+            } else {
+                assertOpenFails(url.path, code: 3, "readable again, \(cause)")
+            }
         }
     }
 
