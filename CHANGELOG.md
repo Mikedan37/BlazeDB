@@ -23,6 +23,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Fixed
 
+- `.vector` values read back from disk are the numbers that were stored, to about 6 significant digits. They used to come back as unrelated numbers. Vectors stored by earlier versions are read correctly too ([#602](https://github.com/Mikedan37/BlazeDB/issues/602)).
 - `updateMany(ids:set:)` no longer drops every field it does not set; it now goes through `updateFields`.
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.

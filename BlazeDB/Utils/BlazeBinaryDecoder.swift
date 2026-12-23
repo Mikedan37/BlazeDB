@@ -453,8 +453,7 @@ public enum BlazeBinaryDecoder {
             
             for _ in 0..<vecCount {
                 let bits = try readUInt32(from: data, at: currentOffset)
-                let float = Float(bitPattern: UInt32(bigEndian: bits))
-                vector.append(Double(float))  // Convert Float to Double for BlazeDocumentField.vector([Double])
+                vector.append(VectorComponent.decode(bits))
                 currentOffset += 4
             }
             
