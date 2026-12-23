@@ -33,20 +33,8 @@ extension DynamicCollection {
     /// Reload layout from disk (after migration)
     private func reloadLayout() throws {
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            let layout = try StorageLayout.load(from: metaURL)
-            // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
-            self.indexMap = layout.indexMap
-            self.nextPageIndex = layout.nextPageIndex
-            
-            // Reload secondary indexes (always present, may be empty)
-            self.secondaryIndexes = layout.secondaryIndexes.mapValues { inner in
-                inner.mapValues { Set($0) }
-            }
-            
-            // Update cached search index
-            self.cachedSearchIndex = layout.searchIndex
-            self.cachedSearchIndexedFields = layout.searchIndexedFields
-            
+            // All of it, or the next save would write the old format marker back.
+            applyLayoutFromStorage(try StorageLayout.load(from: metaURL))
             BlazeLogger.debug("Layout reloaded after migration")
         }
     }

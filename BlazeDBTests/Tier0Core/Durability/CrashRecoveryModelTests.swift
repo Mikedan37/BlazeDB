@@ -55,8 +55,10 @@ final class CrashRecoveryModelTests: XCTestCase {
     }
 
     private func record(_ value: Int, large: Bool) -> BlazeDataRecord {
-        // "body" sorts before "id" and pushes it off the first page.
+        // "body" sorts before "id" and pushes it off the first page. The id depends only on the value,
+        // so a seed always gives the same run.
         BlazeDataRecord([
+            "id": .uuid(UUID(uuidString: String(format: "%08X-0000-4000-8000-%012X", UInt32(truncatingIfNeeded: value &* 2_654_435_761), value))!),
             "value": .int(value), "group": .string("g\(value % 3)"),
             "body": .string(large ? String(repeating: "\(value) ", count: 2_500) : "\(value)"),
         ])
@@ -86,7 +88,9 @@ final class CrashRecoveryModelTests: XCTestCase {
                 model[try db.insert(record(value, large: large))] = value
             case 3..<6 where !ids.isEmpty:
                 let id = ids[next(ids.count)]
-                try db.update(id: id, with: record(value, large: large))
+                var row = record(value, large: large)
+                row.storage["id"] = .uuid(id)
+                try db.update(id: id, with: row)
                 model[id] = value
             case 6..<9 where !ids.isEmpty:
                 let id = ids[next(ids.count)]
@@ -141,17 +145,19 @@ final class CrashRecoveryModelTests: XCTestCase {
     /// Crash after each acknowledged write, with nothing but the WAL having reached the disk,
     /// and crash while the next one is being written: that write is there entirely or not at all.
     func testEveryPrefixOfTheWALGivesTheStateOfItsLastAcknowledgedWrite() throws {
-        for mvcc in [false, true] {
+        // More seeds locally: BLAZEDB_CRASH_SEEDS=40
+        let seeds = UInt64(ProcessInfo.processInfo.environment["BLAZEDB_CRASH_SEEDS"] ?? "") ?? 3
+        for (mvcc, seed) in [false, true].flatMap({ mvcc in (1...seeds).map { (mvcc, $0) } }) {
             try setUpWithError()
-            let run = try runWorkload(mvcc: mvcc, writes: 30)
+            let run = try runWorkload(mvcc: mvcc, writes: 30, seed: seed)
             let wal = read("wal")
             run.db.collection.store.simulateCrashForTests()
             try withExtendedLifetime(run.db) {
                 for (i, step) in run.steps.enumerated() {
-                    try assertRecovers(step.model, data: run.baseData, catalog: run.baseCatalog, wal: wal.prefix(step.walSize), mvcc: mvcc, "mvcc=\(mvcc) write \(i)")
+                    try assertRecovers(step.model, data: run.baseData, catalog: run.baseCatalog, wal: wal.prefix(step.walSize), mvcc: mvcc, "mvcc=\(mvcc) seed=\(seed) write \(i)")
                     if i + 1 < run.steps.count, run.steps[i + 1].walSize - step.walSize > 1 {
                         let torn = run.steps[i + 1].walSize - 1
-                        try assertRecovers(step.model, or: run.steps[i + 1].model, data: run.baseData, catalog: run.baseCatalog, wal: wal.prefix(torn), mvcc: mvcc, "mvcc=\(mvcc) torn write \(i + 1)")
+                        try assertRecovers(step.model, or: run.steps[i + 1].model, data: run.baseData, catalog: run.baseCatalog, wal: wal.prefix(torn), mvcc: mvcc, "mvcc=\(mvcc) seed=\(seed) torn write \(i + 1)")
                     }
                 }
             }

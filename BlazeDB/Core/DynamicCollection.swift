@@ -150,7 +150,16 @@ public final class DynamicCollection {
 
     /// Settings stored in the catalog next to the records: schema version, triggers, ordering, search.
     /// Every catalog save writes them from here. Use `fetchMeta` and `updateMeta` off the queue.
-    internal var metaData: [String: BlazeDocumentField] = [:]
+    internal var metaData: [String: BlazeDocumentField] = [:] {
+        didSet { addFormatVersion() }
+    }
+
+    /// Compatibility contract: every saved catalog names its format version.
+    private func addFormatVersion() {
+        if metaData["formatVersion"] == nil {
+            metaData["formatVersion"] = .string(BlazeDBClient.FormatVersion.current.description)
+        }
+    }
     internal var fieldTypes: [String: String] = [:]
 
     private let queueKey = DispatchSpecificKey<Void>()
@@ -178,7 +187,7 @@ public final class DynamicCollection {
         }
     }
 
-    private func applyLayoutFromStorage(_ layout: StorageLayout) {
+    internal func applyLayoutFromStorage(_ layout: StorageLayout) {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap
         self.nextPageIndex = layout.nextPageIndex
@@ -189,6 +198,7 @@ public final class DynamicCollection {
         self.encodingFormat = layout.encodingFormat.isEmpty ? "blazeBinary" : layout.encodingFormat
         self.secondaryIndexDefinitions = layout.secondaryIndexDefinitions
         self.metaData = layout.metaData
+        addFormatVersion()
         self.fieldTypes = layout.fieldTypes
         BlazeLogger.debug("applyLayoutFromStorage: Loaded indexMap with \(self.indexMap.count) entries")
         rebuildMVCCFromIndexMapIfNeeded()
@@ -220,10 +230,15 @@ public final class DynamicCollection {
         layout.secondaryIndexDefinitions = secondaryIndexDefinitions
         layout.fieldTypes = fieldTypes
         layout.metaData = metaData
-        // Compatibility contract: always persist an explicit on-disk format version.
-        if layout.metaData["formatVersion"] == nil {
-            layout.metaData["formatVersion"] = .string(BlazeDBClient.FormatVersion.current.description)
-        }
+        layout.deletedPages = cachedDeletedPages
+        return layout
+    }
+
+    /// Only what `allocatePage` and `markPageForReuse` use. Must not be saved.
+    internal func pageAllocationLayout() -> StorageLayout {
+        var layout = StorageLayout(
+            indexMap: [:], nextPageIndex: nextPageIndex, secondaryIndexes: [:], searchIndex: nil, searchIndexedFields: []
+        )
         layout.deletedPages = cachedDeletedPages
         return layout
     }
@@ -358,6 +373,8 @@ public final class DynamicCollection {
                 let recovered = !store.recoveredCommits.isEmpty
                 if recovered {
                     layout = try store.bringUpToDate(layout)
+                    // The format migration below reads the catalog from disk. The WAL stays until the end.
+                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                 }
                 applyLayoutFromStorage(layout)
                 
@@ -537,6 +554,7 @@ public final class DynamicCollection {
                     throw StorageLayout.missingCatalogError(metaURL: metaURL)
                 }
                 BlazeLogger.info("No layout found. Starting fresh.")
+                addFormatVersion()
                 self.indexMap = [:]
                 self.nextPageIndex = 0
                 self.secondaryIndexes = [:]
@@ -586,6 +604,7 @@ public final class DynamicCollection {
             self.secondaryIndexDefinitions = layout.secondaryIndexDefinitions
             self.encodingFormat = layout.encodingFormat.isEmpty ? "blazeBinary" : layout.encodingFormat
             self.metaData = layout.metaData
+            addFormatVersion()
             self.fieldTypes = layout.fieldTypes
             self.cachedDeletedPages = layout.deletedPages
             
@@ -988,7 +1007,7 @@ public final class DynamicCollection {
                     encodeMs += Self.monotonicNowMs() - tEncode
                 }
 
-                var layout = mutationLayoutFromMemory()
+                var layout = pageAllocationLayout()
                 let mainPageIndex: Int = WriteProfileCollector.measure("transaction.setup") {
                     allocatePage(layout: &layout)
                 }
@@ -1087,12 +1106,6 @@ public final class DynamicCollection {
                 clearFetchAllCache()
                 #endif
                 
-                let tBatchSave = forensicsEnabled ? Self.monotonicNowMs() : 0
-                flushCatalogIfDue()
-                if forensicsEnabled {
-                    fsyncMs += Self.monotonicNowMs() - tBatchSave
-                }
-                
                 // NEW: Update search index if enabled
                 #if !BLAZEDB_LINUX_CORE
                 let record = BlazeDataRecord(document)
@@ -1105,6 +1118,13 @@ public final class DynamicCollection {
                 updateVectorIndexOnInsert(record)
                 #endif
 
+                // Last, so that the saved search index includes this record.
+                let tBatchSave = forensicsEnabled ? Self.monotonicNowMs() : 0
+                flushCatalogIfDue()
+                if forensicsEnabled {
+                    fsyncMs += Self.monotonicNowMs() - tBatchSave
+                }
+                
                 if forensicsEnabled {
                     Self.emitInsertTiming(
                         InsertTimingRecord(
@@ -1620,7 +1640,7 @@ public final class DynamicCollection {
                 // Note: We already checked indexMapSnapshot[id] at the start, so we proceed with deletion
                 
                 // Load layout to track deleted pages for reuse
-                var layout = mutationLayoutFromMemory()
+                var layout = pageAllocationLayout()
                 
                 // OPTIMIZATION: Batch delete all pages in a single sync block (not barrier)
                 // Since we're already in DynamicCollection's queue.sync, we use regular sync
@@ -1648,8 +1668,6 @@ public final class DynamicCollection {
                 }
                 
                 // Update layout with deleted pages and indexMap
-                layout.indexMap = indexMap
-                layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
                 // Never publish a mark below a live page, or the next insert takes that page.
                 let maxReferencedPage = indexMap.values.lazy.flatMap { $0 }.max() ?? -1
                 layout.nextPageIndex = max(layout.nextPageIndex, nextPageIndex, maxReferencedPage + 1)
@@ -1896,7 +1914,14 @@ public final class DynamicCollection {
         /// Saves the catalog after every `metadataFlushThreshold` changes, and then empties a WAL that
         /// has grown large. That bounds the memory its pages take and the work of the next recovery.
         private func flushCatalogIfDue() {
-            guard unsavedChanges >= metadataFlushThreshold else { return }
+            // Without this WAL there is nothing to bring an older catalog up to date from.
+            guard unsavedChanges >= metadataFlushThreshold || store.wal == nil else { return }
+            saveCatalogAfterDurableWrite()
+        }
+
+        /// For writes that are already committed to the WAL. They took effect whether or not the
+        /// catalog can be saved now, so a failure here must not be reported as theirs.
+        internal func saveCatalogAfterDurableWrite() {
             do {
                 try saveLayout()
                 unsavedChanges = 0
@@ -1904,8 +1929,8 @@ public final class DynamicCollection {
                     try store.checkpoint()
                 }
             } catch {
-                // The change that got us here is durable in the WAL, so it did not fail. On iOS the
-                // catalog cannot be written while the device is locked. The next change tries again.
+                // On iOS the catalog cannot be written while the device is locked. The next change tries again.
+                unsavedChanges = max(unsavedChanges, metadataFlushThreshold)
                 BlazeLogger.warn("Could not save the catalog, will retry: \(error)")
             }
         }
@@ -2158,7 +2183,7 @@ public final class DynamicCollection {
                 let newPageIndices: [Int]
                 
                 do {
-                    newPageIndices = try store.writePageWithOverflow(
+                    newPageIndices = try store.writePageWithOverflowUnsynchronized(
                         index: firstPageIndex,
                         plaintext: encoded,
                         allocatePage: { [weak self] in
@@ -2169,6 +2194,8 @@ public final class DynamicCollection {
                             return pageIndex
                         }
                     )
+                    // Commits the main page and its overflow pages together.
+                    try store.synchronize()
                 } catch {
                     // CRITICAL: Rollback nextPageIndex if write failed
                     // This prevents nextPageIndex from being ahead of actual disk state
@@ -2183,21 +2210,7 @@ public final class DynamicCollection {
                 // Update indexMap with new page indices (now pointing to the freshly written record)
                 indexMap[id] = newPageIndices
 
-                // Overflow pages are already on the main file. The catalog high-water
-                // mark is otherwise deferred until 100 updates. A crash in that window
-                // leaves nextPageIndex on a live overflow page, and the next insert
-                // overwrites it because that page is not in the persisted indexMap.
-                if allocatedPageCount > 0 {
-                    try saveLayout()
-                    unsavedChanges = 0
-                } else {
-                    unsavedChanges += 1
-                    flushCatalogIfDue()
-                }
                 
-                // CRITICAL: Invalidate cache AFTER saveLayout() succeeds
-                // This ensures cache is only cleared if the operation is fully persisted
-                // If saveLayout() fails, cache remains valid and operation will rollback
                 recordCache.remove(id: id)
                 #if !BLAZEDB_LINUX_CORE
                 clearFetchAllCache()
@@ -2224,7 +2237,10 @@ public final class DynamicCollection {
                     }
                 }
                 
-                // Success - index changes are persisted
+                // Last, so that the saved search index includes this change. After a crash, open takes
+                // the new pages and the next free page from the WAL.
+                unsavedChanges += 1
+                flushCatalogIfDue()
             } catch {
                 // 🔒 Restore index state on failure
                 // CRITICAL: Restore both secondaryIndexes AND indexMap if saveLayout() failed

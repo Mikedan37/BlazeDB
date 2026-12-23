@@ -14,7 +14,7 @@ import Foundation
 
 extension DynamicCollection {
     private func loadPageReuseLayout() throws -> StorageLayout {
-        try loadLayoutForMutation()
+        mutationLayoutFromMemory()
     }
 
     #if DEBUG

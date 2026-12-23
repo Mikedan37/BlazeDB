@@ -364,8 +364,14 @@ extension BlazeDBClient {
         BlazeLogger.warn("⚠️  Clearing reuseable pages pool")
         
         try collection.exclusively {
+            let previous = collection.cachedDeletedPages
             collection.cachedDeletedPages.removeAll()
-            try collection.saveLayout()
+            do {
+                try collection.saveLayout()
+            } catch {
+                collection.cachedDeletedPages = previous
+                throw error
+            }
         }
         
         BlazeLogger.info("✅ Reuseable pages cleared")
