@@ -112,6 +112,94 @@ final class QueryCacheShapeIdentityTests: XCTestCase {
         XCTAssertNotEqual(unicode.generateCacheKey(), decomposed.generateCacheKey())
     }
 
+    func testSortDescriptorListsHaveDistinctCacheKeys() throws {
+        let database = try openDatabase()
+        defer { try? database.close() }
+        // Separators, direction suffixes and escape-shaped names must not move a descriptor boundary.
+        let lists: [[(String, Bool)]] = [
+            [],
+            [("a", false)],
+            [("a", true)],
+            [("A", false)],
+            [("a", false), ("a", true)],
+            [("a", false), ("b", false)],
+            [("b", false), ("a", false)],
+            [("aA,b", false)],
+            [("a,b", false)],
+            [("a", true), ("b", false)],
+            [("aD,b", false)],
+            [("a", false), ("b", true)],
+            [("aA,b", true)],
+            [("a", false), ("b", false), ("c", false)],
+            [("aA,bA,c", false)],
+            [("aA,b", false), ("c", false)],
+            [("aAb", false)],
+            [("%", false)],
+            [("%25", false)],
+            [("\u{00e9}", false)],
+            [("\u{00ea}", false)],
+            [("%C3%A9", false)],
+            [("\u{0600}", false), ("ab1:c1:d2:ef", false)],
+            [("\u{0600}1", false), ("ab", false), ("c", false), ("d", false), ("ef", false)],
+            [("e\u{0301}", true), ("ab1:c1:d2:ef", true)],
+            [("\u{00e9}1", true), ("ab", true), ("c", true), ("d", true), ("ef", true)],
+            // Unescaped UTF-8 lengths would let canonically equal names shift a boundary by three bytes.
+            [("e\u{0301}e\u{0301}e\u{0301}", false), ("A1:b", false)],
+            [("\u{00e9}\u{00e9}\u{00e9}A4:", false), ("b", false)]
+        ]
+        let keys = lists.map { sortQuery(database, by: $0).generateCacheKey() }
+        for (index, list) in lists.enumerated() {
+            XCTAssertEqual(keys[index], sortQuery(database, by: list).generateCacheKey(),
+                           "An identical sort list must reuse its key: \(list)")
+            for other in lists.indices where other > index {
+                XCTAssertNotEqual(keys[index], keys[other], "Sort lists \(list) and \(lists[other]) share a cache key")
+            }
+        }
+    }
+
+    func testSortSegmentCannotAbsorbFollowingGrouping() throws {
+        let database = try openDatabase()
+        defer { try? database.close() }
+        let grouped = database.query().orderBy("x").groupBy(["yA"])
+        let sortedOnly = database.query().orderBy("xA_g2:y")
+        XCTAssertNotEqual(grouped.generateCacheKey(), sortedOnly.generateCacheKey())
+    }
+
+    func testSortFieldSeparatorsCannotReuseCachedRowOrder() throws {
+        let database = try openDatabase()
+        defer { try? database.close() }
+        // Ordered by "aA,b" these rows read [2, 1]; ordered by "a" then "b" they read [1, 2].
+        for (value, joined) in [(1, 2), (2, 1)] {
+            _ = try database.insert(BlazeDataRecord([
+                "kind": .string("sorted"), "value": .int(value), "a": .int(value),
+                "b": .string("shared"), "aA,b": .int(joined)
+            ]))
+        }
+        let joinedField: [(String, Bool)] = [("aA,b", false)]
+        let separateFields: [(String, Bool)] = [("a", false), ("b", false)]
+        XCTAssertEqual(try cachedValues(database, sortedBy: joinedField), [2, 1])
+        XCTAssertEqual(try cachedValues(database, sortedBy: separateFields), [1, 2],
+                       "A different sort list must not reuse the first query's row order")
+        QueryCache.shared.clearAll()
+        XCTAssertEqual(try cachedValues(database, sortedBy: separateFields), [1, 2])
+        XCTAssertEqual(try cachedValues(database, sortedBy: joinedField), [2, 1],
+                       "A different sort list must not reuse the first query's row order")
+    }
+
+    // A synchronous helper selects the sync orderBy overload.
+    private func sortQuery(_ database: BlazeDBClient, by list: [(String, Bool)]) -> QueryBuilder {
+        let query = database.query()
+        for (field, descending) in list {
+            query.orderBy(field, descending: descending)
+        }
+        return query
+    }
+
+    private func cachedValues(_ database: BlazeDBClient, sortedBy list: [(String, Bool)]) throws -> [Int] {
+        let query = sortQuery(database, by: list).where("kind", equals: .string("sorted"))
+        return try query.execute(withCache: 60).records.compactMap { $0.storage["value"]?.intValue }
+    }
+
     private func openDatabase() throws -> BlazeDBClient {
         let password = UUID().uuidString + "aA1!"
         let database = try BlazeDBClient(name: "query_cache_shape", fileURL: databaseURL, password: password)
