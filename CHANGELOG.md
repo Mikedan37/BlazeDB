@@ -11,7 +11,9 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Changed
 
-- **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. Unsigned catalogs are refused too.
+- **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. An unsigned catalog, as 1.0 wrote, is accepted once its entries were checked against the encrypted records, and then signed.
+- `restore(from:)` checks the backup first and puts the current database back if anything fails or the process dies.
+- `vacuum() async` uses the crash-safe implementation. Both forms stop when a record cannot be read, instead of dropping it.
 
 ### Added
 

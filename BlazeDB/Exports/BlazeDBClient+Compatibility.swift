@@ -132,7 +132,7 @@ extension BlazeDBClient {
         layout.metaData["formatVersion"] = .string(FormatVersion.current.description)
         
         // Save updated layout
-        try layout.save(to: metaURL)
+        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
         BlazeLogger.debug("Stored format version: \(FormatVersion.current.description)")
     }
 }

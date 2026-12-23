@@ -54,12 +54,73 @@ extension StorageLayout {
     }
 }
 
+extension StorageLayout {
+    /// A catalog without a signature. BlazeDB 1.0 wrote only these, and later versions could leave
+    /// one behind when killed soon after a restore or an async vacuum.
+    static func unsignedLayout(at metaURL: URL) -> StorageLayout? {
+        guard let data = try? Data(contentsOf: metaURL),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["indexMap"] != nil, object["layout"] == nil, object["signature"] == nil else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(StorageLayout.self, from: data)
+    }
+
+    /// Accepts an unsigned catalog only when every entry leads to a page that decrypts with the
+    /// database key and holds that record. Settings that pages cannot confirm are dropped.
+    func checked(against store: PageStore, metaURL: URL) throws -> StorageLayout {
+        func refuse(_ reason: String) -> BlazeDBError {
+            .corruptedData(location: metaURL.path, reason: "the catalog is not signed and \(reason)")
+        }
+        var chains: [UUID: [Int]] = [:]
+        for (id, pages) in indexMap {
+            // Older versions could save a large record's pages sorted, so any of them may be the main one.
+            let main = pages.first { page in
+                guard case .valid = store.validateOverflowChain(rootPageID: page),
+                      let data = (try? store.readPageWithOverflow(index: page)) ?? nil else { return false }
+                return (try? BlazeBinaryDecoder.decode(data))?.uuid == id
+            }
+            guard let main else { throw refuse("does not match the data") }
+            chains[id] = try store.pageChain(rootPageID: main)
+        }
+        if indexMap.isEmpty {
+            for page in 0..<(try store.fileSize() / store.pageSize) {
+                if let data = (try? store.readPage(index: page)) ?? nil, !data.isEmpty {
+                    throw refuse("lists no records, but the data file has some")
+                }
+            }
+        }
+        var layout = self
+        layout.indexMap = chains
+        layout.metaData = metaData.filter { ["schemaVersion", "formatVersion"].contains($0.key) }
+        layout.secondaryIndexes = [:]
+        let used = Set(chains.values.joined())
+        layout.deletedPages = deletedPages.filter { !used.contains($0) }
+        layout.nextPageIndex = max(nextPageIndex, (used.max() ?? -1) + 1)
+        BlazeLogger.warn("Accepted an unsigned catalog after checking its \(indexMap.count) records; signing it now")
+        return layout
+    }
+}
+
+private extension BlazeDataRecord {
+    var uuid: UUID? {
+        switch storage["id"] {
+        case .uuid(let id): return id
+        case .string(let text): return UUID(uuidString: text)
+        default: return nil
+        }
+    }
+}
+
 /// What `BlazeDBClient.recoverDatabase(at:password:to:)` found.
 public struct DatabaseRecoveryReport: Sendable {
     /// The new database.
     public let destination: URL
     /// Records in the new database.
     public let recoveredRecords: Int
+    /// Records the damaged catalog still listed that were not found. Known only when that part of
+    /// the catalog still decodes, so an empty list is not proof that nothing is missing.
+    public let missingRecords: [UUID]
     /// Pages that hold data but could not be read as part of a record.
     public let unreadablePages: [Int]
     /// Records found in more than one version. The one with the newest `updatedAt` was kept.
@@ -85,7 +146,7 @@ extension BlazeDBClient {
     ///   - source: The `.blazedb` file that will not open.
     ///   - password: The password of the source database.
     ///   - destination: A `.blazedb` path where no database exists yet.
-    /// - Throws: `BlazeDBError.corruptedData` when no page can be read, which also happens with a
+    /// - Throws: `BlazeDBError.corruptedData` when no record can be read, which also happens with a
     ///   wrong password or a lost `.salt` file. Nothing is left at the destination then.
     @discardableResult
     public static func recoverDatabase(
@@ -159,8 +220,8 @@ extension BlazeDBClient {
             defer { store.close() }
 
             let scan = try PageScan(store)
-            // Pages that all fail to decrypt mean the wrong key, not an empty database.
-            guard !scan.chains.isEmpty || scan.unreadable.isEmpty else { continue }
+            // No record at all means a wrong key or lost data, not an empty database.
+            guard !scan.chains.isEmpty else { continue }
 
             var layout = StorageLayout(
                 indexMap: scan.chains,
@@ -182,6 +243,8 @@ extension BlazeDBClient {
             return DatabaseRecoveryReport(
                 destination: dataURL,
                 recoveredRecords: scan.chains.count,
+                missingRecords: (damagedCatalog?.indexMap.keys.filter { scan.chains[$0] == nil } ?? [])
+                    .sorted { $0.uuidString < $1.uuidString },
                 unreadablePages: scan.unreadable,
                 recordsWithOlderVersions: scan.duplicated.sorted { $0.uuidString < $1.uuidString },
                 restoredIndexes: indexDefinitions.keys.sorted(),
@@ -190,7 +253,7 @@ extension BlazeDBClient {
         }
         throw BlazeDBError.corruptedData(
             location: dataURL.path,
-            reason: "no page could be read; the password may be wrong or the .salt file missing"
+            reason: "no record could be read; the password may be wrong, the .salt file missing or the data gone"
         )
     }
 
@@ -222,7 +285,7 @@ extension BlazeDBClient {
                 guard case .valid = store.validateOverflowChain(rootPageID: page),
                       let data = (try? store.readPageWithOverflow(index: page)) ?? nil,
                       let record = try? BlazeBinaryDecoder.decode(data),
-                      let id = Self.recordID(record),
+                      let id = record.uuid,
                       let chain = try? store.pageChain(rootPageID: page) else {
                     unreadable.append(page)
                     continue
@@ -238,14 +301,6 @@ extension BlazeDBClient {
             }
             // Overflow pages no readable record uses belong to a damaged one.
             unreadable = (unreadable + overflow.subtracting(claimed)).sorted()
-        }
-
-        private static func recordID(_ record: BlazeDataRecord) -> UUID? {
-            switch record.storage["id"] {
-            case .uuid(let id): return id
-            case .string(let text): return UUID(uuidString: text)
-            default: return nil
-            }
         }
     }
 

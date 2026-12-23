@@ -114,13 +114,6 @@ final class KnownIssueReproTests: XCTestCase {
         }
     }
 
-    func testOpen_MetaIsUnsignedPlainLayout_RefusesAndKeepsOriginal() throws {
-        try assertCorruptMetaRefused { _, key, meta in
-            let layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
-            try layout.save(to: meta)
-        }
-    }
-
     func testOpen_MetaV2MissingSignedPayload_RefusesAndKeepsOriginal() throws {
         try assertCorruptMetaRefused { original, _, meta in
             var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])

@@ -296,12 +296,12 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Refuse to open an existing database whose catalog is missing or cannot be loaded,
     /// or whose data file is gone.
     /// Runs before anything writes to the data file or the WAL.
-    private static func requireReadableCatalog(
+    internal static func requireReadableCatalog(
         fileURL: URL,
         metaURL: URL,
-        verifiedLayout: StorageLayout?,
+        verifiedLayout: StorageLayout? = nil,
         key: SymmetricKey,
-        password: String,
+        password: String?,
         kdfSalt: Data
     ) throws {
         guard FileManager.default.fileExists(atPath: metaURL.path) else {
@@ -310,21 +310,23 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             return
         }
-        if let verifiedLayout {
+        do {
+            let layout = try verifiedLayout
+                ?? StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
             let hasPages = [fileURL, fileURL.deletingPathExtension().appendingPathExtension("wal")].contains {
                 ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
             }
-            guard verifiedLayout.indexMap.isEmpty || hasPages else {
+            guard layout.indexMap.isEmpty || hasPages else {
                 throw BlazeDBError.corruptedData(
                     location: fileURL.path,
-                    reason: "the data file is missing or empty but the catalog lists \(verifiedLayout.indexMap.count) records; no file was changed"
+                    reason: "the data file is missing or empty but the catalog lists \(layout.indexMap.count) records; no file was changed"
                 )
             }
-            return
-        }
-        do {
-            _ = try StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
+        } catch let error as BlazeDBError {
+            throw error
         } catch {
+            // DynamicCollection compares an unsigned catalog with the pages, which needs the store.
+            guard StorageLayout.unsignedLayout(at: metaURL) == nil else { return }
             let failure = StorageLayout.openFailure(for: error, metaURL: metaURL)
             if failure is BlazeDBError { throw failure }
             throw BlazeDBError.transactionFailed("❌ Failed to initialize storage: \(failure.localizedDescription)")
@@ -817,14 +819,14 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startedAtISO8601: String
     }
 
-    private func writeDurableTransactionState(phase: String) throws {
+    internal func writeDurableTransactionState(phase: String) throws {
         let formatter = ISO8601DateFormatter()
         let state = DurableTransactionState(phase: phase, startedAtISO8601: formatter.string(from: Date()))
         let data = try JSONEncoder().encode(state)
         try data.write(to: transactionStateURL, options: .atomic)
     }
 
-    private func createDurableTransactionBackups() throws {
+    internal func createDurableTransactionBackups() throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: transactionBackupURL.path) {
             try fm.removeItem(at: transactionBackupURL)
@@ -838,7 +840,18 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
 
-    private func clearDurableTransactionArtifacts() {
+    /// Puts the pre-transaction files back in this process, as the next open would.
+    internal func restoreDurableTransactionBackup() throws {
+        try Self.restoreDurableTransactionBackupIfPresent(
+            fileURL: fileURL,
+            metaURL: metaURL,
+            backupURL: transactionBackupURL,
+            metaBackupURL: transactionMetaBackupURL,
+            stateURL: transactionStateURL
+        )
+    }
+
+    internal func clearDurableTransactionArtifacts() {
         // The state file marks the backup as the version to restore, so it goes first.
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionBackupURL, context: "clearDurableTransactionArtifacts(backup)")

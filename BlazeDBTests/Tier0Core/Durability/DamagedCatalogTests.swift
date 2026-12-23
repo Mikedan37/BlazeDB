@@ -1,4 +1,9 @@
 import XCTest
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 #if canImport(BlazeDBCore)
 @testable import BlazeDBCore
 #else
@@ -209,5 +214,167 @@ final class DamagedCatalogTests: XCTestCase {
         XCTAssertEqual(try db.collection.fetch(byIndexedField: "status", value: "s1").count, expected)
         XCTAssertGreaterThan(expected, 0)
         try db.close()
+    }
+
+    // MARK: - Unsigned catalogs (written by 1.0, and left behind by later versions)
+
+    func testUnsignedCatalogThatMatchesTheDataIsAcceptedAndSigned() throws {
+        let records = try seed()
+        let key = try signingKey()
+        try StorageLayout.loadSecure(from: meta, signingKey: key).save(to: meta)
+        XCTAssertThrowsError(try StorageLayout.loadSecure(from: meta, signingKey: key), "the test needs an unsigned catalog")
+        let db = try open(url)
+        XCTAssertEqual(Set(try db.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), Set(records.keys))
+        XCTAssertNoThrow(try StorageLayout.loadSecure(from: meta, signingKey: key))
+        try db.close()
+    }
+
+    func testUnsignedCatalogThatDoesNotMatchTheDataIsRefused() throws {
+        try seed()
+        let key = try signingKey()
+        let good = try StorageLayout.loadSecure(from: meta, signingKey: key)
+        var swapped = good
+        let ids = good.indexMap.filter { $0.value.count == 1 }.keys.prefix(2).map { $0 }
+        swapped.indexMap[ids[0]] = good.indexMap[ids[1]]
+        try swapped.save(to: meta)
+        try assertRefused(isCorruptCatalog)
+        var emptied = good
+        emptied.indexMap = [:]
+        try emptied.save(to: meta)
+        try assertRefused(isCorruptCatalog)
+        try good.save(to: meta)
+        XCTAssertThrowsError(try open(url, password: "Another-Password-2026!"))
+    }
+
+    private func signingKey() throws -> SymmetricKey {
+        let db = try open(url)
+        defer { try? db.close() }
+        return db.collection.encryptionKey
+    }
+
+    // MARK: - Crashes that must not lead to a refusal
+
+    func testKillAfterRestoreOrVacuumLeavesAnOpenableDatabase() async throws {
+        for step in ["restore", "vacuum"] {
+            try FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let records = try seed()
+            let db = try open(url)
+            if step == "restore" {
+                let backup = dir.appendingPathComponent("backup.blazedb")
+                _ = try await db.backup(to: backup)
+                try await db.restore(from: backup)
+            } else {
+                let _: VacuumStats = try await db.vacuum()
+            }
+            let added = try await db.insert(BlazeDataRecord(["value": .int(9)]))
+            db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(db) {
+                let reopened = try open(url)
+                XCTAssertEqual(try reopened.fetchAll().count, records.count + 1, step)
+                XCTAssertNotNil(try reopened.fetch(id: added), step)
+                try reopened.close()
+            }
+        }
+    }
+
+    /// Every state a crash can leave while VACUUM swaps files, and while that is being undone.
+    func testCrashWhileVacuumSwapsFilesKeepsTheDatabase() throws {
+        let records = try seed()
+        let fm = FileManager.default
+        let backup = dir.appendingPathComponent("app.vacuum_backup.blazedb")
+        let metaBackup = dir.appendingPathComponent("app.vacuum_backup.meta")
+        let intent = dir.appendingPathComponent("app.vacuum_in_progress")
+        let states: [(String, () throws -> Void)] = [
+            ("data moved, catalog still in place", { try fm.moveItem(at: self.url, to: backup) }),
+            ("both moved", { try fm.moveItem(at: self.url, to: backup); try fm.moveItem(at: self.meta, to: metaBackup) }),
+            ("new data in place", {
+                try fm.moveItem(at: self.url, to: backup); try fm.moveItem(at: self.meta, to: metaBackup)
+                try Data(repeating: 7, count: 4096).write(to: self.url)
+            }),
+            ("undo stopped after the data file", { try fm.moveItem(at: self.meta, to: metaBackup) }),
+        ]
+        for (name, crash) in states {
+            try Data().write(to: intent)
+            try crash()
+            let db = try open(url)
+            XCTAssertEqual(try db.fetchAll().count, records.count, name)
+            try db.close()
+            XCTAssertFalse(fm.fileExists(atPath: intent.path), name)
+        }
+    }
+
+    func testCrashWhileRestoringPutsTheOldDatabaseBack() throws {
+        let records = try seed()
+        let db = try open(url)
+        try db.createDurableTransactionBackups()
+        try db.writeDurableTransactionState(phase: "open")
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            // The restore had removed both files and copied only the data file of the backup.
+            try FileManager.default.removeItem(at: meta)
+            try Data(repeating: 7, count: 4096).write(to: url)
+            let reopened = try open(url)
+            XCTAssertEqual(try reopened.fetchAll().count, records.count)
+            try reopened.close()
+        }
+    }
+
+    func testFailedRestoreKeepsTheCurrentDatabase() throws {
+        let records = try seed()
+        let db = try open(url)
+        let backup = dir.appendingPathComponent("backup.blazedb")
+        _ = try db.backup(to: backup)
+        let restore: (URL) throws -> Void = db.restore
+        try Data("garbage".utf8).write(to: dir.appendingPathComponent("backup.meta"))
+        XCTAssertThrowsError(try restore(backup))
+        XCTAssertEqual(try db.fetchAll().count, records.count)
+        try db.insert(BlazeDataRecord(["value": .int(9)]))
+        try db.close()
+    }
+
+    func testVacuumStopsWhenARecordCannotBeRead() throws {
+        try seed()
+        let db = try open(url)
+        let page = try XCTUnwrap(db.collection.indexMap.values.first { $0.count == 1 }?.first)
+        try db.close()
+        var data = try Data(contentsOf: url)
+        data[page * 4096 + 60] ^= 0xFF
+        try data.write(to: url)
+        let damaged = try open(url)
+        let vacuum: () throws -> Int = damaged.vacuum
+        XCTAssertThrowsError(try vacuum())
+        try damaged.close()
+        XCTAssertEqual(try Data(contentsOf: url), data, "a stopped VACUUM must leave the data file alone")
+    }
+
+    func testManagerRefusesWithoutReplayingTheWAL() throws {
+        let db = try open(url)
+        for i in 0..<5 { try db.insert(BlazeDataRecord(["value": .int(i)])) }
+        db.collection.store.simulateCrashForTests()
+        try Data("garbage".utf8).write(to: meta)
+        let before = try files()
+        XCTAssertThrowsError(try BlazeDBManager().mountDatabase(named: "app", fileURL: url, password: password))
+        XCTAssertEqual(try files(), before)
+    }
+
+    func testRecoveryDoesNotReportSuccessForLostData() throws {
+        let records = try seed()
+        try Data(try Data(contentsOf: url).prefix(20 * 4096)).write(to: url)
+        let report = try BlazeDBClient.recoverDatabase(at: url, password: password, to: copy)
+        XCTAssertGreaterThan(report.missingRecords.count, 0)
+        XCTAssertEqual(report.recoveredRecords + report.missingRecords.count, records.count)
+        try Data().write(to: url)
+        XCTAssertThrowsError(try BlazeDBClient.recoverDatabase(at: url, password: password, to: dir.appendingPathComponent("again.blazedb")))
+    }
+
+    func testReadOnlyCatalogCanStillBeSaved() throws {
+        try seed()
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: meta.path)
+        let db = try open(url)
+        try db.insert(BlazeDataRecord(["value": .int(9)]))
+        try db.close()
+        let left = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".tmp") }
+        XCTAssertEqual(left, [])
     }
 }
