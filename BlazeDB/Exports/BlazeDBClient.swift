@@ -1436,14 +1436,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let records = try readCollection { try $0.fetchAll() }.filter { record in
-                // Exclude soft-deleted records
-                guard let isDeleted = record.storage["isDeleted"]?.boolValue else { return true }
-                return !isDeleted
-            }
-            let visibleRecords = shouldEnforceRLS
-                ? rls.filterRecords(operation: .select, records: records)
-                : records
+            let visibleRecords = visible(try readCollection { try $0.fetchAll() })
 
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1462,6 +1455,33 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
     
+    /// Reads every record, and says which ones could not be read and why.
+    ///
+    /// `fetchAll()` returns the readable records and logs the rest. Use this when a missing record
+    /// matters:
+    /// ```swift
+    /// let report = try db.readAll()
+    /// show(report.records)
+    /// for lost in report.unreadable { print(lost.id, lost.reason) }
+    ///
+    /// // All records or an error
+    /// let all = try db.readAll().requireComplete()
+    /// ```
+    /// Nothing is repaired or removed. With row-level security on, `unreadable` can list records
+    /// the current user may not see, because their contents are needed to decide that.
+    public func readAll() throws -> RecordReadReport {
+        try ensureNotClosed()
+        var report = try readCollection { try $0.readAll() }
+        report.records = visible(report.records)
+        return report
+    }
+
+    /// Without soft-deleted records and those the RLS select policy hides.
+    private func visible(_ records: [BlazeDataRecord]) -> [BlazeDataRecord] {
+        let kept = records.filter { $0.storage["isDeleted"]?.boolValue != true }
+        return shouldEnforceRLS ? rls.filterRecords(operation: .select, records: kept) : kept
+    }
+
     /// Get distinct values for a field
     /// - Parameter field: Field name to get unique values for
     /// - Returns: Array of unique field values

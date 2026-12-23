@@ -22,6 +22,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Added
 
+- `BlazeDBClient.readAll()` returns the readable records together with the id and reason of each record that could not be read. `readAll().requireComplete()` returns every record or throws. `fetchAll()` still returns the readable records, and now logs an error that names the others.
 - `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
 
 ### Fixed
@@ -35,6 +36,9 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 - `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
+- `fetchAll`, `fetchBatch` and `fetch(id:)` throw `BlazeDBError.permissionDenied` when the file cannot be read right now, for example on a locked iPhone. They could return an empty result or "not found", and large records stayed "not found" after the device was unlocked.
+- `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
 - A read that overlaps `vacuum()` waits for the compacted file. It could use the old catalog on the new file, and return too few records or report corruption in a healthy database.
 
 ## [2.8.2] - 2026-08-31

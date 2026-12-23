@@ -231,42 +231,8 @@ extension PageStore {
         return pageSize - 44
     }
 
-    /// Number of overflow corruption incidents before we degrade reads.
-    private var overflowCorruptionDegradeThreshold: Int { 16 }
-
-    private func isKnownCorruptedOverflowMainPage(_ index: Int) -> Bool {
-        overflowCorruptionLock.lock()
-        defer { overflowCorruptionLock.unlock() }
-        return knownCorruptedOverflowMainPages.contains(index)
-    }
-
-    private func clearKnownCorruptedOverflowMainPage(_ index: Int) {
-        overflowCorruptionLock.lock()
-        knownCorruptedOverflowMainPages.remove(index)
-        overflowCorruptionLock.unlock()
-    }
-
-    private func isOverflowReadDegradedModeEnabled() -> Bool {
-        overflowCorruptionLock.lock()
-        defer { overflowCorruptionLock.unlock() }
-        return overflowReadDegradedMode
-    }
-
-    private func registerOverflowCorruptionIncident(mainPageIndex: Int, reason: String) {
-        overflowCorruptionLock.lock()
-        knownCorruptedOverflowMainPages.insert(mainPageIndex)
-        overflowCorruptionIncidentCount += 1
-        let incidents = overflowCorruptionIncidentCount
-        if incidents >= overflowCorruptionDegradeThreshold {
-            overflowReadDegradedMode = true
-        }
-        let degraded = overflowReadDegradedMode
-        overflowCorruptionLock.unlock()
-
+    private func logOverflowCorruption(mainPageIndex: Int, reason: String) {
         BlazeLogger.error("📖 [readPageWithOverflow] ❌ Overflow corruption on main page \(mainPageIndex): \(reason)")
-        if degraded {
-            BlazeLogger.warn("📖 [readPageWithOverflow] ⚠️ Overflow read degraded mode active after \(incidents) corruption incidents; skipping overflow traversal for subsequent reads.")
-        }
     }
     
     // MARK: - Write with Overflow Support
@@ -280,7 +246,6 @@ extension PageStore {
         skipSync: Bool = false
     ) throws -> [Int] {
         var pageIndices = [index]
-        clearKnownCorruptedOverflowMainPage(index)
         
         // Single-page payload: no overflow trailer needed.
         if plaintext.count <= maxDataPerPage {
@@ -484,13 +449,6 @@ extension PageStore {
     /// - Returns: Complete data (main page + overflow chain)
     /// - Throws: Error if read fails
     public func readPageWithOverflow(index: Int) throws -> Data? {
-        if isOverflowReadDegradedModeEnabled() {
-            // Degraded mode avoids expensive overflow-chain traversal on poisoned stores.
-            return try readPage(index: index)
-        }
-        if isKnownCorruptedOverflowMainPage(index) {
-            return nil
-        }
         // Help the compiler by explicitly typing the closure result
         let result: Data? = try queue.sync {
             try ensureOpenLocked()
@@ -620,7 +578,7 @@ extension PageStore {
 
             if let ref = OverflowReferenceV2.decodeIfPresent(from: mainPageData, maxDataPerPage: maxDataPerPage) {
                 guard (ref.flags & OverflowReferenceV2.committedFlag) != 0 else {
-                    registerOverflowCorruptionIncident(
+                    logOverflowCorruption(
                         mainPageIndex: index,
                         reason: "v2 overflow reference not committed"
                     )
@@ -631,7 +589,7 @@ extension PageStore {
                 }
 
                 guard ref.logicalPayloadLength <= UInt64(Int.max) else {
-                    registerOverflowCorruptionIncident(
+                    logOverflowCorruption(
                         mainPageIndex: index,
                         reason: "v2 logical payload length exceeds Int.max: \(ref.logicalPayloadLength)"
                     )
@@ -776,7 +734,7 @@ extension PageStore {
                         // Overflow page missing - always return nil to allow retry
                         // Partial data return is only for specific destructive test scenarios, not normal reads
                         if initialOverflowIndex > 0 {
-                            registerOverflowCorruptionIncident(
+                            logOverflowCorruption(
                                 mainPageIndex: index,
                                 reason: "missing overflow page \(currentIndex) after chain start \(initialOverflowIndex)"
                             )
@@ -808,6 +766,9 @@ extension PageStore {
                     } else {
                         BlazeLogger.debug("📖 [readPageWithOverflow] Chain continues to page \(currentOverflowIndex), total data so far: \(completeData.count) bytes")
                     }
+                } catch let error where error is IOError || error.isPermissionDenied || error is CryptoKitError {
+                    // Not a broken chain: the file cannot be read now, or the page was altered.
+                    throw error
                 } catch {
                     // CRITICAL: Errors during overflow page reads might be transient (file handle position issues)
                     // or actual corruption. For safety, return nil on errors to allow retry.
@@ -816,7 +777,7 @@ extension PageStore {
                     // CRITICAL: Always return nil on errors if we expected an overflow chain
                     // This ensures we don't return partial data during concurrent reads
                     if initialOverflowIndex > 0 {
-                        registerOverflowCorruptionIncident(
+                        logOverflowCorruption(
                             mainPageIndex: index,
                             reason: "failed reading overflow page \(currentIndex): \(error.localizedDescription)"
                         )
@@ -835,7 +796,7 @@ extension PageStore {
             // CRITICAL: If we detected a circular reference, return nil instead of incomplete data
             // This prevents returning corrupted/incomplete data that could cause decoder errors
             if detectedCircularReference && initialOverflowIndex > 0 {
-                registerOverflowCorruptionIncident(
+                logOverflowCorruption(
                     mainPageIndex: index,
                     reason: "circular overflow chain starting at \(initialOverflowIndex)"
                 )
@@ -847,7 +808,7 @@ extension PageStore {
             
             // If chain length limit was hit, also return nil for safety
             if chainLength >= maxChainLength && currentOverflowIndex > 0 {
-                registerOverflowCorruptionIncident(
+                logOverflowCorruption(
                     mainPageIndex: index,
                     reason: "overflow chain length limit reached (\(maxChainLength))"
                 )
@@ -868,7 +829,7 @@ extension PageStore {
             if initialOverflowIndex > 0 && currentOverflowIndex > 0 && !detectedCircularReference {
                 // We expected an overflow chain but didn't reach the end (currentOverflowIndex > 0 means more pages expected)
                 // This indicates an incomplete chain - return nil to allow retry
-                registerOverflowCorruptionIncident(
+                logOverflowCorruption(
                     mainPageIndex: index,
                     reason: "incomplete chain: stopped with nextPageIndex=\(currentOverflowIndex), start=\(initialOverflowIndex)"
                 )
@@ -884,7 +845,7 @@ extension PageStore {
             if initialOverflowIndex > 0 && currentOverflowIndex == 0 && chainLength == 0 {
                 // We expected an overflow chain but didn't read any overflow pages
                 // This means the chain read failed - return nil to allow retry
-                registerOverflowCorruptionIncident(
+                logOverflowCorruption(
                     mainPageIndex: index,
                     reason: "overflow pointer present (\(initialOverflowIndex)) but zero overflow pages read"
                 )
@@ -900,7 +861,7 @@ extension PageStore {
             if initialOverflowIndex > 0 && chainLength > 0 {
                 let overflowDataSize = completeData.count - mainPayloadBytes
                 if overflowDataSize <= 0 {
-                    registerOverflowCorruptionIncident(
+                    logOverflowCorruption(
                         mainPageIndex: index,
                         reason: "incomplete chain: zero overflow payload bytes, chainLength=\(chainLength)"
                     )
@@ -913,7 +874,7 @@ extension PageStore {
 
             // v2 contract validations: length, checksum, and chain page count.
             if let expectedPages = expectedChainPages, initialOverflowIndex > 0, chainLength != expectedPages {
-                registerOverflowCorruptionIncident(
+                logOverflowCorruption(
                     mainPageIndex: index,
                     reason: "overflowRefV2 chain page count mismatch expected=\(expectedPages), actual=\(chainLength)"
                 )
@@ -923,7 +884,7 @@ extension PageStore {
                 )
             }
             if let expectedBytes = expectedTotalBytes, completeData.count != expectedBytes {
-                registerOverflowCorruptionIncident(
+                logOverflowCorruption(
                     mainPageIndex: index,
                     reason: "overflowRefV2 logical length mismatch expected=\(expectedBytes), actual=\(completeData.count)"
                 )
@@ -935,7 +896,7 @@ extension PageStore {
             if let checksum = expectedChecksum {
                 let actualChecksum = overflowChecksum64(completeData)
                 if checksum != actualChecksum {
-                    registerOverflowCorruptionIncident(
+                    logOverflowCorruption(
                         mainPageIndex: index,
                         reason: "overflowRefV2 checksum mismatch expected=\(checksum), actual=\(actualChecksum)"
                     )

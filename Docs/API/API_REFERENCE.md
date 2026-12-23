@@ -224,6 +224,10 @@ public func fetch(id: UUID) throws -> BlazeDataRecord?
 // USAGE: Get every record in the database (use with caution on large datasets)
 public func fetchAll() throws -> [BlazeDataRecord]
 
+// Read all records and learn which ones could not be read
+// USAGE: When a missing record matters. `readAll().requireComplete()` returns every record or throws
+public func readAll() throws -> RecordReadReport
+
 // Fetch batch by IDs
 // USAGE: Get multiple specific records efficiently (better than multiple fetch() calls)
 public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord]

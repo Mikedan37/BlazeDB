@@ -101,6 +101,7 @@ public class MVCCTransaction {
         }
         
         guard let data = try pageStore.readPageWithOverflow(index: version.pageNumber) else {
+            try pageStore.requireEmptyPage(version.pageNumber)
             throw BlazeDBError.transactionFailed(
                 "Failed to read page \(version.pageNumber)",
                 underlyingError: nil
