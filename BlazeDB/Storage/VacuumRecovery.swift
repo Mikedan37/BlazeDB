@@ -13,19 +13,15 @@
 import Foundation
 
 extension BlazeDBClient {
-    
-    /// Recover from a crashed VACUUM operation before opening PageStore.
-    ///
-    /// Must run during init prior to PageStore/DynamicCollection creation so restored
-    /// backup files are what get opened — not a stale handle to pre-recovery data.
+
     static func vacuumIntentURL(for fileURL: URL) -> URL {
         fileURL.deletingPathExtension().appendingPathExtension("vacuum_in_progress")
     }
 
-    static func vacuumBackupURL(for fileURL: URL) -> URL {
-        fileURL.deletingPathExtension().appendingPathExtension("vacuum_backup.blazedb")
-    }
-
+    /// Recover from a crashed VACUUM operation before opening PageStore.
+    ///
+    /// Must run during init prior to PageStore/DynamicCollection creation so restored
+    /// backup files are what get opened — not a stale handle to pre-recovery data.
     internal static func recoverFromVacuumCrashIfNeeded(fileURL: URL, metaURL: URL) throws {
         let baseURL = fileURL.deletingPathExtension()
         
@@ -36,7 +32,7 @@ extension BlazeDBClient {
         
         BlazeLogger.warn("Detected incomplete VACUUM operation, recovering...")
         
-        let dataBackupURL = vacuumBackupURL(for: fileURL)
+        let dataBackupURL = baseURL.appendingPathExtension("vacuum_backup.blazedb")
         let metaBackupURL = baseURL.appendingPathExtension("vacuum_backup.meta")
         
         let fm = FileManager.default

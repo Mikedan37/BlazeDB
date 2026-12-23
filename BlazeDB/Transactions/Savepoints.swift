@@ -198,6 +198,10 @@ extension BlazeDBClient {
             throw BlazeDBError.transactionFailed("Savepoint '\(name)' checkpoint file not found")
         }
         
+        // The restored file is not locked until it is open again.
+        let folderLock = try FolderLock(for: fileURL, operation: "rollbackToSavepoint")
+        defer { folderLock.release() }
+
         // Store reference to old collection to reset its unsavedChanges
         let oldCollection = self.collection
         

@@ -587,6 +587,17 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
         self.kdfSalt = kdfSalt
 
+        // 🔑 Resolve encryption key: cold open runs PBKDF2; warm reopen reuses process session.
+        let dbPath = fileURL.path
+        let keyResolution = try Self.resolveEncryptionKey(
+            dbPath: dbPath,
+            password: password,
+            kdfSalt: kdfSalt
+        )
+        // Nobody may replace the files between here and the lock that PageStore takes.
+        let folderLock = try FolderLock(for: fileURL, operation: "open database")
+        defer { folderLock.release() }
+
         // Crash-safe transaction recovery must happen before PageStore opens the files.
         let startupBase = fileURL.deletingPathExtension().lastPathComponent
         let startupPrefixes: [String] = {
@@ -606,7 +617,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         // Only without a live owner do they mean that something was interrupted.
         let leftovers = transactions.flatMap { [$0.backup, $0.state] } + [Self.vacuumIntentURL(for: fileURL)]
         if leftovers.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            try PageStore.withExclusiveAccess(to: [fileURL, Self.vacuumBackupURL(for: fileURL)], operation: "open database") {
+            try PageStore.withExclusiveAccess(toExisting: fileURL, operation: "open database") {
                 try OpenProfileCollector.measure("open.txn_recovery") {
                     for transaction in transactions {
                         try Self.restoreDurableTransactionBackupIfPresent(
@@ -626,13 +637,6 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
         }
 
-        // 🔑 Resolve encryption key: cold open runs PBKDF2; warm reopen reuses process session.
-        let dbPath = fileURL.path
-        let keyResolution = try Self.resolveEncryptionKey(
-            dbPath: dbPath,
-            password: password,
-            kdfSalt: kdfSalt
-        )
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot
         // re-derive from password+salt alone. Adopt the key that verifies it.
@@ -673,6 +677,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             let store = try OpenProfileCollector.measure("open.page_store_init") {
                 try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
+            folderLock.release()
             BlazeLogger.debug("PageStore created")
             
             // Check again after PageStore init
@@ -905,18 +910,28 @@ public final class BlazeDBClient: @unchecked Sendable {
         )
     }
 
-    private static let committedPhase = "committed"
+    private static let finishedPhase = "finished"
 
-    private static func durableTransactionState(at url: URL) -> DurableTransactionState? {
+    /// Nil for a state file that cannot be decoded, which counts as interrupted.
+    private static func durableTransactionState(at url: URL) throws -> DurableTransactionState? {
+        let data = try Data(contentsOf: url)
         do {
-            return try JSONDecoder().decode(DurableTransactionState.self, from: Data(contentsOf: url))
+            return try JSONDecoder().decode(DurableTransactionState.self, from: data)
         } catch {
             BlazeLogger.warn("Unreadable transaction state file \(url.path): \(error.localizedDescription)")
             return nil
         }
     }
 
+    /// Ends a transaction, its rollback or a restore whose result is on disk.
     internal func clearDurableTransactionArtifacts() {
+        // If the cleanup is interrupted or fails, the next open must not take this for unfinished
+        // and restore the backup over the result and every write after it.
+        do {
+            try writeDurableTransactionState(phase: Self.finishedPhase)
+        } catch {
+            BlazeLogger.warn("Could not mark the transaction as finished before cleaning up: \(error)")
+        }
         #if DEBUG
         if ProcessInfo.processInfo.environment["BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE"] != nil { return }
         #endif
@@ -947,12 +962,12 @@ public final class BlazeDBClient: @unchecked Sendable {
             return
         }
 
-        let state = durableTransactionState(at: stateURL)
+        let state = try durableTransactionState(at: stateURL)
 
-        if state?.phase == committedPhase {
-            BlazeLogger.info("Transaction was committed; removing its backup")
+        if state?.phase == finishedPhase {
+            BlazeLogger.info("The last transaction or restore was finished; removing its backup")
             for (artifact, name) in [(stateURL, "state"), (backupURL, "backup"), (metaBackupURL, "metaBackup")] {
-                BlazeAuthoritativeFileOps.removeItemIfExists(at: artifact, context: "restoreDurableTransactionBackupIfPresent(committed \(name))")
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: artifact, context: "restoreDurableTransactionBackupIfPresent(finished \(name))")
             }
             return
         }
@@ -2142,9 +2157,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         // A rollback that could not finish leaves its durable backup behind. Starting a new
         // transaction would overwrite that backup with the half-restored file, so fail closed:
         // reopening the database restores the pre-transaction state from the backup.
-        // What a committed one left behind is not needed any more.
+        // What a finished one left behind is not needed any more.
         if FileManager.default.fileExists(atPath: transactionStateURL.path),
-           Self.durableTransactionState(at: transactionStateURL)?.phase != Self.committedPhase {
+           try Self.durableTransactionState(at: transactionStateURL)?.phase != Self.finishedPhase {
             throw BlazeDBError.transactionFailed(
                 "A previous transaction rollback did not complete; reopen the database to restore its pre-transaction backup"
             )
@@ -2221,13 +2236,6 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         // Discard snapshot — changes are now permanent
         clearInMemoryTransactionState()
-        // If the cleanup is interrupted or fails, the next open must not take this for an unfinished
-        // transaction and restore the backup over the commit and every write after it.
-        do {
-            try writeDurableTransactionState(phase: Self.committedPhase)
-        } catch {
-            BlazeLogger.warn("commitTransaction: could not record the commit before cleaning up: \(error)")
-        }
         clearDurableTransactionArtifacts()
 
         metrics.incrementTransactionsCommitted()

@@ -317,28 +317,55 @@ extension BlazeDBClient {
 extension PageStore {
     /// Runs `body` while holding the database's file lock, without changing any file.
     static func withExclusiveAccess(to fileURL: URL, _ body: () throws -> Void) throws {
-        let lock = try exclusiveLock(on: fileURL, operation: "recover database")
-        defer { lock.compatClose() }
-        try body()
+        try withExclusiveAccess(using: FileHandle(forReadingFrom: fileURL), fileURL, operation: "recover database", body)
     }
 
-    /// The same for the ones of `fileURLs` that exist.
-    static func withExclusiveAccess(to fileURLs: [URL], operation: String, _ body: () throws -> Void) throws {
-        var locks: [FileHandle] = []
-        defer { locks.forEach { $0.compatClose() } }
-        for url in fileURLs where FileManager.default.fileExists(atPath: url.path) {
-            locks.append(try exclusiveLock(on: url, operation: operation))
-        }
-        try body()
+    /// The same, for a file that may be missing.
+    static func withExclusiveAccess(toExisting fileURL: URL, operation: String, _ body: () throws -> Void) throws {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return try body() }
+        try withExclusiveAccess(using: FileHandle(forUpdating: fileURL), fileURL, operation: operation, body)
     }
 
-    /// Closing the handle releases the lock.
-    static func exclusiveLock(on fileURL: URL, operation: String) throws -> FileHandle {
-        let handle = try FileHandle(forReadingFrom: fileURL)
+    private static func withExclusiveAccess(using handle: FileHandle, _ fileURL: URL, operation: String, _ body: () throws -> Void) throws {
+        defer { handle.compatClose() }
         guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            handle.compatClose()
             throw BlazeDBError.concurrentProcessAccessNotSupported(operation: operation, path: fileURL)
         }
-        return handle
+        try body()
     }
+}
+
+/// Held while a database's files are opened, restored or replaced.
+///
+/// The lock of an open database belongs to its data file, so it is gone the moment that file is
+/// replaced by another one. The folder stays the same. It is locked only for that moment.
+final class FolderLock {
+    nonisolated(unsafe) static var timeout: TimeInterval = 5
+    private var descriptor: Int32
+
+    init(for fileURL: URL, operation: String) throws {
+        descriptor = open(fileURL.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+        // No folder: opening the database reports that. File systems without flock work as before.
+        guard descriptor >= 0 else { return }
+        let deadline = Date().addingTimeInterval(Self.timeout)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                BlazeLogger.warn("Cannot lock the folder of \(fileURL.path): \(String(cString: strerror(errno)))")
+                return
+            }
+            guard Date() < deadline else {
+                release()
+                throw BlazeDBError.concurrentProcessAccessNotSupported(operation: operation, path: fileURL)
+            }
+            usleep(2_000)
+        }
+    }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        close(descriptor)
+        descriptor = -1
+    }
+
+    deinit { release() }
 }
