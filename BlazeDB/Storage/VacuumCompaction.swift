@@ -57,6 +57,7 @@ extension BlazeDBClient {
     
     /// Get current storage health metrics
     public func getStorageHealth() throws -> StorageHealth {
+        let collection = self.collection
         return try collection.queue.sync {
             // Get file size
             let fileSize = try collection.store.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -153,6 +154,10 @@ extension BlazeDBClient {
 
         let reclaimed = try activeCollection.queue.sync(flags: .barrier) {
             let collection = activeCollection
+            // From here on, readers wait for the new collection instead of picking up this one.
+            // We own the queue, so no thread that holds it can be waiting for this lock.
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
             BlazeLogger.info("🗑️ VACUUM: Starting CRASH-SAFE database compaction...")
 
             let startTime = Date()
@@ -295,14 +300,40 @@ extension BlazeDBClient {
             let originalKey = collection.encryptionKey
             let originalPassword = collection.password
             let originalSalt = collection.kdfSalt
+            func reopen() throws {
+                let reopened = try DynamicCollection(
+                    store: PageStore(fileURL: originalDataURL, key: originalKey),
+                    metaURL: originalMetaURL,
+                    project: originalProject,
+                    encryptionKey: originalKey,
+                    password: originalPassword,
+                    kdfSalt: originalSalt
+                )
+                reopened.mvccEnabled = collection.mvccEnabled
+                reopened.rebuildMVCCFromIndexMapIfNeeded()
+                self.collection = reopened
+            }
             
             // Release the live file handles before swapping files in place.
             collection.store.close()
             collection.releaseAfterDirectStoreClose()
             
             // ATOMIC: Rename old → backup (if crash here, old file still exists)
-            try FileManager.default.moveItem(at: originalDataURL, to: dataBackupURL)
-            try FileManager.default.moveItem(at: originalMetaURL, to: metaBackupURL)
+            do {
+                try FileManager.default.moveItem(at: originalDataURL, to: dataBackupURL)
+                do {
+                    if ProcessInfo.processInfo.environment["BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE"] != nil {
+                        throw BlazeDBError.transactionFailed("Simulated VACUUM backup failure")
+                    }
+                    try FileManager.default.moveItem(at: originalMetaURL, to: metaBackupURL)
+                } catch {
+                    try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
+                    throw error
+                }
+            } catch {
+                try reopen()
+                throw BlazeDBError.transactionFailed("VACUUM could not back up the database files", underlyingError: error)
+            }
             
             BlazeLogger.info("   ✅ Old files backed up")
             
@@ -320,15 +351,7 @@ extension BlazeDBClient {
                 
                 BlazeLogger.info("   ✅ New files activated")
 
-                let reloadedStore = try PageStore(fileURL: originalDataURL, key: originalKey)
-                self.collection = try DynamicCollection(
-                    store: reloadedStore,
-                    metaURL: originalMetaURL,
-                    project: originalProject,
-                    encryptionKey: originalKey,
-                    password: originalPassword,
-                    kdfSalt: originalSalt
-                )
+                try reopen()
                 
                 // Step 3: Success! Create success marker
                 let successMarkerURL = originalDataURL
@@ -368,15 +391,7 @@ extension BlazeDBClient {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(rollback temp meta)")
 
                 // store.close() ran above; reopen restored files so callers can keep using the DB.
-                let reloadedStore = try PageStore(fileURL: originalDataURL, key: originalKey)
-                self.collection = try DynamicCollection(
-                    store: reloadedStore,
-                    metaURL: originalMetaURL,
-                    project: originalProject,
-                    encryptionKey: originalKey,
-                    password: originalPassword,
-                    kdfSalt: originalSalt
-                )
+                try reopen()
                 
                 throw BlazeDBError.transactionFailed(
                     "VACUUM rollback: \(error.localizedDescription)",

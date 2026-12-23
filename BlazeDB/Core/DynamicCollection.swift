@@ -1169,6 +1169,7 @@ public final class DynamicCollection {
             
             // Legacy Path: Original single-version (serial)
             return try queue.sync {
+                try requireOpen()
                 return try _fetchNoSync(id: id)
             }
         }
@@ -1364,6 +1365,7 @@ public final class DynamicCollection {
         #if BLAZEDB_LINUX_CORE
         private func fetchAllBasic() throws -> [BlazeDataRecord] {
             return try queue.sync {
+                try requireOpen()
                 var records: [BlazeDataRecord] = []
                 let indexMapSnapshot = indexMap
                 for id in indexMapSnapshot.keys {
@@ -1377,7 +1379,8 @@ public final class DynamicCollection {
         #endif
         
         public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
-            return queue.sync {
+            return try queue.sync {
+                try requireOpen()
                 var records: [BlazeDataRecord] = []
                 // Use snapshot to avoid concurrent modification issues
                 let indexMapSnapshot = indexMap
@@ -1901,6 +1904,13 @@ public final class DynamicCollection {
                 password = nil
                 closed = true
                 if let flushError { throw flushError }
+            }
+        }
+
+        /// Reads of several records skip the ones that cannot be read. A closed store is not that.
+        internal func requireOpen() throws {
+            guard !closed else {
+                throw BlazeDBError.transactionFailed("The database was closed or replaced by vacuum() during this read")
             }
         }
 
@@ -2442,7 +2452,8 @@ public final class DynamicCollection {
         /// - Parameter ids: Array of UUIDs to fetch
         /// - Returns: Dictionary mapping UUID to record (nil for missing records)
         public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord] {
-            return queue.sync {
+            return try queue.sync {
+                try requireOpen()
                 var results: [UUID: BlazeDataRecord] = [:]
                 for id in ids {
                     if let record = try? _fetchNoSync(id: id) {
@@ -2601,6 +2612,7 @@ public final class DynamicCollection {
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
         internal func _fetchAllNoSync() throws -> [BlazeDataRecord] {
+            try requireOpen()
             var records: [BlazeDataRecord] = []
             let ids = Array(indexMap.keys)
             for id in ids {

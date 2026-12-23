@@ -493,6 +493,7 @@ extension PageStore {
         }
         // Help the compiler by explicitly typing the closure result
         let result: Data? = try queue.sync {
+            try ensureOpenLocked()
             BlazeLogger.debug("📖 [readPageWithOverflow] Starting read for page \(index)")
             // Read main page directly (check cache first, then read from file)
             // We're already in a sync block, so we can access cache and file directly

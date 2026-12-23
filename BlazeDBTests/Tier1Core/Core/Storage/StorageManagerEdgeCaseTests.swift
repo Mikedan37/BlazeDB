@@ -50,14 +50,11 @@ final class StorageManagerEdgeCaseTests: XCTestCase {
         let db = try manager.mountDatabase(named: dbName, fileURL: url, password: "SecureTestDB-456!")
         let insertedID = try db.insert(BlazeDataRecord(["initial": .string("data")]))
         try db.persist()
+        XCTAssertEqual(try db.fetchAll().count, 1)
         // Explicit close avoids lock/fd lifetime races before manager-triggered reload.
         try db.close()
         
         print("  Inserted data with ID: \(insertedID)")
-        
-        // Debug: Verify data before reload
-        let beforeReload = try db.fetchAll()
-        print("  Records before reload: \(beforeReload.count)")
         
         // Check files exist
         let metaURL = url.deletingPathExtension().appendingPathExtension("meta")
