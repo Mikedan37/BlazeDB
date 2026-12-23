@@ -3,8 +3,34 @@ import XCTest
 import BlazeDBC
 @testable import BlazeDBCore
 
+private func openDatabase(at url: URL) throws -> OpaquePointer {
+    try XCTUnwrap(blazedb_open(url.path, "DemoPass123!"), "blazedb_open should succeed")
+}
+
+private func putValue(_ db: OpaquePointer?, _ key: String, _ value: [UInt8]) -> Int32 {
+    blazedb_put(db, key, value, value.count)
+}
+
+/// Calls blazedb_get with garbage in both out-parameters and checks that a failure clears them.
+private func getValue(_ db: OpaquePointer?, _ key: String) -> (code: Int32, value: [UInt8]?) {
+    var data = UnsafeMutableRawPointer(bitPattern: 0xBAD0)
+    var length = 77
+    let code = blazedb_get(db, key, &data, &length)
+    guard code == 0 else {
+        XCTAssertNil(data, "a failed get must clear the data pointer")
+        XCTAssertEqual(length, 0, "a failed get must clear the length")
+        return (code, nil)
+    }
+    defer { blazedb_free(data) }
+    return (code, Array(UnsafeRawBufferPointer(start: data, count: length)))
+}
+
+private func deleteValue(_ db: OpaquePointer?, _ key: String) -> Int32 {
+    blazedb_delete(db, key)
+}
+
 /// Exercises the stable C ABI via the Swift @_cdecl entry points.
-final class BlazeDBCSmokeTests: XCTestCase {
+final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
     func testOpenPutGetFreeDeleteClose() throws {
         let url = makeTempURL(name: "c-abi-smoke")
         defer { cleanupBlazeDBFiles(at: url) }
@@ -72,5 +98,180 @@ final class BlazeDBCSmokeTests: XCTestCase {
         XCTAssertNil(path.withCString { pathC in
             "".withCString { blazedb_open(pathC, $0) }
         })
+    }
+
+    // MARK: - Handle lifetime
+
+    func testHandlesAreNeverReused() throws {
+        let url = makeTempURL(name: "c-abi-handles")
+        var handles: [UInt] = []
+
+        for _ in 0..<8 {
+            let db = try openDatabase(at: url)
+            handles.append(UInt(bitPattern: db))
+            blazedb_close(db)
+        }
+
+        XCTAssertEqual(Set(handles).count, handles.count, "a closed handle's value must not be issued again")
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(handles.min()), 4096, "handles must stay out of the first page")
+    }
+
+    func testConcurrentOpensGiveDistinctUsableHandles() {
+        let lock = NSLock()
+        nonisolated(unsafe) var handles: [UInt] = [] // guarded by lock
+        let finished = DispatchGroup()
+
+        for index in 0..<8 {
+            let path = makeTempURL(name: "c-abi-concurrent-open-\(index)").path
+            finished.enter()
+            Thread.detachNewThread {
+                defer { finished.leave() }
+                guard let db = blazedb_open(path, "DemoPass123!") else {
+                    return XCTFail("blazedb_open should succeed")
+                }
+                lock.lock()
+                defer { lock.unlock() }
+                handles.append(UInt(bitPattern: db))
+            }
+        }
+        finished.wait()
+
+        XCTAssertEqual(handles.count, 8)
+        XCTAssertEqual(Set(handles).count, handles.count, "two open databases must not share a handle")
+        let databases = handles.map { OpaquePointer(bitPattern: $0) }
+        for (index, db) in databases.enumerated() {
+            XCTAssertEqual(putValue(db, "key", [UInt8(index)]), 0)
+        }
+        for (index, db) in databases.enumerated() {
+            XCTAssertEqual(getValue(db, "key").value, [UInt8(index)])
+            blazedb_close(db)
+        }
+    }
+
+    func testSecondCloseDoesNothing() throws {
+        let url = makeTempURL(name: "c-abi-double-close")
+        let payload = Array("kept".utf8)
+
+        let db = try openDatabase(at: url)
+        XCTAssertEqual(putValue(db, "key", payload), 0)
+        blazedb_close(db)
+        blazedb_close(db)
+
+        let reopened = try openDatabase(at: url)
+        defer { blazedb_close(reopened) }
+        XCTAssertEqual(getValue(reopened, "key").value, payload)
+    }
+
+    func testCallsAfterCloseReturnInvalidArgument() throws {
+        let db = try openDatabase(at: makeTempURL(name: "c-abi-closed"))
+        XCTAssertEqual(putValue(db, "key", [1, 2, 3]), 0)
+        blazedb_close(db)
+
+        XCTAssertEqual(putValue(db, "key", [4]), 4, "BLAZEDB_INVALID_ARGUMENT")
+        XCTAssertEqual(getValue(db, "key").code, 4)
+        XCTAssertEqual(deleteValue(db, "key"), 4)
+    }
+
+    #if os(Linux)
+    /// Touching freed memory kills the process, so run these tests in a child and assert on how it ends.
+    func testUseAfterCloseAndSecondCloseDoNotCrash() throws {
+        for name in ["testCallsAfterCloseReturnInvalidArgument", "testSecondCloseDoesNothing"] {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0])
+            child.arguments = ["BlazeDB_Tier1.BlazeDBCSmokeTests/\(name)"]
+            let output = Pipe()
+            child.standardOutput = output
+            try child.run()
+            let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            child.waitUntilExit()
+
+            XCTAssertEqual(child.terminationStatus, 0, "\(name) must not crash or fail")
+            XCTAssertTrue(text.contains("Executed 1 test, with 0 failures"), "\(name) must run and pass")
+        }
+    }
+    #endif
+
+    func testStaleHandleDoesNotReachANewDatabase() throws {
+        let payload = Array("belongs to the open database".utf8)
+        let stale = try openDatabase(at: makeTempURL(name: "c-abi-stale"))
+        blazedb_close(stale)
+
+        let db = try openDatabase(at: makeTempURL(name: "c-abi-live"))
+        defer { blazedb_close(db) }
+        XCTAssertEqual(putValue(db, "key", payload), 0)
+
+        XCTAssertEqual(putValue(stale, "key", [0]), 4, "BLAZEDB_INVALID_ARGUMENT")
+        XCTAssertEqual(deleteValue(stale, "key"), 4)
+        blazedb_close(stale)
+
+        XCTAssertEqual(getValue(db, "key").value, payload)
+        XCTAssertEqual(putValue(db, "other", payload), 0)
+    }
+
+    func testNeverIssuedHandlesAreRejected() {
+        let allocation = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 16)
+        allocation.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
+        defer { allocation.deallocate() }
+
+        for handle in [OpaquePointer(bitPattern: 1), OpaquePointer(allocation)] {
+            XCTAssertEqual(putValue(handle, "key", [1]), 4, "BLAZEDB_INVALID_ARGUMENT")
+            XCTAssertEqual(getValue(handle, "key").code, 4)
+            XCTAssertEqual(deleteValue(handle, "key"), 4)
+            blazedb_close(handle)
+        }
+    }
+
+    func testCloseRacingPutAndGet() throws {
+        let payload = Array("racing-bytes".utf8)
+
+        for _ in 0..<5 {
+            let db = try openDatabase(at: makeTempURL(name: "c-abi-race"))
+            XCTAssertEqual(putValue(db, "key", payload), 0)
+            let handle = UInt(bitPattern: db) // OpaquePointer is not Sendable
+
+            let started = DispatchGroup()
+            let finished = DispatchGroup()
+            for worker in 0..<4 {
+                started.enter()
+                finished.enter()
+                Thread.detachNewThread {
+                    defer { finished.leave() }
+                    let db = OpaquePointer(bitPattern: handle)
+
+                    func callOnce() -> Int32 {
+                        guard worker.isMultiple(of: 2) else { return putValue(db, "key", payload) }
+                        let (code, value) = getValue(db, "key")
+                        if code == 0 {
+                            XCTAssertEqual(value, payload)
+                        }
+                        return code
+                    }
+
+                    XCTAssertEqual(callOnce(), 0, "the handle is still open")
+                    started.leave()
+
+                    // The cap only ends the test if close never takes effect.
+                    for _ in 0..<100_000 {
+                        let code = callOnce()
+                        if code != 0 {
+                            XCTAssertEqual(code, 4, "only a closed handle may fail a call")
+                            break
+                        }
+                    }
+                }
+            }
+
+            started.wait()
+            for _ in 0..<2 {
+                finished.enter()
+                Thread.detachNewThread {
+                    blazedb_close(OpaquePointer(bitPattern: handle))
+                    finished.leave()
+                }
+            }
+            finished.wait()
+
+            XCTAssertEqual(getValue(db, "key").code, 4, "BLAZEDB_INVALID_ARGUMENT")
+        }
     }
 }
