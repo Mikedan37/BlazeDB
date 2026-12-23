@@ -67,6 +67,21 @@ final class GroupKeyTypeTests: XCTestCase {
         grouped(values.map { [$0] })
     }
 
+    /// The key of each row's group when all rows are grouped together, or "merged" if rows share one.
+    /// Row n is grouped n times, so that a group's count names its row.
+    private func keys(_ rows: [[BlazeDocumentField?]]) -> [String] {
+        let groups = grouped(rows.enumerated().flatMap { index, row in
+            Array(repeating: row, count: index + 1)
+        }).groups
+        return rows.indices.map { index in
+            groups.first(where: { $0.value.count == index + 1 })?.key ?? "merged"
+        }
+    }
+
+    private func keys(column values: [BlazeDocumentField?]) -> [String] {
+        keys(values.map { [$0] })
+    }
+
     /// Pairwise different values, each next to the texts its key could be confused with.
     private func distinctValues() throws -> [BlazeDocumentField] {
         let uuid = try XCTUnwrap(UUID(uuidString: "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"))
@@ -131,9 +146,7 @@ final class GroupKeyTypeTests: XCTestCase {
         let values: [BlazeDocumentField?] = [nil, .null, .null, .string("null"), .string("null"), .string("null")]
         let result = try seed(values, field: "status").query().groupBy("status").count().execute().grouped
 
-        XCTAssertEqual(result.groups.count, 3)
-        XCTAssertEqual(result.groups["null"]?.count, 1, "the missing-field group keeps the documented key")
-        XCTAssertEqual(result.groups.values.compactMap(\.count).sorted(), [1, 2, 3])
+        XCTAssertEqual(result.groups.compactMapValues(\.count), ["null": 1, "null:": 2, "string:null": 3])
     }
 
     func testStoredArraysAndDictionariesGroupByContent() throws {
@@ -145,12 +158,6 @@ final class GroupKeyTypeTests: XCTestCase {
         let result = try seed(values, field: "tags").query().groupBy("tags").count().execute().grouped
 
         XCTAssertEqual(result.groups.values.compactMap(\.count).sorted(), [1, 1, 2, 2])
-    }
-
-    func testVectorsGroupByContent() {
-        let result = grouped(column: [.vector([1, 2]), .vector([1, 2]), .vector([3, 4])])
-
-        XCTAssertEqual(result.groups.values.compactMap(\.count).sorted(), [1, 2])
     }
 
     func testDifferentValuesNeverShareAGroupAndEqualValuesAlwaysDo() throws {
@@ -200,35 +207,101 @@ final class GroupKeyTypeTests: XCTestCase {
         XCTAssertEqual(grouped(separators).groups.count, separators.count)
     }
 
-    func testKeysHaveTheirDocumentedSpelling() throws {
-        let uuid = try XCTUnwrap(UUID(uuidString: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"))
-        let letters: [String: BlazeDocumentField] = [
-            "a": .int(1), "b": .int(2), "c": .int(3), "d": .int(4),
-            "e": .int(5), "f": .int(6), "g": .int(7), "h": .int(8)
+    /// Texts that spell another kind of value stay the keys of a plain string column.
+    func testStringColumnIsKeyedByItsText() throws {
+        let texts = [
+            "90210", "true", "null", "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0", "2026-01-01T00:00:00Z", "date:x", "90210"
         ]
+        let values = texts.map { BlazeDocumentField.string($0) }
+        let result = try seed(values, field: "code").query().groupBy("code").count().execute().grouped
+
+        XCTAssertEqual(result.groups.compactMapValues(\.count), [
+            "90210": 2, "true": 1, "null": 1, "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0": 1,
+            "2026-01-01T00:00:00Z": 1, "date:x": 1
+        ])
+    }
+
+    func testAValueWithoutACollisionHasItsPlainKey() throws {
+        let uuid = try XCTUnwrap(UUID(uuidString: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"))
         let expected: [(BlazeDocumentField?, String)] = [
-            (.string("open"), "open"),
             (.string("C++"), "C++"),
-            (.string("100%"), "100%"),
+            (.string("50%"), "50%"),
+            (.string("5"), "5"),
             (.int(5), "5"),
             (.double(5), "5.0"),
             (.bool(true), "true"),
             (.uuid(uuid), "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"),
             (.date(wholeSecond), "2026-01-01T00:00:00Z"),
+            (.date(wholeSecond.addingTimeInterval(0.25)), "2026-01-01T00:00:00Z"),
             (.data(Data("open".utf8)), "data:b3Blbg=="),
-            (nil, "null"),
-            // Tagged, because the bare text would be another value's key.
-            (.string("5"), "string:5"),
-            (.date(wholeSecond.addingTimeInterval(0.25)), "date:788918400.25"),
-            (.vector([1, 2]), "vector:1.0,2.0"),
-            (.dictionary(letters), "dict:1:a1:11:b1:21:c1:31:d1:41:e1:51:f1:61:g1:71:h1:8"),
-            // Composed to one letter first; the length counts the encoded text.
-            (.array([.string("e\u{301}%")]), "array:9:%C3%A9%25")
+            (.array([.int(1)]), "array"),
+            (.dictionary(["a": .int(1)]), "dict"),
+            (.vector([1, 2]), "vector[2]"),
+            (.null, "null"),
+            (nil, "null")
         ]
         for (value, key) in expected {
-            XCTAssertEqual(grouped(column: [value]).keys, [key])
+            XCTAssertEqual(keys(column: [value]), [key])
         }
-        XCTAssertEqual(grouped([[.string("open"), .int(5), nil]]).keys, ["open+5+null"])
+        XCTAssertEqual(keys([[.string("a+b"), .string("c")]]), ["a+b+c"])
+        XCTAssertEqual(keys([[.string("50%"), .int(5), nil]]), ["50%+5+null"])
+    }
+
+    func testCollidingValuesHaveTheirTaggedKeys() {
+        let letters: [String: BlazeDocumentField] = [
+            "a": .int(1), "b": .int(2), "c": .int(3), "d": .int(4),
+            "e": .int(5), "f": .int(6), "g": .int(7), "h": .int(8)
+        ]
+
+        XCTAssertEqual(keys(column: [.int(5), .string("5"), .string("open")]), ["5", "string:5", "open"])
+        XCTAssertEqual(keys(column: [nil, .null, .string("null")]), ["null", "null:", "string:null"])
+        XCTAssertEqual(
+            keys(column: [.date(wholeSecond), .date(wholeSecond.addingTimeInterval(0.25))]),
+            ["2026-01-01T00:00:00Z", "date:788918400.25"]
+        )
+        XCTAssertEqual(keys(column: [.vector([1, 2]), .vector([3, 4])]), ["vector:1.0,2.0", "vector:3.0,4.0"])
+        XCTAssertEqual(
+            keys(column: [.dictionary(letters), .dictionary(["a": .int(1)])]),
+            ["dict:1:a1:11:b1:21:c1:31:d1:41:e1:51:f1:61:g1:71:h1:8", "dict:1:a1:1"]
+        )
+        // The first element is composed to one letter; its length counts the encoded text.
+        XCTAssertEqual(
+            keys(column: [.array([.string("e\u{301}%")]), .array([.int(1)])]),
+            ["array:9:%C3%A9%25", "array:1:1"]
+        )
+        XCTAssertEqual(
+            keys([
+                [.string("a+b"), .string("c")], [.string("a"), .string("b+c")], [.string("50%"), .string("x+y")]
+            ]),
+            ["a%2Bb+c", "a+b%2Bc", "50%+x+y"]
+        )
+    }
+
+    func testATaggedKeyInUseTagsTheStringThatSpellsIt() {
+        XCTAssertEqual(
+            keys(column: [.int(5), .string("5"), .string("string:5")]),
+            ["5", "string:5", "string:string:5"]
+        )
+        XCTAssertEqual(keys(column: [.string("5"), .string("string:5")]), ["5", "string:5"])
+    }
+
+    func testKeysDoNotDependOnRowOrder() throws {
+        var column: [BlazeDocumentField?] = try distinctValues()
+        column.append(nil)
+        let forward = keys(column: column)
+
+        XCTAssertEqual(Set(forward).count, column.count)
+        XCTAssertEqual(keys(column: Array(column.reversed())), Array(forward.reversed()))
+    }
+
+    func testHavingDoesNotChangeKeys() throws {
+        let db = try seed([.int(5), .string("5"), .string("5")], field: "code")
+
+        let strings = try db.query().groupBy("code").count().having { $0.count == 2 }.execute().grouped
+        XCTAssertEqual(strings.keys, ["string:5"])
+
+        let ints = try db.query().groupBy("code").count().having { $0.count == 1 }.execute().grouped
+        XCTAssertEqual(ints.keys, ["5"])
     }
 
     func testGroupedResultEncodesOnlyItsGroups() throws {
@@ -294,13 +367,13 @@ final class GroupKeyTypeTests: XCTestCase {
     func testMixedKindsHaveOneOrderInEachDirection() throws {
         let low = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
         let high = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000000"))
-        // The two large integers share one nearest Double, and they and the two dates have keys
-        // that sort the other way round, so neither pair is ordered by its Double or its key.
+        // The two large integers share one nearest Double. Their keys, and those of the two dates
+        // within one second before 2001, sort the other way round, so only the values order them.
         let values: [BlazeDocumentField?] = [
             .string("b"), .double(.nan), .int(-9_007_199_254_740_992), .uuid(high), .double(2.5), .bool(true),
-            .string("10"), .double(3), .date(wholeSecond.addingTimeInterval(1)), .int(10), .uuid(low),
+            .string("10"), .double(3), .date(Date(timeIntervalSinceReferenceDate: -10.25)), .int(10), .uuid(low),
             .int(-9_007_199_254_740_993), .string("a"), .bool(false), .int(3),
-            .date(wholeSecond.addingTimeInterval(0.25)), .int(2)
+            .date(Date(timeIntervalSinceReferenceDate: -10.5)), .int(2)
         ]
         let db = try seed(values, field: "bucket")
 
@@ -308,7 +381,7 @@ final class GroupKeyTypeTests: XCTestCase {
             "Bool false", "Bool true",
             "Int -9007199254740993", "Int -9007199254740992",
             "Int 2", "Double 2.5", "Int 3", "Double 3.0", "Int 10", "Double nan",
-            "Date 788918400.25", "Date 788918401.0",
+            "Date -10.5", "Date -10.25",
             "UUID 00000000-0000-0000-0000-000000000001", "UUID F0000000-0000-0000-0000-000000000000",
             "String 10", "String a", "String b"
         ])
@@ -316,7 +389,7 @@ final class GroupKeyTypeTests: XCTestCase {
         XCTAssertEqual(try plottedX(db, ascending: false), [
             "String b", "String a", "String 10",
             "UUID F0000000-0000-0000-0000-000000000000", "UUID 00000000-0000-0000-0000-000000000001",
-            "Date 788918401.0", "Date 788918400.25",
+            "Date -10.25", "Date -10.5",
             "Double nan", "Int 10", "Int 3", "Double 3.0", "Double 2.5", "Int 2",
             "Int -9007199254740992", "Int -9007199254740993",
             "Bool true", "Bool false"
@@ -327,7 +400,7 @@ final class GroupKeyTypeTests: XCTestCase {
         let db = try seed([nil, .null, .data(Data("open".utf8)), .array([.int(1)])], field: "bucket")
 
         XCTAssertEqual(try plottedX(db), [
-            "String array:1:1", "String data:b3Blbg==", "String null", "String null:"
+            "String array", "String data:b3Blbg==", "String null", "String null:"
         ])
     }
 }

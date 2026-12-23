@@ -16,6 +16,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `vacuum() async` uses the crash-safe implementation. Both forms stop when a record cannot be read, instead of dropping it.
 - With MVCC enabled (experimental), `update(id:with:)` now replaces the record, as it always has with MVCC off: fields not in the new record are dropped, and `updatedAt` is set. It used to merge the new fields into the old record. If you do not send them, `createdAt`, `project` and `isDeleted` are now dropped too, the same as with MVCC off. For a partial update use `updateFields(id:fields:)`: if you enabled MVCC and pass partial records to `update` or `upsert`, switch to it.
 - `updateMany(ids:set:)` now skips ids that `fetch` hides (soft-deleted records and records the RLS select policy hides) and leaves them out of the returned count. It used to update them, and with MVCC off a soft-deleted record came back undeleted.
+- Graph queries without date binning return X as the grouped value (`Int`, `Double`, `Bool`, `Date`, `UUID` or `String`), sorted by its own type. X used to be text, so a numeric X no longer casts to `String`.
 
 ### Added
 
@@ -27,6 +28,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
+- `GROUP BY` no longer merges different values: a missing field, `.null` and `"null"`; `5` and `"5"`; two arrays, two dictionaries or two vectors of one length; dates within one second; or `("a+b", "c")` and `("a", "b+c")` over two fields. Only groups that would share a key get a new, tagged one, such as `string:5` for `"5"` next to an int `5`; every other key stays as it was. See [Group Keys](Docs/GettingStarted/QUERY_PERFORMANCE.md#group-keys).
 
 ## [2.8.2] - 2026-08-31
 

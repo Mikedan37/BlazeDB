@@ -70,21 +70,27 @@ public struct AggregationResult: Codable, Equatable {
 
 /// Result of a grouped aggregation (GROUP BY)
 public struct GroupedAggregationResult: Codable, Equatable {
-    /// Aggregates by group key. Different values never share a key. A field's key is:
-    /// - missing field: `null`; `.null`: `null:`
-    /// - int, double, bool, uuid: the value's text (`5`, `5.0`, `true`, uppercase UUID)
-    /// - date: ISO 8601 (`2026-01-01T00:00:00Z`), or `date:` + seconds since the reference date
-    ///   when that text does not read back as the same date
-    /// - data: `data:` + base64
-    /// - vector: `vector:` + its numbers joined by `,`
-    /// - array: `array:` + each element's key as a component
-    /// - dictionary: `dict:` + each name and its value's key as components, in name order
-    /// - string: the string itself, or `string:` + the string when it is the key of another kind
-    ///   of value (`5`, `true`, `null`) or starts with one of these tags
+    /// Aggregates by group key. Different values never share a group.
+    ///
+    /// A group's key is its plain key, unless another group of the same result would have the same
+    /// key. Those groups get their tagged keys, so a key's spelling depends on the grouped rows
+    /// (before HAVING): `"5"` is `5` on its own, and `string:5` when an int 5 is grouped too.
+    ///
+    /// | Value | Plain key | Tagged key |
+    /// |---|---|---|
+    /// | missing field | `null` | `null` |
+    /// | `.null` | `null` | `null:` |
+    /// | int, double, bool, uuid | its text (`5`, `5.0`, `true`, uppercase UUID) | same |
+    /// | date | ISO 8601 (`2026-01-01T00:00:00Z`) | same, or `date:` + seconds since the reference date when that text does not read back as the same date |
+    /// | data | `data:` + base64 | same |
+    /// | array | `array` | `array:` + each element's tagged key as a component |
+    /// | dictionary | `dict` | `dict:` + each name and its value's tagged key as components, in name order |
+    /// | vector | `vector[<count>]` | `vector:` + its numbers joined by `,` |
+    /// | string | the string | the string, or `string:` + the string when it is the tagged key of another kind of value or starts with one of these tags |
     ///
     /// A component is `<length>:<text>`: the text is Unicode-normalized (NFC), then its `%` and
     /// non-ASCII bytes are percent-encoded, and the length is that of the encoded text. Several
-    /// GROUP BY fields are joined by `+`, with `%` and `+` inside a field's key written `%25` and `%2B`.
+    /// GROUP BY fields are joined by `+`; a tagged key writes `%` and `+` inside a field as `%25` and `%2B`.
     public var groups: [String: AggregationResult]
     
     /// The grouped values behind each key, one per GROUP BY field (nil = missing field).
@@ -195,13 +201,20 @@ internal struct AggregationEngine {
         // Group records by field values
         let encoder = GroupKeyEncoder()
         let groups = Dictionary(grouping: records) { record -> String in
-            encoder.groupKey(for: groupByFields.map { record.storage[$0] })
+            encoder.taggedKey(for: groupByFields.map { record.storage[$0] })
         }
+        let fieldValues: [[BlazeDocumentField?]] = groups.values.map { groupRecords in
+            groupByFields.map { groupRecords[0].storage[$0] }
+        }
+        let keys = encoder.distinctKeys(
+            plain: fieldValues.map { encoder.plainKey(for: $0) },
+            tagged: Array(groups.keys)
+        )
         
         // Aggregate each group
-        for (groupKey, groupRecords) in groups {
-            result.groups[groupKey] = aggregate(records: groupRecords, operations: operations)
-            result.fieldValues[groupKey] = groupByFields.map { groupRecords[0].storage[$0] }
+        for (index, groupRecords) in groups.values.enumerated() {
+            result.groups[keys[index]] = aggregate(records: groupRecords, operations: operations)
+            result.fieldValues[keys[index]] = fieldValues[index]
         }
         
         return result
@@ -236,44 +249,74 @@ internal struct AggregationEngine {
 
 // MARK: - Group Key Encoding
 
-/// Spells grouped values as keys, in the format documented on `GroupedAggregationResult.groups`.
+/// Spells grouped values as keys, by the rule documented on `GroupedAggregationResult.groups`.
 private struct GroupKeyEncoder {
     private static let tags = ["null:", "date:", "data:", "array:", "dict:", "vector:", "string:"]
     
     /// Shared by all records of a query, because creating a formatter is expensive.
     private let dateFormatter = ISO8601DateFormatter()
     
-    /// Key for one record's GROUP BY values (nil = missing field)
-    func groupKey(for values: [BlazeDocumentField?]) -> String {
+    /// A group keeps its plain key unless another group has the same key; those groups take their
+    /// tagged keys. This repeats, because a tagged key now in use can be the plain key of a further group.
+    func distinctKeys(plain: [String], tagged: [String]) -> [String] {
+        var keys = plain
+        while true {
+            let groupsByKey = Dictionary(grouping: keys.indices) { keys[$0] }
+            let colliding = groupsByKey.values.filter { $0.count > 1 }.joined().filter { keys[$0] != tagged[$0] }
+            if colliding.isEmpty { return keys }
+            for index in colliding { keys[index] = tagged[index] }
+        }
+    }
+    
+    /// Readable key for one group's GROUP BY values (nil = missing field); different values can share it
+    func plainKey(for values: [BlazeDocumentField?]) -> String {
+        return values.map { plain($0) }.joined(separator: "+")
+    }
+    
+    /// Key for one record's GROUP BY values (nil = missing field) that no different values share
+    func taggedKey(for values: [BlazeDocumentField?]) -> String {
         let keys = values.map { value -> String in
             guard let value = value else { return "null" }
-            return key(for: value)
+            return tagged(value)
         }
         // A single key has no separator to protect, so "C++" stays "C++".
         guard keys.count > 1 else { return keys.first ?? "" }
         return keys.map(escapingSeparators).joined(separator: "+")
     }
     
-    private func key(for value: BlazeDocumentField) -> String {
+    private func plain(_ value: BlazeDocumentField?) -> String {
+        guard let value = value else { return "null" }
+        switch value {
+        case .string(let v): return v
+        case .date(let v): return dateFormatter.string(from: v)
+        case .array: return "array"
+        case .dictionary: return "dict"
+        case .vector(let v): return "vector[\(v.count)]"
+        case .null: return "null"
+        case .int, .double, .bool, .uuid, .data: return tagged(value)
+        }
+    }
+    
+    private func tagged(_ value: BlazeDocumentField) -> String {
         switch value {
         case .string(let v): return isKeyOfAnotherKind(v) ? "string:" + v : v
         case .int(let v): return String(v)
         case .double(let v): return String(v)
         case .bool(let v): return v ? "true" : "false"
-        case .date(let v): return key(for: v)
+        case .date(let v): return tagged(v)
         case .uuid(let v): return v.uuidString
         case .data(let v): return "data:" + v.base64EncodedString()
-        case .array(let v): return "array:" + v.map { component(key(for: $0)) }.joined()
+        case .array(let v): return "array:" + v.map { component(tagged($0)) }.joined()
         case .dictionary(let v):
             return "dict:" + v.sorted { $0.key < $1.key }
-                .map { component($0.key) + component(key(for: $0.value)) }
+                .map { component($0.key) + component(tagged($0.value)) }
                 .joined()
         case .vector(let v): return "vector:" + v.map { String($0) }.joined(separator: ",")
         case .null: return "null:"
         }
     }
     
-    private func key(for date: Date) -> String {
+    private func tagged(_ date: Date) -> String {
         let text = dateFormatter.string(from: date)
         // The ISO text has whole seconds only.
         guard dateFormatter.date(from: text) == date else {
@@ -291,7 +334,7 @@ private struct GroupKeyEncoder {
         if text.utf8.count == 36, let uuid = UUID(uuidString: text), uuid.uuidString == text { return true }
         // Every ISO date key ends in "Z"; checking that first spares parsing most strings.
         if text.utf8.last == UInt8(ascii: "Z"), let date = dateFormatter.date(from: text) {
-            return key(for: date) == text
+            return tagged(date) == text
         }
         return false
     }
