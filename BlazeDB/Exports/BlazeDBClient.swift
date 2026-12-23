@@ -1254,16 +1254,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             var deletedCount = 0
             try performSafeWrite {
-                #if !BLAZEDB_LINUX_CORE
                 deletedCount = try collection.deleteBatch(allowedIDs)
-                #else
-                for id in allowedIDs {
-                    if try collection.fetch(id: id) != nil {
-                        try collection.delete(id: id)
-                        deletedCount += 1
-                    }
-                }
-                #endif
                 
                 // Log to transaction log
                 for id in allowedIDs {
