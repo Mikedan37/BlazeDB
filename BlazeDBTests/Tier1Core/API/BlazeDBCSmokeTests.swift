@@ -193,8 +193,8 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         }
     }
 
-    func testLastErrorReportsUnsupportedVersion() throws {
-        let url = try makeClosedDatabase()
+    /// Changes the catalog's metadata and signs it with the database's own key.
+    private func setMetadata(_ name: String, to value: BlazeDocumentField?, of url: URL) throws {
         let meta = sidecar("meta", of: url)
         let db = try openDatabase(at: url)
         let call = try XCTUnwrap(beginCall(on: db))
@@ -203,12 +203,46 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
         call.callsInProgress.leave()
         blazedb_close(db)
 
+        var layout = try StorageLayout.loadSecure(from: meta, signingKey: key, password: "DemoPass123!", salt: salt)
+        layout.metaData[name] = value
+        try layout.saveSecure(to: meta, signingKey: key)
+    }
+
+    func testLastErrorReportsUnsupportedVersion() throws {
         for version in ["2.0.0", "unknown"] {
-            var layout = try StorageLayout.loadSecure(from: meta, signingKey: key, password: "DemoPass123!", salt: salt)
-            layout.metaData["formatVersion"] = .string(version)
-            try layout.saveSecure(to: meta, signingKey: key)
+            let url = try makeClosedDatabase()
+            try setMetadata("formatVersion", to: .string(version), of: url)
             let message = assertOpenFails(url.path, code: 7, "format version \(version)")
             XCTAssertTrue(message.contains(version), "the message must name the version: \(message)")
+        }
+    }
+
+    func testLastErrorReportsFailedReads() throws {
+        for failure in [EIO, EACCES] {
+            let url = try makeClosedDatabase()
+            // Without its schema version the database is migrated, and that reads every record.
+            try setMetadata("schemaVersion", to: nil, of: url)
+            PageStore._setReadFailureForTests(failure)
+            defer { PageStore._setReadFailureForTests(nil) }
+
+            let message = assertOpenFails(url.path, code: 2, "errno \(failure) on a page read")
+            XCTAssertTrue(message.contains("app.blazedb"), "the message must name the file: \(message)")
+        }
+    }
+
+    func testGetReportsFailedReads() throws {
+        let url = try makeClosedDatabase()
+        for failure in [EIO, EACCES] {
+            // A new handle has nothing cached, so get must read the page.
+            let db = try openDatabase(at: url)
+            defer { blazedb_close(db) }
+
+            PageStore._setReadFailureForTests(failure)
+            defer { PageStore._setReadFailureForTests(nil) }
+            XCTAssertEqual(getValue(db, "key").code, 2, "errno \(failure): BLAZEDB_IO_ERROR")
+
+            PageStore._setReadFailureForTests(nil)
+            XCTAssertEqual(getValue(db, "key").value, [1], "get must work once the page can be read again")
         }
     }
 
