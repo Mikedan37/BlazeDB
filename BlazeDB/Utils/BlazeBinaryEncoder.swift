@@ -261,9 +261,8 @@ public enum BlazeBinaryEncoder {
             data.append(TypeTag.vector.rawValue)
             var vecCount = UInt32(vec.count).bigEndian
             data.append(Data(bytes: &vecCount, count: 4))
-            // Encode each Float as 4 bytes (big-endian)
-            for float in vec {
-                var bits = float.bitPattern.bigEndian
+            for component in vec {
+                var bits = VectorComponent.encode(component).bigEndian
                 data.append(Data(bytes: &bits, count: 4))
             }
             

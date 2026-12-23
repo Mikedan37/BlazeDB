@@ -432,7 +432,7 @@ extension BlazeBinaryEncoder {
                 guard writeOffset + 4 <= capacity else {
                     throw BlazeBinaryError.invalidFormat("Buffer overflow: cannot write vector element")
                 }
-                var bits = floatVal.bitPattern.bigEndian
+                var bits = VectorComponent.encode(floatVal).bigEndian
                 withUnsafeBytes(of: &bits) { bytes in
                     if let baseAddress = bytes.baseAddress {
                         memcpy(buffer.advanced(by: writeOffset), baseAddress, 4)
