@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import BlazeDBC
+@testable import BlazeDBC
 @testable import BlazeDBCore
 
 private func openDatabase(at url: URL) throws -> OpaquePointer {
@@ -218,6 +218,104 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
             XCTAssertEqual(getValue(handle, "key").code, 4)
             XCTAssertEqual(deleteValue(handle, "key"), 4)
             blazedb_close(handle)
+        }
+    }
+
+    func testCloseClosesAndReleasesTheClient() throws {
+        let db = try openDatabase(at: makeTempURL(name: "c-abi-release"))
+        weak var releasedClient: BlazeDBClient?
+
+        do {
+            let call = try XCTUnwrap(beginCall(on: db))
+            let client = call.client
+            call.callsInProgress.leave()
+            releasedClient = client
+            XCTAssertFalse(client.isClosed)
+            blazedb_close(db)
+            XCTAssertTrue(client.isClosed)
+        }
+
+        XCTAssertNil(releasedClient, "nothing may keep the client alive after close")
+    }
+
+    func testCloseWaitsForCallsInProgress() throws {
+        let payload = Array("still readable".utf8)
+        let db = try openDatabase(at: makeTempURL(name: "c-abi-close-waits"))
+        XCTAssertEqual(putValue(db, "key", payload), 0)
+        let handle = UInt(bitPattern: db) // OpaquePointer is not Sendable
+
+        let call = try XCTUnwrap(beginCall(on: db))
+        let closeReturned = DispatchGroup()
+        closeReturned.enter()
+        Thread.detachNewThread {
+            blazedb_close(OpaquePointer(bitPattern: handle))
+            closeReturned.leave()
+        }
+
+        let deadline = Date(timeIntervalSinceNow: 30)
+        while getValue(db, "key").code == 0, Date() < deadline {}
+        XCTAssertEqual(getValue(db, "key").code, 4, "close must reject new calls while it waits")
+
+        XCTAssertEqual(closeReturned.wait(timeout: .now() + 1), .timedOut, "close must wait for the call")
+        XCTAssertFalse(call.client.isClosed)
+        XCTAssertEqual(try call.client.get(key: "key"), Data(payload))
+
+        call.callsInProgress.leave()
+        XCTAssertEqual(closeReturned.wait(timeout: .now() + 30), .success)
+        XCTAssertTrue(call.client.isClosed)
+    }
+
+    func testPutGetAndDeleteStayInProgressUntilTheEngineIsDone() throws {
+        let operations: [(name: String, run: @Sendable (OpaquePointer?) -> Int32)] = [
+            ("put", { putValue($0, "key", [2]) }),
+            ("get", { getValue($0, "key").code }),
+            ("delete", { deleteValue($0, "key") })
+        ]
+
+        for (name, run) in operations {
+            let db = try openDatabase(at: makeTempURL(name: "c-abi-in-progress-\(name)"))
+            XCTAssertEqual(putValue(db, "key", [1]), 0)
+            let handle = UInt(bitPattern: db) // OpaquePointer is not Sendable
+            let box = try XCTUnwrap(beginCall(on: db))
+            box.callsInProgress.leave()
+
+            // Every call reads through this queue first, so the block stops it inside the engine.
+            let engineHeld = DispatchSemaphore(value: 0)
+            let releaseEngine = DispatchSemaphore(value: 0)
+            box.client.collection.queue.async(flags: .barrier) {
+                engineHeld.signal()
+                releaseEngine.wait()
+            }
+            engineHeld.wait()
+
+            let callReturned = DispatchGroup()
+            callReturned.enter()
+            Thread.detachNewThread {
+                XCTAssertEqual(run(OpaquePointer(bitPattern: handle)), 0, "\(name) must complete normally")
+                callReturned.leave()
+            }
+            let deadline = Date(timeIntervalSinceNow: 30)
+            while Date() < deadline, box.callsInProgress.wait(timeout: .now()) == .success {}
+
+            let closeReturned = DispatchGroup()
+            closeReturned.enter()
+            Thread.detachNewThread {
+                blazedb_close(OpaquePointer(bitPattern: handle))
+                closeReturned.leave()
+            }
+            while Date() < deadline, let probe = beginCall(on: db) {
+                probe.callsInProgress.leave()
+            }
+
+            // The count itself: the held engine would block a close that did not wait for the call.
+            XCTAssertEqual(box.callsInProgress.wait(timeout: .now() + 0.5), .timedOut, "\(name) must stay counted")
+            XCTAssertEqual(closeReturned.wait(timeout: .now()), .timedOut, "close must wait for \(name)")
+            XCTAssertFalse(box.client.isClosed)
+
+            releaseEngine.signal()
+            XCTAssertEqual(callReturned.wait(timeout: .now() + 30), .success)
+            XCTAssertEqual(closeReturned.wait(timeout: .now() + 30), .success)
+            XCTAssertTrue(box.client.isClosed)
         }
     }
 
