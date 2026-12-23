@@ -1112,16 +1112,8 @@ public final class BlazeDBClient: @unchecked Sendable {
 
             var ids: [UUID] = []
             try performSafeWrite {
-                #if !BLAZEDB_LINUX_CORE
-                // Use optimized batch insert (3-5x faster!)
+                // One commit for the whole batch, so a crash leaves all of it or none.
                 ids = try collection.insertBatch(preparedRecords)
-                #else
-                // Linux: Fallback to individual inserts
-                for record in preparedRecords {
-                    let id = try collection.insert(record)
-                    ids.append(id)
-                }
-                #endif
                 
                 // Log to transaction log
                 for (index, record) in preparedRecords.enumerated() where index < ids.count {

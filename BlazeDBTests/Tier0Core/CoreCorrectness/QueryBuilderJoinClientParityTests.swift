@@ -203,6 +203,31 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
         }
     }
 
+    // MARK: - Right rows a join reads
+
+    /// The right collection's record cache holds every record it decoded, so it shows which rows a join read.
+    func testBuilderInnerAndLeftJoinOnIdLeaveUnreferencedRightRowUnread() throws {
+        let cases: [(type: JoinType, rows: [String])] = [
+            (.inner, ["post-a1 + user-alice"]),
+            (.left, ["post-a1 + user-alice", "post-dangling + (none)"])
+        ]
+        for (type, expectedRows) in cases {
+            // Fresh databases per join type: a repeated fetchAll can be served without touching recordCache.
+            try withDatabases(idOrphanScenario()) { left, right, scenario in
+                let aliceID = try rightID("user-alice", in: scenario)
+                let orphanID = try rightID("user-orphan", in: scenario)
+                right.collection.recordCache.clear()
+
+                XCTAssertEqual(try builderRows(left, right, scenario, type: type), expectedRows,
+                               "[\(type) join] unexpected rows")
+                XCTAssertNotNil(right.collection.recordCache.get(id: aliceID),
+                                "[\(type) join] the referenced right row must be read")
+                XCTAssertNil(right.collection.recordCache.get(id: orphanID),
+                             "[\(type) join] a right row no left row references must stay unread")
+            }
+        }
+    }
+
     // MARK: - Scenarios shared by several tests
 
     private func idOrphanScenario() -> Scenario {
@@ -316,6 +341,11 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
     }
 
     // MARK: - Fixtures
+
+    private func rightID(_ label: String, in scenario: Scenario) throws -> UUID {
+        let row = scenario.right.first { $0.storage["label"]?.stringValue == label }
+        return try XCTUnwrap(row?.storage["id"]?.uuidValue, "no right row labelled \(label)")
+    }
 
     private func post(_ label: String, authorId: BlazeDocumentField? = nil, authorEmail: String? = nil) -> BlazeDataRecord {
         var storage: [String: BlazeDocumentField] = ["label": .string(label)]
