@@ -110,6 +110,8 @@ final class LifecycleConcurrencyTests: XCTestCase {
                 while lock.withLock({ vacuuming }) {
                     check("fetchAll") { try client.fetchAll().count == ids.count }
                     check("fetch") { try client.fetch(id: ids[7]) != nil }
+                    check("update") { try client.updateFields(id: ids[8], fields: ["n": .int(8)]); return true }
+                    check("count") { client.getRecordCount() == ids.count && !client.isMVCCEnabled() }
                 }
             }
         }
@@ -135,9 +137,26 @@ final class LifecycleConcurrencyTests: XCTestCase {
             XCTAssertThrowsError(try replaced.fetch(id: ids[7]))
             XCTAssertThrowsError(try replaced.fetchAll())
             XCTAssertThrowsError(try replaced.fetchBatch(ids: ids))
+            #if !BLAZEDB_LINUX_CORE
+            XCTAssertThrowsError(try replaced.searchOptimized(query: "x", in: ["n"]))
+            #endif
             XCTAssertEqual(try db.fetchBatch(ids: ids).count, ids.count)
             XCTAssertEqual(db.isMVCCEnabled(), mvcc, "vacuum() must keep the mode (#456)")
         }
+    }
+
+    /// The old files are renamed one after the other. When the second rename fails, both must be back.
+    func testVacuumThatCannotBackUpTheCatalogKeepsTheDatabase() throws {
+        let ids = try db.insertMany((0..<20).map { BlazeDataRecord(["n": .int($0)]) })
+        setenv("BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE", "1", 1)
+        XCTAssertThrowsError(try db.vacuum())
+        unsetenv("BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE")
+        XCTAssertEqual(try db.fetchAll().count, ids.count)
+        let id = try db.insert(BlazeDataRecord(["n": .int(99)]))
+        try db.close()
+        db = try BlazeDBClient(name: "LifeConc", fileURL: dbURL, password: "LifeConc-Pass_123!")
+        XCTAssertEqual(try db.fetchAll().count, ids.count + 1)
+        XCTAssertNotNil(try db.fetch(id: id))
     }
 
     func testFailedVacuumKeepsRecordsAndMode() throws {

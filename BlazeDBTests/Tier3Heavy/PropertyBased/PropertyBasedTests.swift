@@ -509,8 +509,11 @@ final class PropertyBasedTests: XCTestCase {
         }
         
         // Database 1: Sequential order
-        let db1URL = tempURL.deletingLastPathComponent().appendingPathComponent("prop1.blazedb")
-        try? FileManager.default.removeItem(at: db1URL)
+        // Its own directory: open refuses a catalog left behind by an earlier run without its data file.
+        let directory = tempURL.deletingLastPathComponent().appendingPathComponent("prop-order-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db1URL = directory.appendingPathComponent("prop1.blazedb")
         BlazeDBClient.clearCachedKey()
         let db1 = try BlazeDBClient(name: "prop1", fileURL: db1URL, password: "SecureTestDB-456!")
         
@@ -520,8 +523,7 @@ final class PropertyBasedTests: XCTestCase {
         try db1.persist()
         
         // Database 2: Shuffled order
-        let db2URL = tempURL.deletingLastPathComponent().appendingPathComponent("prop2.blazedb")
-        try? FileManager.default.removeItem(at: db2URL)
+        let db2URL = directory.appendingPathComponent("prop2.blazedb")
         BlazeDBClient.clearCachedKey()
         let db2 = try BlazeDBClient(name: "prop2", fileURL: db2URL, password: "SecureTestDB-456!")
         
@@ -538,11 +540,8 @@ final class PropertyBasedTests: XCTestCase {
         
         XCTAssertEqual(all1.count, all2.count, "Should have same number of records")
         
-        // Cleanup
-        try? FileManager.default.removeItem(at: db1URL)
-        try? FileManager.default.removeItem(at: db2URL)
-        try? FileManager.default.removeItem(at: db1URL.deletingPathExtension().appendingPathExtension("meta"))
-        try? FileManager.default.removeItem(at: db2URL.deletingPathExtension().appendingPathExtension("meta"))
+        try db1.close()
+        try db2.close()
         
         print("  ✅ PROPERTY VERIFIED: Insert order doesn't affect final state!")
     }

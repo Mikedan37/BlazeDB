@@ -166,6 +166,7 @@ extension DynamicCollection {
     /// - Throws: If search fails
     public func searchOptimized(query: String, in fields: [String], config: SearchConfig? = nil) throws -> [FullTextSearchResult] {
         return try queue.sync {
+            try requireOpen()
             var effectiveFields = fields
             if effectiveFields.isEmpty {
                 effectiveFields = cachedSearchIndexedFields
