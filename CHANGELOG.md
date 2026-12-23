@@ -35,6 +35,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 - `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- A read that overlaps `vacuum()` waits for the compacted file. It could use the old catalog on the new file, and return too few records or report corruption in a healthy database.
 
 ## [2.8.2] - 2026-08-31
 

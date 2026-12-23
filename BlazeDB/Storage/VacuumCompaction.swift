@@ -296,6 +296,10 @@ extension BlazeDBClient {
             let originalPassword = collection.password
             let originalSalt = collection.kdfSalt
             
+            // We own the queue, so no thread that holds it can be waiting for this lock.
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
+
             // Release the live file handles before swapping files in place.
             collection.store.close()
             collection.releaseAfterDirectStoreClose()

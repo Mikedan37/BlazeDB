@@ -191,7 +191,34 @@ public enum BlazeCorruptionError: Error {
 /// **Most apps only need the <doc:DailyAPI>:** hold one client on `SeekerDatabase.shared`, then `put`, `get`, namespace `query`, and `delete`.
 /// This symbol page groups methods by task; the auto-generated list at the bottom is the full advanced reference.
 public final class BlazeDBClient: @unchecked Sendable {
-    internal var collection: DynamicCollection
+    /// `vacuum()` and rollback replace the collection while other threads use the client.
+    internal var collection: DynamicCollection {
+        get {
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
+            return currentCollection
+        }
+        set {
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
+            currentCollection = newValue
+        }
+    }
+    /// `vacuum()` holds this while it swaps the files, so that new readers wait for the new collection.
+    internal let collectionLock = NSRecursiveLock()
+    private var currentCollection: DynamicCollection
+
+    /// Runs a read, again if `vacuum()` replaced the collection after the read had picked it up.
+    internal func readCollection<T>(_ read: (DynamicCollection) throws -> T) throws -> T {
+        while true {
+            let used = collection
+            do {
+                return try read(used)
+            } catch {
+                guard collection !== used else { throw error }
+            }
+        }
+    }
     public let name: String
     
     // MARK: - Process session key storage (see DATABASE_SESSION_KEY_LIFECYCLE.md)
@@ -647,7 +674,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                                       password: password,
                                       kdfSalt: kdfSalt)
             }
-            self.collection = collection
+            self.currentCollection = collection
             BlazeLogger.debug("✅ DynamicCollection created")
             
             // Validate format version after collection is initialized
@@ -1353,7 +1380,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let record = try collection.fetch(id: id)
+            let record = try readCollection { try $0.fetch(id: id) }
 
             // Filter out soft-deleted records
             if let record = record,
@@ -1409,7 +1436,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let records = try collection.fetchAll().filter { record in
+            let records = try readCollection { try $0.fetchAll() }.filter { record in
                 // Exclude soft-deleted records
                 guard let isDeleted = record.storage["isDeleted"]?.boolValue else { return true }
                 return !isDeleted

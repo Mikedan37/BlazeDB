@@ -155,7 +155,7 @@ public final class PageStore: @unchecked Sendable {
     private var closed: Bool = false
 
     /// Throws if this store has been closed (vacuum swap / client close).
-    private func ensureOpenLocked() throws {
+    internal func ensureOpenLocked() throws {
         guard !closed else {
             throw BlazeDBError.invalidInput(
                 reason: "PageStore is closed; refusing I/O after close/vacuum storage replacement"
@@ -769,6 +769,8 @@ public final class PageStore: @unchecked Sendable {
 
     /// Read `count` bytes at `offset` using pread(). Thread-safe without locking.
     internal func atomicRead(offset: off_t, count: Int) throws -> Data {
+        // The number of a closed descriptor can already belong to another file.
+        try ensureOpenLocked()
         var buffer = [UInt8](repeating: 0, count: count)
         let bytesRead = pread(fd, &buffer, count, offset)
         IOTraceSink.record(
@@ -834,6 +836,7 @@ public final class PageStore: @unchecked Sendable {
 
     /// Get current file size using fstat(). No seek needed.
     internal func fileSize() throws -> Int {
+        try ensureOpenLocked()
         var stat = stat()
         if fstat(fd, &stat) != 0 {
             let err = errno
