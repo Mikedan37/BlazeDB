@@ -118,27 +118,30 @@ if (db == NULL) {
 | Cause | Code |
 |-------|------|
 | Wrong password | `AUTH_FAILED` |
-| The catalog (`.meta`) was altered but is still readable, or the salt (`.salt`) was altered or is missing | `AUTH_FAILED` |
-| The catalog is damaged, or is missing next to data. This includes a file that is not a BlazeDB database | `CORRUPT` |
-| The data file is missing or empty but the catalog lists records | `CORRUPT` |
-| The salt file is empty, or the write-ahead log (`.wal`) is damaged in the middle | `CORRUPT` |
-| The database has an unsupported or unreadable format version | `UNSUPPORTED_VERSION` |
-| The system refused to open, read or write a file, for example because of its permissions | `IO_ERROR` |
+| The signed part of the catalog (`.meta`) was altered but is still readable, or the salt (`.salt`) was altered or lost | `AUTH_FAILED` |
+| The catalog cannot be decoded, or is missing next to a data file that is not empty. This includes a file that is not a BlazeDB database | `CORRUPT` |
+| The data file is missing or empty and the write-ahead log (`.wal`) is empty, but the catalog lists records | `CORRUPT` |
+| The salt file of an existing database is empty, or the write-ahead log is damaged in the middle | `CORRUPT` |
+| The format version of the database is not supported or cannot be read | `UNSUPPORTED_VERSION` |
+| A file could not be opened, the catalog or the salt could not be read, or a file other than the data file could not be written, for example because of its permissions | `IO_ERROR` |
 | The database is already open, in this process or another | `IO_ERROR` |
-| `NULL` or empty argument, a password that fails the strength policy, a path with `..`, or a parent directory that does not exist | `INVALID_ARGUMENT` |
-| Anything else, for example a write-ahead log that cannot be written back to the data file | `INTERNAL_ERROR` |
+| `NULL` or empty argument, or a password that fails the strength policy | `INVALID_ARGUMENT` |
+| The parent directory does not exist, the path contains `..` (see below), or the file name is longer than 255 characters | `INVALID_ARGUMENT` |
+| Any other failure, for example when the write-ahead log cannot be written back to the data file | `INTERNAL_ERROR` |
 
 Some causes cannot be told apart, or hide another one:
 
-- **Wrong password or altered files.** The password is checked through the catalog's signature. An altered catalog and an altered or lost salt fail the same check, so all of them are `AUTH_FAILED`, and the message says so. Once a process has opened a database, it recognizes a wrong password for it directly.
+- **Wrong password or altered files.** The password is checked through the catalog's signature. An altered catalog and an altered or lost salt fail the same check, so all of them are `AUTH_FAILED`, and the message says so. Once a process has opened a database, it recognizes a wrong password for it directly, as long as the salt has not changed.
 - **Unsigned catalogs.** BlazeDB 1.0 did not sign the catalog. A wrong password for such a database, if it has records, is `CORRUPT`, because the records then do not match the catalog.
-- **Weak passwords.** On the first open in a process, a password that fails the policy is `INVALID_ARGUMENT` before the catalog, the data file or the write-ahead log is checked, also for an existing database.
-- **Damaged records.** Open does not check the data pages, so a database with a damaged page still opens.
+- **Weak passwords.** A password that fails the policy is `INVALID_ARGUMENT` before the catalog, the data file or the write-ahead log is checked, also for an existing database. Once the process has opened that database, it is `AUTH_FAILED` like any other wrong password.
+- **Unreachable directories.** A parent directory that the process may not reach, because of the permissions of a directory above it, is reported as missing, so it is `INVALID_ARGUMENT` and not `IO_ERROR`. A parent directory that can be reached but not written is `IO_ERROR`.
+- **Paths with `..`.** A relative path is first resolved against the working directory, which removes its `..` components, so `../app.blazedb` opens. An absolute path with a `..` component is `INVALID_ARGUMENT`, and so is any path with `..` inside a name, such as `a..b.blazedb`.
+- **Damaged records.** Open does not check the data pages of a database with a signed catalog, so one with a damaged page still opens. A write-ahead log that is cut off at its end opens too, without the incomplete write.
 
 Ownership, lifetime and threads:
 
 - The library owns the message. The caller must not free it. It is valid until the next `blazedb_open` on the same thread or until that thread ends.
-- The message is UTF-8 and never `NULL`; it is `""` when the code is `BLAZEDB_OK`. It never contains the password. It can contain file paths and line breaks.
+- The message is UTF-8 and never `NULL`; it is `""` when the code is `BLAZEDB_OK`. The library never puts the password in it. It can contain file paths and line breaks.
 - Branch on the code. The text may change between releases.
 - Both functions describe the most recent `blazedb_open` on the calling thread. The code is `BLAZEDB_OK` after a successful open and on a thread that has not called open. No other function changes them.
 - Call them on the thread that called `blazedb_open`. Go can move a goroutine to another thread between two calls, so call `runtime.LockOSThread` before the open and `runtime.UnlockOSThread` after reading the error.

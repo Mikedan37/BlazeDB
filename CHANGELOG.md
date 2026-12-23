@@ -21,7 +21,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 ### Added
 
 - `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
-- C ABI: `blazedb_last_error` and `blazedb_last_error_message` say why `blazedb_open` returned `NULL`, per thread. They tell a wrong password, a damaged database, an unsupported format version (new code `BLAZEDB_UNSUPPORTED_VERSION`) and an I/O error apart. See [Open errors](Docs/Architecture/C_ABI_BYTE_KV.md#open-errors-after-v282). In Swift, the `BlazeDBError.transactionFailed` that open throws when it cannot initialize or recover the storage now carries the original error as `underlyingError`, and its description repeats that error's text.
+- C ABI: `blazedb_last_error` and `blazedb_last_error_message` say why `blazedb_open` returned `NULL`, per thread. They tell a wrong password, a damaged database, an unsupported format version (new code `BLAZEDB_UNSUPPORTED_VERSION`) and an I/O error apart; an altered catalog or salt looks like a wrong password. See [Open errors](Docs/Architecture/C_ABI_BYTE_KV.md#open-errors-after-v282). In Swift, the `BlazeDBError.transactionFailed` that open throws when it cannot initialize or recover the storage now carries the original error as `underlyingError`, and its description repeats that error's text.
 
 ### Fixed
 
