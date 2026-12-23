@@ -19,12 +19,16 @@ import XCTest
 final class GroupKeyTypeTests: XCTestCase {
     private var dbURL: URL?
     private var client: BlazeDBClient?
+    private var savedPBKDF2IterationsOverride: Int?
 
     /// 2026-01-01T00:00:00Z
     private let wholeSecond = Date(timeIntervalSinceReferenceDate: 788_918_400)
 
     override func setUpWithError() throws {
         try super.setUpWithError()
+        // These tests cover grouping, not key derivation; keep each open cheap.
+        savedPBKDF2IterationsOverride = KeyManager.currentTestPBKDF2IterationsOverride()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("GroupKeyType-\(UUID().uuidString).blazedb")
         dbURL = url
@@ -32,6 +36,7 @@ final class GroupKeyTypeTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        defer { KeyManager.setTestPBKDF2IterationsOverride(savedPBKDF2IterationsOverride) }
         try? client?.close()
         client = nil
         if let dbURL {
