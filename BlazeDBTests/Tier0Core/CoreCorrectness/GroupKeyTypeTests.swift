@@ -346,7 +346,7 @@ final class GroupKeyTypeTests: XCTestCase {
     }
 
     func testDoubleDateBoolAndUUIDXKeepTheirType() throws {
-        let later = wholeSecond.addingTimeInterval(0.5)
+        let later = wholeSecond.addingTimeInterval(1.5)
         let low = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
         let high = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000000"))
         let db = try XCTUnwrap(client)

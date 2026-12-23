@@ -179,7 +179,7 @@ So a key's spelling depends on the rows in the result. In a zip-code column of s
 
 A component is `<length>:<text>`: the text is Unicode-normalized (NFC), then its `%` and non-ASCII bytes are percent-encoded, and the length is that of the encoded text. `[1, "a"]` is `array:1:11:a`, and `["é"]` is `array:6:%C3%A9`.
 
-Keys of several GROUP BY fields are joined by `+`. A tagged key also writes `%` as `%25` and `+` as `%2B` inside each field, so `("a+b", "c")` next to `("a", "b+c")` gives `a%2Bb+c` and `a+b%2Bc`; on its own it is `a+b+c`.
+Keys of several GROUP BY fields are joined by `+`. A tagged key also writes `%` as `%25` and `+` as `%2B` inside each field, so `("a+b", "c")` next to `("a", "b+c")` gives `a%2Bb+c` and `a+b%2Bc`; either one alone is `a+b+c`.
 
 ## Performance Monitoring
 

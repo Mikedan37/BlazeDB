@@ -90,7 +90,7 @@ public struct GroupedAggregationResult: Codable, Equatable {
     ///
     /// A component is `<length>:<text>`: the text is Unicode-normalized (NFC), then its `%` and
     /// non-ASCII bytes are percent-encoded, and the length is that of the encoded text. Several
-    /// GROUP BY fields are joined by `+`; a tagged key writes `%` and `+` inside a field as `%25` and `%2B`.
+    /// GROUP BY fields are joined by `+`; their tagged keys write `%` and `+` inside a field as `%25` and `%2B`.
     public var groups: [String: AggregationResult]
     
     /// The grouped values behind each key, one per GROUP BY field (nil = missing field).
