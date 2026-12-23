@@ -162,7 +162,8 @@ public final class PageStore: @unchecked Sendable {
     internal let compressionStateLock = NSLock()
     internal var compressionEnabled = false
 
-    internal enum IOError: Error, LocalizedError {
+    /// Bridges to an `NSError` in the POSIX domain, so modules that cannot name this type can tell it is an I/O error.
+    internal enum IOError: Error, LocalizedError, CustomNSError {
         case posix(
             operation: String,
             path: String,
@@ -189,6 +190,17 @@ public final class PageStore: @unchecked Sendable {
                 return msg
             }
         }
+
+        static var errorDomain: String { NSPOSIXErrorDomain }
+
+        var errorCode: Int {
+            switch self {
+            case let .posix(_, _, errnoValue, _, _, _): return Int(errnoValue)
+            }
+        }
+
+        // Without it, Foundation on Linux replaces errorDescription with the errno's own text.
+        var errorUserInfo: [String: Any] { [NSLocalizedDescriptionKey: errorDescription ?? ""] }
     }
     
     internal enum RecoveryError: Error, LocalizedError {

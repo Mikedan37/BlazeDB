@@ -56,7 +56,7 @@ private func mapError(_ error: Error) -> Int32 {
         }
     }
     let ns = error as NSError
-    if ns.domain == NSCocoaErrorDomain {
+    if ns.domain == NSCocoaErrorDomain || ns.domain == NSPOSIXErrorDomain {
         return 2
     }
     return 6
@@ -112,7 +112,7 @@ private func openFailure(for error: Error) -> OpenFailure {
         )
     case "StorageLayout":
         return OpenFailure(code: 3, message: error.localizedDescription)
-    case "WriteAheadLog", NSPOSIXErrorDomain: // failed system calls
+    case "WriteAheadLog": // failed system calls
         return OpenFailure(code: 2, message: error.localizedDescription)
     case NSCocoaErrorDomain:
         // Foundation's own text can lack the file and, on Linux, the reason.
