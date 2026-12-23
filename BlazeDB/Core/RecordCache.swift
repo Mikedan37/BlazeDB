@@ -65,10 +65,10 @@ public final class RecordCache: @unchecked Sendable {
 
     /// Get or create a per-database cache, without taking ownership of it.
     ///
-    /// While a database is open at the path, this is that database's live cache: a record written
-    /// to it is what the open database then returns, and clearing it only makes the database decode
-    /// its records again. Otherwise it is an unowned cache, which opening a database at the path
-    /// empties and takes over.
+    /// Safe to call and to read from at any time, but do not write records to it while a database is
+    /// open at the path: it is then that database's live cache, and a record written to it is what
+    /// the open database returns. Clearing it only drops decoded copies. With no database open, it
+    /// is an unowned cache, which opening a database at the path empties and takes over.
     /// - Parameter databasePath: The database file path
     /// - Returns: A RecordCache instance specific to this database
     public static func forDatabase(_ databasePath: String) -> RecordCache {
