@@ -827,7 +827,7 @@ public final class QueryBuilder: @unchecked Sendable {
     }
 
     // ASCII payloads avoid canonical-equivalence collisions; escape the escape marker too.
-    private static func escapedCacheKeyComponent(_ value: String) -> String {
+    internal static func escapedCacheKeyComponent(_ value: String) -> String {
         let encoded = value.utf8.map { byte in
             byte < 0x80 && byte != 0x25
                 ? String(UnicodeScalar(byte))
