@@ -2436,11 +2436,20 @@ public final class DynamicCollection {
                 
                 // Update indexMap with new page indices (now pointing to the freshly written record)
                 indexMap[id] = newPageIndices
-                
-                unsavedChanges += 1
-                if unsavedChanges >= metadataFlushThreshold {
+
+                // Overflow pages are already on the main file. The catalog high-water
+                // mark is otherwise deferred until 100 updates. A crash in that window
+                // leaves nextPageIndex on a live overflow page, and the next insert
+                // overwrites it because that page is not in the persisted indexMap.
+                if allocatedPageCount > 0 {
                     try saveLayout()
                     unsavedChanges = 0
+                } else {
+                    unsavedChanges += 1
+                    if unsavedChanges >= metadataFlushThreshold {
+                        try saveLayout()
+                        unsavedChanges = 0
+                    }
                 }
                 
                 // CRITICAL: Invalidate cache AFTER saveLayout() succeeds
