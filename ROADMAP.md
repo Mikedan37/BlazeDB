@@ -94,7 +94,7 @@ Likely priorities after current work, not guaranteed for a specific version.
 
 ### Product and packaging
 
-- **Expand C ABI additively** (`blazedb_last_error`, then iterators/prefix/batch as designed)
+- **Expand C ABI additively** (iterators/prefix/batch as designed)
   - Exit criteria: Documented additive symbols; ownership tests; no signature changes to v1 functions.
 
 - **Package an official versioned Go module** (after smoke sources exist)

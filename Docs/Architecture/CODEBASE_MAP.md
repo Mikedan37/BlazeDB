@@ -152,7 +152,7 @@ Tests: `Tier0Core/Durability/TransactionDurabilityTests.swift` (`testStartupRest
 
 ```
 C caller
-  → blazedb.h (blazedb_open/put/get/delete/close/free)
+  → blazedb.h (blazedb_open/last_error/last_error_message/put/get/delete/close/free)
   → @_cdecl in BlazeDBC/BlazeDBC.swift
   → OpaquePointer → BlazeDBCBox → BlazeDBClient / byte-KV path
   → BlazeDBResult + blazedb_free ownership
