@@ -8,8 +8,6 @@
 //  Created by Michael Danylchuk on 7/1/25.
 //
 
-#if !BLAZEDB_LINUX_CORE
-
 import Foundation
 
 // MARK: - Optimized Batch Operations
@@ -38,7 +36,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch insert too large: \(records.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        return try queue.sync(flags: .barrier) {
+        return try write {
             BlazeLogger.info("Batch insert: \(records.count) records")
             let startTime = Date()
             let writeProfile = WriteProfileCollector.isEnabled
@@ -494,7 +492,9 @@ extension DynamicCollection {
             // Phase 2.5: Clear fetchAll cache (new records were inserted!)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 2.6 - Clearing fetchAll cache...")
             // Keep fetch paths consistent with single-record insert behavior.
+            #if !BLAZEDB_LINUX_CORE
             clearFetchAllCache()
+            #endif
             
             // Invalidate ordering index cache (new records may change sort order)
             if supportsOrdering() {
@@ -603,7 +603,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch update too large: \(updates.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        try queue.sync(flags: .barrier) {
+        try write {
             BlazeLogger.info("Batch update: \(updates.count) records")
             let startTime = Date()
             
@@ -642,7 +642,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch delete too large: \(ids.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        return try queue.sync(flags: .barrier) {
+        return try write {
             BlazeLogger.info("Batch delete: \(ids.count) records")
             let startTime = Date()
             
@@ -701,10 +701,7 @@ extension DynamicCollection {
             // OPTIMIZATION: Batch delete all pages in a single sync block
             do {
                 if !pagesToDelete.isEmpty {
-                    // Use public deletePage API instead of accessing private properties
-                    for pageIndex in pagesToDelete {
-                        try? PageStore.deletePage(store)(index: pageIndex)
-                    }
+                    try store.deletePages(pagesToDelete)
                 }
                 
                 // CRITICAL: Synchronize before updating indexMap to ensure deletion is persisted
@@ -751,5 +748,3 @@ extension DynamicCollection {
         }
     }
 }
-
-#endif // !BLAZEDB_LINUX_CORE

@@ -162,8 +162,8 @@ extension BlazeDBClient {
             // stays empty until checkpoint (see WALCommitBoundaryTests).
             // We're already inside queue.sync(.barrier), so call store/layout directly.
             try collection.store.synchronize()
-            try collection.store.checkpoint()
             try collection.saveLayout()
+            try collection.store.checkpoint()
 
             // Remove leftovers before the intent log exists. Recovery acts on these files only
             // when it finds the log, and must never see a backup from an earlier run.

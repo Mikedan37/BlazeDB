@@ -120,6 +120,14 @@ public final class PageStore: @unchecked Sendable {
     internal var uncheckpointedPlaintext: [Int: Data] = [:]
     /// Pages appended to the WAL but not yet covered by a synced commit record.
     private var stagedPageImages: [Int: Data] = [:]
+    /// Pages of deleted MVCC records that the WAL marks as empty. Checkpoint leaves them alone,
+    /// because an open snapshot may still read them. Only crash recovery empties them.
+    private var pagesEmptiedInWALOnly: Set<Int> = []
+    /// The catalog owner saves the catalog before the WAL is cleared, see `recoveredCommits`.
+    private let catalogOwnsWAL: Bool
+    /// Commits replayed on open that the catalog may not list yet. Their WAL is still in place.
+    /// The owner brings the catalog up to date, saves it, and calls `checkpoint()`.
+    internal private(set) var recoveredCommits: [[(pageIndex: Int, data: Data)]] = []
     internal var stagedPlaintext: [Int: Data] = [:]
     /// Next page index, including pages that exist only in the WAL.
     private var logicalPageCount: Int = 0
@@ -269,13 +277,32 @@ public final class PageStore: @unchecked Sendable {
     }
     #endif
 
-    public init(
+    public convenience init(
         fileURL: URL,
         key: SymmetricKey,
         enableWAL: Bool = true,
         walMode: WALMode = .legacy,
         enableLegacyOverflowPointerHeuristicCompatibilityMode: Bool = false
     ) throws {
+        try self.init(
+            fileURL: fileURL,
+            key: key,
+            enableWAL: enableWAL,
+            walMode: walMode,
+            enableLegacyOverflowPointerHeuristicCompatibilityMode: enableLegacyOverflowPointerHeuristicCompatibilityMode,
+            catalogOwnsWAL: false
+        )
+    }
+
+    internal init(
+        fileURL: URL,
+        key: SymmetricKey,
+        enableWAL: Bool = true,
+        walMode: WALMode = .legacy,
+        enableLegacyOverflowPointerHeuristicCompatibilityMode: Bool = false,
+        catalogOwnsWAL: Bool
+    ) throws {
+        self.catalogOwnsWAL = catalogOwnsWAL
         self.fileURL = fileURL
         self.walEnabled = enableWAL
         self.walMode = walMode
@@ -395,6 +422,7 @@ public final class PageStore: @unchecked Sendable {
         guard let wal = wal else { return 0 }
         let entries = try wal.replay()
         for entry in entries {
+            if pagesEmptiedInWALOnly.contains(entry.pageIndex), entry.data.allSatisfy({ $0 == 0 }) { continue }
             guard entry.data.count == pageSize else {
                 throw RecoveryError.walReplayInvalidEntrySize(
                     entryIndex: 0,
@@ -459,8 +487,14 @@ public final class PageStore: @unchecked Sendable {
 
     private func _replayLegacyWAL() throws {
         guard let wal = self.wal else { return }
-        let entries = try wal.replay()
-        guard !entries.isEmpty else { return }
+        let commits = try wal.replayCommits()
+        let entries = commits.flatMap(\.pages)
+        guard !entries.isEmpty else {
+            // Nothing was committed. Drop a torn tail, or the next commit lands behind it and
+            // the replay after that sees damage in the middle of the log.
+            if wal.getStats().logFileSize > 0 { try wal.clear() }
+            return
+        }
 
         BlazeLogger.info("📜 Replaying \(entries.count) WAL entries from crash recovery (legacy)")
         for (entryIndex, entry) in entries.enumerated() {
@@ -526,6 +560,10 @@ public final class PageStore: @unchecked Sendable {
             throw RecoveryError.walReplayFsyncFailed(underlying: error)
         }
 
+        if catalogOwnsWAL {
+            recoveredCommits = commits.filter(\.logsDeletes).map(\.pages)
+            guard recoveredCommits.isEmpty else { return }
+        }
         try wal.clear()
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (legacy)")
     }
@@ -807,23 +845,59 @@ public final class PageStore: @unchecked Sendable {
     }
 
     public func deletePage(index: Int) throws {
+        try deletePages([index])
+    }
+
+    /// Empties a record's pages as one durable commit.
+    internal func deletePages(_ indexes: [Int]) throws {
+        guard !indexes.isEmpty else { return }
         #if DEBUG
         dispatchPrecondition(condition: .notOnQueue(queue))
         #endif
         try queue.sync(flags: .barrier) {
             try ensureOpenLocked()
-            // Invalidate cache on delete
-            pageCache.remove(index)
-            
-            let offset = off_t(index * pageSize)
-            BlazeLogger.trace("Deleting page at index \(index), zeroing bytes at offset \(offset)")
             let zeroed = Data(repeating: 0, count: pageSize)
-            // The WAL may hold an older image of this page. Checkpoint and replay would copy
-            // it back, so the deleted record would return. Record the zeroed page there too.
-            try _noteMainFilePageImageLocked(index: index, buffer: zeroed)
-            try atomicWrite(offset: offset, data: zeroed)
+            // The WAL may hold an older image of these pages. Checkpoint and replay would copy
+            // it back, so the deleted record would return. Record the zeroed pages there too.
+            if let wal, stagedPageImages.isEmpty {
+                // Commit before anything else changes, here or in the main file. A crash then
+                // leaves the whole record or none of it, and an error leaves the record in place.
+                do {
+                    for index in indexes { try wal.appendDeferred(pageIndex: index, data: zeroed) }
+                    try wal.commitPendingGroup()
+                    try wal.sync()
+                } catch {
+                    wal.abortPendingGroup()
+                    throw error
+                }
+                for index in indexes {
+                    pageCache.remove(index)
+                    uncheckpointedPlaintext.removeValue(forKey: index)
+                    uncheckpointedPageImages[index] = zeroed
+                    logicalPageCount = max(logicalPageCount, index + 1)
+                }
+            } else {
+                // Part of a write that is still open; its caller commits both.
+                for index in indexes { try _noteMainFilePageImageLocked(index: index, buffer: zeroed) }
+            }
+            for index in indexes {
+                try atomicWrite(offset: off_t(index * pageSize), data: zeroed)
+            }
             try fileHandle.compatSynchronize()
-            BlazeLogger.trace("Page \(index) deleted (zeroed)")
+            BlazeLogger.trace("Pages \(indexes) deleted (zeroed)")
+        }
+    }
+
+    /// Records in the WAL that these pages no longer hold a record, without changing what
+    /// readers see. The caller commits with `synchronize()`.
+    internal func emptyPagesOnRecovery(_ indexes: [Int]) throws {
+        try queue.sync(flags: .barrier) {
+            try ensureOpenLocked()
+            guard let wal else { return }
+            for index in indexes {
+                try wal.appendDeferred(pageIndex: index, data: Data(repeating: 0, count: pageSize))
+                pagesEmptiedInWALOnly.insert(index)
+            }
         }
     }
 
@@ -1340,6 +1414,8 @@ public final class PageStore: @unchecked Sendable {
             case .legacy:
                 guard let wal = wal else { return }
                 try wal.clear()
+                pagesEmptiedInWALOnly.removeAll()
+                recoveredCommits.removeAll()
                 try _reappendStagedWALPagesLocked()
             case .unified:
                 guard let dm = durabilityManager else { return }
@@ -1368,8 +1444,16 @@ public final class PageStore: @unchecked Sendable {
     #endif
 
     public func close() {
+        close(keepingWAL: false)
+    }
+
+    /// - Parameter keepingWAL: True when the catalog could not be saved. The WAL is then the only
+    ///   record of the latest changes, and the next open replays it.
+    internal func close(keepingWAL: Bool) {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
+            // An open that failed before it saved the recovered catalog ends here too.
+            let keepingWAL = keepingWAL || !recoveredCommits.isEmpty
 
             switch walMode {
             case .legacy:
@@ -1386,7 +1470,9 @@ public final class PageStore: @unchecked Sendable {
                         BlazeLogger.error("📜 Close fsync failed; preserving WAL: \(RecoveryError.closeFsyncFailed(underlying: error).localizedDescription)")
                     }
 
-                    if mainSyncSucceeded {
+                    if keepingWAL {
+                        BlazeLogger.warn("📜 WAL preserved because the catalog was not saved")
+                    } else if mainSyncSucceeded {
                         do {
                             try wal.clear()
                         } catch {

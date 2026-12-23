@@ -30,6 +30,8 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 - `GROUP BY` no longer merges different values: a missing field, `.null` and `"null"`; `5` and `"5"`; two arrays, two dictionaries or two vectors of one length; dates within one second; or `("a+b", "c")` and `("a", "b+c")` over two fields. Only groups that would share a key get a new, tagged one, such as `string:5` for `"5"` next to an int `5`; every other key stays as it was. See [Group Keys](Docs/GettingStarted/QUERY_PERFORMANCE.md#group-keys).
+- With MVCC enabled (experimental), every acknowledged write is kept after a crash. The last writes since the catalog was saved used to be lost.
+- `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
 
 ## [2.8.2] - 2026-08-31
 
