@@ -14,16 +14,28 @@ import Darwin
 import Glibc
 #endif
 
-private final class BlazeDBCBox {
+final class BlazeDBCBox {
     let client: BlazeDBClient
+    let callsInProgress = DispatchGroup()
     init(client: BlazeDBClient) {
         self.client = client
     }
 }
 
-private func box(from db: OpaquePointer?) -> BlazeDBCBox? {
-    guard let db else { return nil }
-    return Unmanaged<BlazeDBCBox>.fromOpaque(UnsafeRawPointer(db)).takeUnretainedValue()
+// Open handles by value. The lock is never held during a call into the engine.
+private let registryLock = NSLock()
+nonisolated(unsafe) private var openBoxes: [UInt: BlazeDBCBox] = [:]  // guarded by registryLock
+// Not 1: a runtime that scans pointers, such as Go's, aborts on a pointer value below 4096.
+nonisolated(unsafe) private var nextHandleValue: UInt = 0x10000  // guarded by registryLock
+
+/// The box behind an open handle, or nil if the handle is NULL, closed or was never issued.
+/// The caller must leave the box's `callsInProgress` when its call ends: close waits for it.
+func beginCall(on db: OpaquePointer?) -> BlazeDBCBox? {
+    registryLock.lock()
+    defer { registryLock.unlock() }
+    guard let box = openBoxes[UInt(bitPattern: db)] else { return nil }
+    box.callsInProgress.enter()
+    return box
 }
 
 private func mapError(_ error: Error) -> Int32 {
@@ -65,8 +77,12 @@ public func blazedb_open(
     do {
         let url = URL(fileURLWithPath: pathStr)
         let client = try BlazeDBClient.open(at: url, password: pass)
-        let handle = BlazeDBCBox(client: client)
-        return OpaquePointer(Unmanaged.passRetained(handle).toOpaque())
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        let handleValue = nextHandleValue
+        nextHandleValue += 1
+        openBoxes[handleValue] = BlazeDBCBox(client: client)
+        return OpaquePointer(bitPattern: handleValue)
     } catch {
         return nil
     }
@@ -74,8 +90,12 @@ public func blazedb_open(
 
 @_cdecl("blazedb_close")
 public func blazedb_close(_ db: OpaquePointer?) {
-    guard let db else { return }
-    let box = Unmanaged<BlazeDBCBox>.fromOpaque(UnsafeRawPointer(db)).takeRetainedValue()
+    registryLock.lock()
+    let removedBox = openBoxes.removeValue(forKey: UInt(bitPattern: db))
+    registryLock.unlock()
+    guard let box = removedBox else { return }
+    // No call can enter once the entry is gone, so this covers every call in progress.
+    box.callsInProgress.wait()
     try? box.client.close()
 }
 
@@ -86,7 +106,8 @@ public func blazedb_put(
     _ data: UnsafeRawPointer?,
     _ length: Int
 ) -> Int32 {
-    guard let box = box(from: db) else { return 4 }
+    guard let box = beginCall(on: db) else { return 4 }
+    defer { box.callsInProgress.leave() }
     guard let keyStr = cString(key), !keyStr.isEmpty else { return 4 }
     guard length >= 0 else { return 4 }
     let bytes: Data
@@ -116,10 +137,11 @@ public func blazedb_get(
         outLength?.pointee = 0
     }
 
-    guard let box = box(from: db) else {
+    guard let box = beginCall(on: db) else {
         clearOut()
         return 4
     }
+    defer { box.callsInProgress.leave() }
     guard let keyStr = cString(key), !keyStr.isEmpty else {
         clearOut()
         return 4
@@ -165,7 +187,8 @@ public func blazedb_delete(
     _ db: OpaquePointer?,
     _ key: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let box = box(from: db) else { return 4 }
+    guard let box = beginCall(on: db) else { return 4 }
+    defer { box.callsInProgress.leave() }
     guard let keyStr = cString(key), !keyStr.isEmpty else { return 4 }
     do {
         try box.client.delete(key: keyStr)

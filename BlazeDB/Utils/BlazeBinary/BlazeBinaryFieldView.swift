@@ -142,8 +142,7 @@ public struct BlazeBinaryFieldView {
                 for i in 0..<4 {
                     bits = (bits << 8) | UInt32(floatBytes[i])
                 }
-                // Convert Float to Double
-                vectorValues.append(Double(Float(bitPattern: bits)))
+                vectorValues.append(VectorComponent.decode(bits))
                 offset += 4
             }
             return .vector(vectorValues)
