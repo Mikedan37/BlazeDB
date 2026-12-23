@@ -47,12 +47,10 @@ final class KnownIssueReproTests: XCTestCase {
     // Docs/Guarantees/SAFETY_MODEL.md:150-153 "Refuses ... Provides clear error message".
 
     func testFetchByID_CatalogAliasesAnotherRecord_NeverReturnsForeignRecord() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: fetch(id: A) returns and caches record B when the catalog maps A to B's page") }
         try assertAliasedFetchIsRejected(enableMVCC: false)
     }
 
     func testFetchByIDUnderMVCC_CatalogAliasesAnotherRecord_NeverReturnsForeignRecord() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: MVCC fetch(id: A) returns record B when the catalog maps A to B's page") }
         try assertAliasedFetchIsRejected(enableMVCC: true)
     }
 
