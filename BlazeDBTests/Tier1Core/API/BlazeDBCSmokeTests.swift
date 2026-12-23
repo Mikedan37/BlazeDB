@@ -348,14 +348,13 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
                     XCTAssertEqual(callOnce(), 0, "the handle is still open")
                     started.leave()
 
-                    // The cap only ends the test if close never takes effect.
-                    for _ in 0..<100_000 {
-                        let code = callOnce()
-                        if code != 0 {
-                            XCTAssertEqual(code, 4, "only a closed handle may fail a call")
-                            break
-                        }
+                    // Reached only if close never rejects new calls; it would wait for these workers forever.
+                    let deadline = Date(timeIntervalSinceNow: 20)
+                    var code: Int32 = 0
+                    while code == 0, Date() < deadline {
+                        code = callOnce()
                     }
+                    XCTAssertEqual(code, 4, "close must reject new calls, and nothing else may fail a call")
                 }
             }
 
