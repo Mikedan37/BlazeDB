@@ -47,7 +47,66 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
         XCTAssertEqual(try db.fetchAll().count, 4)
     }
 
+    /// #615: the second open took the running transaction for an interrupted one and undid it.
+    func testSecondOpenDuringATransactionFailsAndChangesNothing() throws {
+        let db = try open()
+        let old = try db.insert(record(1))
+        try db.beginTransaction()
+        let inside = try db.insert(record(2, size: 9_000))
+        XCTAssertThrowsError(try open()) { error in
+            guard case BlazeDBError.concurrentProcessAccessNotSupported = error else { return XCTFail("\(error)") }
+        }
+        try db.commitTransaction()
+        try db.close()
+        let reopened = try open()
+        defer { try? reopened.close() }
+        XCTAssertEqual(Set(try reopened.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), [old, inside])
+    }
+
     #if DEBUG
+    func testSecondOpenDuringVacuumFailsAndChangesNothing() throws {
+        let db = try open()
+        let ids = Set(try (0..<20).map { try db.insert(record($0)) })
+        var opened: Error?
+        db.vacuumSwapHookForTests = { do { try self.open().close() } catch { opened = error } }
+        try db.vacuum()
+        guard case BlazeDBError.concurrentProcessAccessNotSupported? = opened else { return XCTFail("\(String(describing: opened))") }
+        XCTAssertEqual(Set(try db.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), ids)
+        try db.close()
+        let reopened = try open()
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.fetchAll().count, ids.count)
+    }
+
+    /// #277: the commit is durable and reported, but its backup could not be removed.
+    func testCommittedTransactionSurvivesALeftoverBackup() throws {
+        defer { unsetenv("BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE") }
+        var db = try open()
+        let old = try db.insert(record(1))
+        try db.beginTransaction()
+        let inside = try db.insert(record(2, size: 9_000))
+        try db.delete(id: old)
+        setenv("BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE", "1", 1)
+        try db.commitTransaction()
+        let after = try db.insert(record(3))
+        unsetenv("BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE")
+        try db.beginTransaction()
+        try db.rollbackTransaction()
+        setenv("BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE", "1", 1)
+        try db.beginTransaction()
+        let last = try db.insert(record(4))
+        try db.commitTransaction()
+        unsetenv("BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE")
+        try db.close()
+
+        for _ in 0..<2 {
+            db = try open()
+            XCTAssertEqual(Set(try db.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), [inside, after, last])
+            try db.close()
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).filter { $0.contains("txn_in_progress") }, [])
+    }
+
     /// The process dies inside a transaction that deleted, replaced and added records.
     func testCrashInsideTransactionRestoresEveryRecordFromBeforeIt() throws {
         let db = try open()

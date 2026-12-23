@@ -317,11 +317,28 @@ extension BlazeDBClient {
 extension PageStore {
     /// Runs `body` while holding the database's file lock, without changing any file.
     static func withExclusiveAccess(to fileURL: URL, _ body: () throws -> Void) throws {
-        let handle = try FileHandle(forReadingFrom: fileURL)
-        defer { handle.compatClose() }
-        guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            throw BlazeDBError.concurrentProcessAccessNotSupported(operation: "recover database", path: fileURL)
+        let lock = try exclusiveLock(on: fileURL, operation: "recover database")
+        defer { lock.compatClose() }
+        try body()
+    }
+
+    /// The same for the ones of `fileURLs` that exist.
+    static func withExclusiveAccess(to fileURLs: [URL], operation: String, _ body: () throws -> Void) throws {
+        var locks: [FileHandle] = []
+        defer { locks.forEach { $0.compatClose() } }
+        for url in fileURLs where FileManager.default.fileExists(atPath: url.path) {
+            locks.append(try exclusiveLock(on: url, operation: operation))
         }
         try body()
+    }
+
+    /// Closing the handle releases the lock.
+    static func exclusiveLock(on fileURL: URL, operation: String) throws -> FileHandle {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
+            handle.compatClose()
+            throw BlazeDBError.concurrentProcessAccessNotSupported(operation: operation, path: fileURL)
+        }
+        return handle
     }
 }

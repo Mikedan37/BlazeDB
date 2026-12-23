@@ -47,6 +47,8 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
 - `fetch`, `fetchAll`, `update` and `delete` that overlap `vacuum()` wait for the compacted file. They could use the old catalog on the new file, and return too few records or report corruption in a healthy database. A query built before `vacuum()` and run after it throws; build it again.
 - `vacuum()` puts the database back when it cannot rename the old files. The client stayed unusable, and the next open could find no data file.
+- Opening a database that is already open, while the first client is in a transaction or in `vacuum()`, now throws like at any other time. It used to restore the backup over the files in use, and the transaction was lost although its commit reported success ([#615](https://github.com/Mikedan37/BlazeDB/issues/615)).
+- A committed transaction is no longer undone by the next open when its backup could not be removed ([#277](https://github.com/Mikedan37/BlazeDB/issues/277)). Every write made after it was lost too.
 - `beginTransaction()` that throws no longer leaves a backup behind that the next open would restore, dropping every write made since.
 - `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
 

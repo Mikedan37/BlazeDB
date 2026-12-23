@@ -302,6 +302,21 @@ extension BlazeDBClient {
             // Release the live file handles before swapping files in place.
             collection.store.close()
             collection.releaseAfterDirectStoreClose()
+
+            // The store's lock is gone, and the intent log would tell another open to undo this
+            // vacuum. Keep the old file locked, under either name, until the new one is open.
+            var swapLock: FileHandle?
+            func releaseSwapLock() {
+                swapLock?.compatClose()
+                swapLock = nil
+            }
+            defer { releaseSwapLock() }
+            do {
+                swapLock = try PageStore.exclusiveLock(on: originalDataURL, operation: "VACUUM")
+            } catch {
+                try reopen()
+                throw error
+            }
             
             // ATOMIC: Rename old → backup (if crash here, old file still exists)
             do {
@@ -316,6 +331,7 @@ extension BlazeDBClient {
                     throw error
                 }
             } catch {
+                releaseSwapLock()
                 try reopen()
                 throw BlazeDBError.transactionFailed("VACUUM could not back up the database files", underlyingError: error)
             }
@@ -331,6 +347,9 @@ extension BlazeDBClient {
                     throw BlazeDBError.transactionFailed("Simulated VACUUM rename failure")
                 }
 
+                #if DEBUG
+                vacuumSwapHookForTests?()
+                #endif
                 try FileManager.default.moveItem(at: tempURL, to: originalDataURL)
                 try FileManager.default.moveItem(at: tempMetaURL, to: originalMetaURL)
                 
@@ -376,6 +395,7 @@ extension BlazeDBClient {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(rollback temp meta)")
 
                 // store.close() ran above; reopen restored files so callers can keep using the DB.
+                releaseSwapLock()
                 try reopen()
                 
                 throw BlazeDBError.transactionFailed(

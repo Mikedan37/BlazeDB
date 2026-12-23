@@ -18,17 +18,25 @@ extension BlazeDBClient {
     ///
     /// Must run during init prior to PageStore/DynamicCollection creation so restored
     /// backup files are what get opened — not a stale handle to pre-recovery data.
+    static func vacuumIntentURL(for fileURL: URL) -> URL {
+        fileURL.deletingPathExtension().appendingPathExtension("vacuum_in_progress")
+    }
+
+    static func vacuumBackupURL(for fileURL: URL) -> URL {
+        fileURL.deletingPathExtension().appendingPathExtension("vacuum_backup.blazedb")
+    }
+
     internal static func recoverFromVacuumCrashIfNeeded(fileURL: URL, metaURL: URL) throws {
         let baseURL = fileURL.deletingPathExtension()
         
-        let vacuumLogURL = baseURL.appendingPathExtension("vacuum_in_progress")
+        let vacuumLogURL = vacuumIntentURL(for: fileURL)
         guard FileManager.default.fileExists(atPath: vacuumLogURL.path) else {
             return
         }
         
         BlazeLogger.warn("Detected incomplete VACUUM operation, recovering...")
         
-        let dataBackupURL = baseURL.appendingPathExtension("vacuum_backup.blazedb")
+        let dataBackupURL = vacuumBackupURL(for: fileURL)
         let metaBackupURL = baseURL.appendingPathExtension("vacuum_backup.meta")
         
         let fm = FileManager.default
