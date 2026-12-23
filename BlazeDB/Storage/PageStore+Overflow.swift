@@ -103,7 +103,7 @@ struct OverflowPageHeader {
 
 /// Explicit overflow reference trailer embedded in main-page plaintext.
 /// This replaces heuristic overflow detection for new writes.
-private struct OverflowReferenceV2 {
+struct OverflowReferenceV2 {
     static let magic: UInt32 = 0x4F565232 // "OVR2"
     static let version: UInt8 = 0x01
     static let committedFlag: UInt8 = 0x01

@@ -615,7 +615,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             
             BlazeLogger.debug("Creating PageStore...")
             let store = try OpenProfileCollector.measure("open.page_store_init") {
-                try PageStore(fileURL: fileURL, key: key)
+                try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
             BlazeLogger.debug("PageStore created")
             

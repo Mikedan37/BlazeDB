@@ -281,6 +281,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// is mid-log corruption: throw `WALError.midLogCorruption` so the caller does
     /// not apply a prefix and then `clear()` the unread tail.
     func replay() throws -> [(pageIndex: Int, data: Data)] {
+        try replayGroups().flatMap { $0 }
+    }
+
+    /// The same records, one element per commit, in commit order.
+    func replayGroups() throws -> [[(pageIndex: Int, data: Data)]] {
         guard fd >= 0 else { return [] }
 
         var st = stat()
@@ -294,7 +299,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
             let raw: Data
         }
 
-        var committed: [(pageIndex: Int, data: Data)] = []
+        var committed: [[(pageIndex: Int, data: Data)]] = []
         var pending: [PendingPage] = []
         var offset = 0
 
@@ -334,7 +339,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
                     try stopOrThrowMidLog(fileSize: fileSize, after: nextOffset, reason: "commit chain CRC mismatch at offset \(offset)")
                     break
                 }
-                committed.append(contentsOf: group.map { (pageIndex: $0.pageIndex, data: $0.data) })
+                committed.append(group.map { (pageIndex: $0.pageIndex, data: $0.data) })
                 pending.removeAll()
                 offset = nextOffset
                 continue
@@ -375,7 +380,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         }
 
         if !committed.isEmpty {
-            BlazeLogger.info("WAL replay: recovered \(committed.count) committed page records")
+            BlazeLogger.info("WAL replay: recovered \(committed.count) commits")
         }
         return committed
     }

@@ -162,8 +162,8 @@ extension BlazeDBClient {
             // stays empty until checkpoint (see WALCommitBoundaryTests).
             // We're already inside queue.sync(.barrier), so call store/layout directly.
             try collection.store.synchronize()
-            try collection.store.checkpoint()
             try collection.saveLayout()
+            try collection.store.checkpoint()
 
             // CRASH SAFETY: Write VACUUM intent log
             let vacuumLogURL = collection.store.fileURL

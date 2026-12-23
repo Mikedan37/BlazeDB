@@ -301,7 +301,7 @@ public final class DynamicCollection {
                 // SECURITY: Load layout with HMAC signature verification
                 // If password is provided, try alternative KDF methods if signature verification fails
                 BlazeLogger.debug("Attempting to load secure layout with signature verification...")
-                let layout = try OpenProfileCollector.measure("collection.layout_load_secure") {
+                var layout = try OpenProfileCollector.measure("collection.layout_load_secure") {
                     try StorageLayout.loadSecure(
                         from: metaURL,
                         signingKey: encryptionKey,
@@ -311,6 +311,10 @@ public final class DynamicCollection {
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
                 layoutSignatureVerified = true
+                let recovered = !store.recoveredCommits.isEmpty
+                if recovered {
+                    layout = try store.bringUpToDate(layout)
+                }
                 applyLayoutFromStorage(layout)
                 
                 // Debug: Log loaded indexes
@@ -464,6 +468,15 @@ public final class DynamicCollection {
                 }
                 }
                 // --- End: Conditional rebuild ---
+                if recovered {
+                    if !cachedSearchIndexedFields.isEmpty {
+                        let search = InvertedIndex()
+                        search.indexRecords(try _fetchAllNoSync(), fields: cachedSearchIndexedFields)
+                        cachedSearchIndex = search
+                    }
+                    try saveLayout()
+                    try store.checkpoint()
+                }
             } catch {
                 BlazeLogger.error("Failed to load layout from disk: \(error.localizedDescription) (type: \(type(of: error)), domain: \((error as NSError).domain), code: \((error as NSError).code))")
                 BlazeLogger.error("Meta file path: \(metaURL.path), exists: \(FileManager.default.fileExists(atPath: metaURL.path))")
@@ -1598,9 +1611,8 @@ public final class DynamicCollection {
                 // Since we're already in DynamicCollection's queue.sync, we use regular sync
                 // to allow concurrent reads. Barrier would block everything unnecessarily.
                 // Use public deletePage API (works on both Apple and Linux)
-                // Note: try? is used intentionally to suppress errors - deletion continues on failure
+                try store.deletePages(pageIndices)
                 for pageIndex in pageIndices {
-                    try? store.deletePage(index: pageIndex)
                     markPageForReuse(pageIndex: pageIndex, layout: &layout)
                 }
                 
@@ -1692,6 +1704,8 @@ public final class DynamicCollection {
                     
                     let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
                     try tx.delete(recordID: id)
+                    // Without this, recovery finds the record in the WAL and brings it back.
+                    try store.emptyPagesOnRecovery(pageIndices ?? [])
                     try tx.commit()
                     // From here the delete owns every page of every version of this record
                     // (freed below). Dropping the versions keeps version GC from freeing them
@@ -1901,18 +1915,18 @@ public final class DynamicCollection {
                     BlazeLogger.error("💾 [PERSIST] \(reason)")
                     throw BlazeDBError.permissionDenied(operation: "persist", path: nil)
                 }
-                // Flush WAL commits, then checkpoint so the main .blazedb reflects durable pages.
                 try store.synchronize()
-                try store.checkpoint()
-                
+
                 // Clear fetchAll cache to ensure fresh reads after persist
                 #if !BLAZEDB_LINUX_CORE
                 clearFetchAllCache()
                 #endif
                 
-                // Then save the metadata
+                // Save the catalog before the checkpoint clears the WAL. Until then the WAL is
+                // what recovery uses to find changes the catalog does not list yet.
                 try saveLayout()
                 unsavedChanges = 0
+                try store.checkpoint()
             }
         }
 
@@ -1929,7 +1943,7 @@ public final class DynamicCollection {
                     } catch { flushError = error }  // release first, surface after
                 }
 
-                store.close()
+                store.close(keepingWAL: flushError != nil)
                 RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
                 password = nil
                 closed = true
@@ -2328,14 +2342,11 @@ public final class DynamicCollection {
                 // Clean up old overflow pages ONLY AFTER the new record is safely written.
                 // Skip the first page index because it has already been overwritten with the new record data.
                 if oldPageIndices.count > 1 {
-                    let overflowPagesToDelete = Set(oldPageIndices.dropFirst())
-                    for pageIdx in overflowPagesToDelete {
-                        do {
-                            try store.deletePage(index: pageIdx)
-                        } catch {
-                            // Log warning but don't fail the update - overflow pages can be cleaned up later
-                            BlazeLogger.warn("⚠️ Failed to delete overflow page \(pageIdx) during update: \(error). Page will be cleaned up by GC.")
-                        }
+                    do {
+                        try store.deletePages(Array(Set(oldPageIndices.dropFirst())))
+                    } catch {
+                        // The update itself is durable. These pages stay unused until VACUUM.
+                        BlazeLogger.warn("⚠️ Failed to delete old overflow pages during update: \(error)")
                     }
                 }
                 

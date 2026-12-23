@@ -710,10 +710,7 @@ extension DynamicCollection {
             // OPTIMIZATION: Batch delete all pages in a single sync block
             do {
                 if !pagesToDelete.isEmpty {
-                    // Use public deletePage API instead of accessing private properties
-                    for pageIndex in pagesToDelete {
-                        try? PageStore.deletePage(store)(index: pageIndex)
-                    }
+                    try store.deletePages(pagesToDelete)
                 }
                 
                 // CRITICAL: Synchronize before updating indexMap to ensure deletion is persisted
