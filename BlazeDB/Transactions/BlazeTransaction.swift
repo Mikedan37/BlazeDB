@@ -144,7 +144,7 @@ public final class BlazeTransaction {
             ])
         }
 
-        let stagedPages = context.commitUnified().sorted { $0.key < $1.key }
+        let stagedPages = context.pagesForUnifiedCommit().sorted { $0.key < $1.key }
 
         // Phase 1: Encrypt all pages and append to WAL
         var encryptedBuffers: [(index: Int, buffer: Data)] = []
@@ -182,6 +182,7 @@ public final class BlazeTransaction {
 
         // Phase 4: fsync main file
         try store.fileHandle.compatSynchronize()
+        context.finishUnifiedCommit()
     }
 
     /// Legacy commit: delegate to TransactionContext → TransactionLog → PageStore.

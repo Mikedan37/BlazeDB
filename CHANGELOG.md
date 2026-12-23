@@ -19,8 +19,12 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - **Typed reads return only rows of their own type.** `fetchAll(T.self)`, `fetch(T.self, id:)` and `query(T.self)` used to return rows of any other type whose fields happened to match, and saving such a value replaced the original row. Every row stores the name of its Swift type, so **if you renamed a `BlazeStorable` type, list the old name**: `static let previousTypeNames = ["OldName"]`. Without it those rows stay stored but are not returned, and a warning is logged. Rows without a stored type are read as before.
 - Graph queries without date binning return X as the grouped value (`Int`, `Double`, `Bool`, `Date`, `UUID` or `String`), sorted by its own type. X used to be text, so a number, bool, date or UUID X no longer casts to `String`.
 
+- **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, up to 100 of the latest changes can be missing there; open it once with this version first.
+- The write-ahead log is emptied once it passes 4 MB.
+
 ### Added
 
+- `BlazeDBClient.readAll()` returns the readable records together with the id and reason of each record that could not be read. `readAll().requireComplete()` returns every record or throws. `fetchAll()` still returns the readable records, and now logs an error that names the others.
 - `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
 
 ### Fixed
@@ -28,9 +32,20 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `.vector` values read back from disk are the numbers that were stored, to about 6 significant digits. They used to come back as unrelated numbers. Vectors stored by earlier versions are read correctly too ([#602](https://github.com/Mikedan37/BlazeDB/issues/602)).
 - `updateMany(ids:set:)` no longer drops every field it does not set; it now goes through `updateFields`.
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
+- With MVCC on, acknowledged writes no longer disappear when the process dies before the next catalog save.
+- Inserting records no longer drops the schema version, triggers, ordering, index definitions and search settings from the catalog, and `vacuum()` keeps indexes and search.
+- A write that threw, such as `insertMany` with an existing id, no longer takes effect after a crash.
+- `rollbackToSavepoint` no longer loses records that were deleted or updated after the savepoint.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 - `GROUP BY` no longer merges different values: a missing field, `.null` and `"null"`; `5` and `"5"`; two arrays, two dictionaries or two vectors of one length; dates within one second; or `("a+b", "c")` and `("a", "b+c")` over two fields. Only groups that would share a key get a new, tagged one, such as `string:5` for `"5"` next to an int `5`; every other key stays as it was. See [Group Keys](Docs/GettingStarted/QUERY_PERFORMANCE.md#group-keys).
+- In the opt-in unified WAL mode of `PageStore`, a commit, abort or checkpoint whose `fsync` fails now throws, and recovery does not bring that commit back ([#459](https://github.com/Mikedan37/BlazeDB/issues/459)). `BlazeDBClient` does not use this mode.
+- `insertMany` is one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
+- `fetchAll`, `fetchBatch` and `fetch(id:)` throw `BlazeDBError.permissionDenied` when the file cannot be read right now, for example on a locked iPhone. They could return an empty result or "not found", and large records stayed "not found" after the device was unlocked.
+- `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
+- A read that overlaps `vacuum()` waits for the compacted file. It could use the old catalog on the new file, and return too few records or report corruption in a healthy database.
+- `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
 
 ## [2.8.2] - 2026-08-31
 

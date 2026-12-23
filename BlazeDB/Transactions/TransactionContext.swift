@@ -70,10 +70,13 @@ final class TransactionContext {
 
     /// Unified commit: returns staged pages for the caller (BlazeTransaction) to
     /// handle WAL-then-pwrite ordering. Does NOT write to disk.
-    func commitUnified() -> [Int: Data] {
-        let pages = stagedPages
+    func pagesForUnifiedCommit() -> [Int: Data] {
+        stagedPages
+    }
+
+    /// Only after the commit is done: a commit that threw can be tried again.
+    func finishUnifiedCommit() {
         stagedPages.removeAll()
-        return pages
     }
 
     /// Legacy rollback: restores baseline pages.

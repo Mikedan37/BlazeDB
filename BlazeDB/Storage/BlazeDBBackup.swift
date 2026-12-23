@@ -87,11 +87,11 @@ extension BlazeDBClient {
         BlazeLogger.info("Starting backup to \(url.path)")
         let startTime = Date()
         
-        // Ensure all pending changes are persisted before backup.
-        // Commit lives in the WAL until checkpoint, and this copy does not include
-        // the WAL, so the main file has to contain those pages first.
+        // The copy does not include the WAL, so the main file and the catalog have to be complete
+        // and stay as they are until they are copied. persist() also checkpoints.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try persist()
-        try collection.store.checkpoint()
         
         // Count records for stats
         let recordCount = try count()

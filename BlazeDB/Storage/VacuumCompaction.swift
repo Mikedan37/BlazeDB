@@ -162,8 +162,8 @@ extension BlazeDBClient {
             // stays empty until checkpoint (see WALCommitBoundaryTests).
             // We're already inside queue.sync(.barrier), so call store/layout directly.
             try collection.store.synchronize()
-            try collection.store.checkpoint()
             try collection.saveLayout()
+            try collection.store.checkpoint()
 
             // Remove leftovers before the intent log exists. Recovery acts on these files only
             // when it finds the log, and must never see a backup from an earlier run.
@@ -189,31 +189,16 @@ extension BlazeDBClient {
             // Get current file size
             let oldSize = try collection.store.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             
-            // Fetch all active records without re-entering collection.queue sync.
-            // We are already executing inside collection.queue.sync(flags: .barrier).
-            // Calling collection.fetchAll() here can trigger nested queue.sync and
-            // crash with "dispatch_sync called on queue already owned by current thread".
-            let activeRecords: [BlazeDataRecord]
-            if collection.mvccEnabled {
-                let tx = MVCCTransaction(versionManager: collection.versionManager, pageStore: collection.store)
-                let mvccRecords = try tx.readAll()
-                if mvccRecords.isEmpty && !collection.indexMap.isEmpty {
-                    BlazeLogger.warn("⚠️ VACUUM: MVCC returned 0 records while indexMap has \(collection.indexMap.count) entries; falling back to no-sync legacy fetch.")
-                    activeRecords = try collection._fetchAllNoSync()
-                } else {
-                    activeRecords = mvccRecords
-                }
-            } else {
-                activeRecords = try collection._fetchAllNoSync()
-            }
-            BlazeLogger.info("   📊 Found \(activeRecords.count) active records")
             // The compacted file replaces this one, so a record that cannot be read now would be gone.
+            // We are on collection.queue already, so this must not enter it again.
+            let activeRecords = try (collection.mvccReport() ?? collection._readAllNoSync()).requireComplete()
             guard activeRecords.count >= collection.indexMap.count else {
                 throw BlazeDBError.corruptedData(
                     location: collection.store.fileURL.path,
                     reason: "VACUUM stopped: \(collection.indexMap.count - activeRecords.count) records cannot be read and would be lost"
                 )
             }
+            BlazeLogger.info("   📊 Found \(activeRecords.count) active records")
             
             // Create temporary database
             let tempURL = collection.store.fileURL
@@ -260,6 +245,17 @@ extension BlazeDBClient {
                 try tempCollection.updateMeta(sourceMetadata)
             }
 
+            // insert() only fills indexes that exist, and the new collection has none yet.
+            for fields in collection.secondaryIndexDefinitions.values where !fields.isEmpty {
+                try tempCollection.createIndex(on: fields)
+            }
+            tempCollection.fieldTypes = collection.fieldTypes
+            if !collection.cachedSearchIndexedFields.isEmpty {
+                #if !BLAZEDB_LINUX_CORE
+                try tempCollection.enableSearch(on: collection.cachedSearchIndexedFields)
+                #endif
+            }
+
             // Persist and FSYNC the new database (CRASH SAFETY!)
             try tempCollection.persist()
             try tempCollection.close()
@@ -284,7 +280,24 @@ extension BlazeDBClient {
             let originalKey = collection.encryptionKey
             let originalPassword = collection.password
             let originalSalt = collection.kdfSalt
+            func reopen() throws {
+                let reopened = try DynamicCollection(
+                    store: PageStore(fileURL: originalDataURL, key: originalKey),
+                    metaURL: originalMetaURL,
+                    project: originalProject,
+                    encryptionKey: originalKey,
+                    password: originalPassword,
+                    kdfSalt: originalSalt
+                )
+                reopened.mvccEnabled = collection.mvccEnabled
+                reopened.rebuildMVCCFromIndexMapIfNeeded()
+                self.collection = reopened
+            }
             
+            // We own the queue, so no thread that holds it can be waiting for this lock.
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
+
             // Release the live file handles before swapping files in place.
             collection.store.close()
             collection.releaseAfterDirectStoreClose()
@@ -309,15 +322,7 @@ extension BlazeDBClient {
                 
                 BlazeLogger.info("   ✅ New files activated")
 
-                let reloadedStore = try PageStore(fileURL: originalDataURL, key: originalKey)
-                self.collection = try DynamicCollection(
-                    store: reloadedStore,
-                    metaURL: originalMetaURL,
-                    project: originalProject,
-                    encryptionKey: originalKey,
-                    password: originalPassword,
-                    kdfSalt: originalSalt
-                )
+                try reopen()
                 
                 // Step 3: Success! Create success marker
                 let successMarkerURL = originalDataURL
@@ -357,15 +362,7 @@ extension BlazeDBClient {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(rollback temp meta)")
 
                 // store.close() ran above; reopen restored files so callers can keep using the DB.
-                let reloadedStore = try PageStore(fileURL: originalDataURL, key: originalKey)
-                self.collection = try DynamicCollection(
-                    store: reloadedStore,
-                    metaURL: originalMetaURL,
-                    project: originalProject,
-                    encryptionKey: originalKey,
-                    password: originalPassword,
-                    kdfSalt: originalSalt
-                )
+                try reopen()
                 
                 throw BlazeDBError.transactionFailed(
                     "VACUUM rollback: \(error.localizedDescription)",

@@ -1,8 +1,3 @@
-// Known-issue reproductions. Each test behind a `guard ... BLAZEDB_RUN_KNOWN_ISSUES` line asserts
-// the intended behavior, fails on origin/main, and is skipped unless BLAZEDB_RUN_KNOWN_ISSUES=1,
-// so the suite stays green until the fix lands. The PR that fixes an issue deletes that guard line,
-// and the test then gates every run. Tests without the guard are controls and always run.
-
 import Foundation
 import XCTest
 @testable import BlazeDBCore
@@ -11,8 +6,7 @@ import XCTest
 ///
 /// Contract: the default path saves the catalog on every insert "to preserve crash-prefix durability"
 /// (DynamicCollection.swift:1176-1181); Docs/Architecture/ARCHITECTURE_DETAILED.md:1022,1034
-/// ("Committed data is fsync'd before acknowledgment"). Docs/Guarantees/SAFETY_MODEL.md:31 still says
-/// in-flight writes may be lost before persist(); the MVCC fix must update that line.
+/// ("Committed data is fsync'd before acknowledgment"). See also CrashRecoveryModelTests.
 final class MVCCCrashDurabilityReproTests: XCTestCase {
     private let password = "MVCCCrashRepro-2026!"
     private var tempDir: URL!
@@ -33,7 +27,6 @@ final class MVCCCrashDurabilityReproTests: XCTestCase {
     }
 
     func testMVCCInsert_CrashBeforePersist_AcknowledgedInsertsSurviveReopen() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: MVCC saves the catalog every 100 changes, so acknowledged inserts vanish after a crash") }
         try assertAcknowledgedInsertsSurviveCrash(mvcc: true)
     }
 

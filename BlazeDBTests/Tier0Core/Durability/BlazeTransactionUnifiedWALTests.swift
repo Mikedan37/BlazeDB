@@ -25,6 +25,53 @@ final class BlazeTransactionUnifiedWALTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempDir)
     }
 
+    #if DEBUG
+    // MARK: - Failed fsync (#459)
+
+    func testFailedCommitSyncIsReportedAndNotRecovered() throws {
+        defer { DurabilityManager._setSyncFailureForTests(false) }
+        let dbURL = tempDir.appendingPathComponent("test.db")
+        let walURL = dbURL.deletingPathExtension().appendingPathExtension("wal")
+        let store = try PageStore(fileURL: dbURL, key: testKey, walMode: .unified)
+        try store.writePage(index: 0, plaintext: Data(repeating: 0x11, count: 100))
+
+        let tx = BlazeTransaction(store: store)
+        try tx.write(pageID: 0, data: Data(repeating: 0xAA, count: 100))
+        DurabilityManager._setSyncFailureForTests(true)
+        XCTAssertThrowsError(try tx.commit())
+        XCTAssertEqual(tx.debugState, .open)
+        XCTAssertEqual(try store.readPage(index: 0), Data(repeating: 0x11, count: 100))
+        DurabilityManager._setSyncFailureForTests(false)
+
+        // What a crash right now would leave behind.
+        let copy = tempDir.appendingPathComponent("copy.db")
+        try FileManager.default.copyItem(at: dbURL, to: copy)
+        try FileManager.default.copyItem(at: walURL, to: copy.deletingPathExtension().appendingPathExtension("wal"))
+        let recovered = try PageStore(fileURL: copy, key: testKey, walMode: .unified)
+        XCTAssertEqual(try recovered.readPage(index: 0), Data(repeating: 0x11, count: 100), "a commit reported as failed came back")
+        recovered.close()
+
+        try tx.commit()
+        XCTAssertEqual(try store.readPage(index: 0), Data(repeating: 0xAA, count: 100), "the commit can be retried")
+        store.close()
+    }
+
+    func testFailedAbortAndCheckpointSyncAreReported() throws {
+        defer { DurabilityManager._setSyncFailureForTests(false) }
+        let dm = try DurabilityManager(walURL: tempDir.appendingPathComponent("test.wal"))
+        let txID = UUID()
+        try dm.appendBegin(transactionID: txID)
+        DurabilityManager._setSyncFailureForTests(true)
+        XCTAssertThrowsError(try dm.appendAbort(transactionID: txID))
+        XCTAssertThrowsError(try dm.checkpoint())
+        DurabilityManager._setSyncFailureForTests(false)
+        try dm.appendAbort(transactionID: txID)
+        try dm.checkpoint()
+        XCTAssertEqual(try dm.readAllEntries().count, 0)
+        try dm.close()
+    }
+    #endif
+
     // MARK: - The two critical invariants
 
     /// Committed transaction is replayed on recovery.

@@ -9,16 +9,6 @@ import Foundation
 
 extension BlazeDBClient {
 
-    private func loadTriggerPersistenceLayout() throws -> StorageLayout {
-        try StorageLayout.loadSecure(
-            from: collection.metaURLPath,
-            signingKey: collection.encryptionKey,
-            password: collection.password,
-            salt: collection.kdfSalt,
-            allowUnsignedLayoutFallback: true
-        )
-    }
-
     private func triggerMetadataEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -33,12 +23,11 @@ extension BlazeDBClient {
     
     /// Persist trigger definition to StorageLayout metaData
     internal func persistTriggerDefinition(_ definition: TriggerDefinition) throws {
-        let layout = try loadTriggerPersistenceLayout()
-        var updatedLayout = layout
+        var meta = try collection.fetchMeta()
         
         // Load existing trigger definitions from metaData
         var triggerDefinitions: [TriggerDefinition] = []
-        if let triggersData = updatedLayout.metaData["_triggers"]?.dataValue,
+        if let triggersData = meta["_triggers"]?.dataValue,
            let decoded = try? triggerMetadataDecoder().decode([TriggerDefinition].self, from: triggersData) {
             triggerDefinitions = decoded
         }
@@ -49,26 +38,20 @@ extension BlazeDBClient {
             
             // Encode and store in metaData
             let encoded = try triggerMetadataEncoder().encode(triggerDefinitions)
-            updatedLayout.metaData["_triggers"] = .data(encoded)
+            meta["_triggers"] = .data(encoded)
             
-            try updatedLayout.saveSecure(to: collection.metaURLPath, signingKey: collection.encryptionKey)
+            try collection.updateMeta(meta)
             BlazeLogger.debug("Persisted trigger definition: \(definition.name)")
         }
     }
     
     /// Reload triggers from StorageLayout metaData (called on DB open)
     internal func reloadTriggers() {
-        let layout: StorageLayout
-        do {
-            layout = try loadTriggerPersistenceLayout()
-        } catch {
-            BlazeLogger.warn("reloadTriggers: could not load layout from \(collection.metaURLPath): \(error.localizedDescription)")
-            return
-        }
+        let meta = (try? collection.fetchMeta()) ?? [:]
         
         // Load trigger definitions from metaData
         var triggerCount = 0
-        if let triggersData = layout.metaData["_triggers"]?.dataValue,
+        if let triggersData = meta["_triggers"]?.dataValue,
            let decoded = try? triggerMetadataDecoder().decode([TriggerDefinition].self, from: triggersData) {
             triggerCount = decoded.count
         }

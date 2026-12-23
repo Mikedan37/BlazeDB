@@ -150,7 +150,17 @@ public final class DurabilityManager: @unchecked Sendable {
 
         // Fsync only on commit, abort, or checkpoint
         if operation == .commit || operation == .abort || operation == .checkpoint {
-            fh.synchronizeFile()
+            do {
+                try Self.synchronize(fh)
+            } catch {
+                // The caller will report a failure, so recovery must not find the record either.
+                // If it cannot be taken back, stop using this WAL: the outcome is open until the next recovery.
+                if ftruncate(fd, appendOffset) != 0 {
+                    fileHandle = nil
+                    try? fh.close()
+                }
+                throw error
+            }
         }
 
         entriesSinceCheckpoint += 1
@@ -243,8 +253,10 @@ public final class DurabilityManager: @unchecked Sendable {
         try Self.fsyncDirectory(at: metaURL.deletingLastPathComponent())
 
         // Truncate WAL file to 0
-        fh.truncateFile(atOffset: 0)
-        fh.synchronizeFile()
+        guard ftruncate(fh.fileDescriptor, 0) == 0 else {
+            throw WALError.recoveryFailed("could not truncate the WAL: \(String(cString: strerror(errno)))")
+        }
+        try Self.synchronize(fh)
 
         _lastCheckpointLSN = checkpointLSN
         entriesSinceCheckpoint = 0
@@ -296,7 +308,12 @@ public final class DurabilityManager: @unchecked Sendable {
     public func sync() {
         lock.lock()
         defer { lock.unlock() }
-        fileHandle?.synchronizeFile()
+        guard let fileHandle else { return }
+        do {
+            try Self.synchronize(fileHandle)
+        } catch {
+            BlazeLogger.error("DurabilityManager.sync failed, the WAL may not be durable: \(error)")
+        }
     }
 
     // MARK: - Close
@@ -316,6 +333,25 @@ public final class DurabilityManager: @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    private static func synchronize(_ handle: FileHandle) throws {
+        #if DEBUG
+        if syncFailureLock.withLock({ syncFailureForTests }) {
+            throw WALError.recoveryFailed("fsync failed (injected)")
+        }
+        #endif
+        try handle.compatSynchronize()
+    }
+
+    #if DEBUG
+    private static let syncFailureLock = NSLock()
+    nonisolated(unsafe) private static var syncFailureForTests = false
+
+    /// Test-only: every WAL fsync fails.
+    static func _setSyncFailureForTests(_ enabled: Bool) {
+        syncFailureLock.withLock { syncFailureForTests = enabled }
+    }
+    #endif
 
     private static func metaURL(for walURL: URL) -> URL {
         walURL.deletingPathExtension().appendingPathExtension("wal-meta")
