@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 Embeddable **C ABI** ships in the same **2.x** version stream as the Swift package (starting with **2.8.0**).
 
+## [Unreleased]
+
+### Changed
+
+- **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. Unsigned catalogs are refused too.
+
+### Added
+
+- `BlazeDBClient.recoverDatabase(at:password:to:)` writes the readable records of a database that will not open to a new database and reports what it could not read. The original files are only read.
+
 ## [2.8.2] - 2026-08-31
 
 Patch release with a lot of contributor work since 2.8.1: cache isolation, RLS holes closed, CLI password handling, docs that match what the code actually does, and CI that stops flaking on shared runners.

@@ -142,7 +142,7 @@ open
   → interrupted txn backup restore (client artifacts)
   → vacuum crash recovery
   → PageStore WAL replay
-  → load layout / rebuild if needed
+  → load layout, or refuse if it is damaged or missing
   → ready handle
 ```
 

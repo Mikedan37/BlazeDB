@@ -78,8 +78,8 @@ extension BlazeDBClient {
     ///
     /// The catalog is what says which records are current, and recovery works without it. The
     /// result can therefore include records that were deleted while MVCC was on, or by BlazeDB
-    /// versions that could leave a deleted page behind. Search indexes and stored settings such as
-    /// the schema version are not carried over.
+    /// versions that could leave a deleted page behind. Search indexes, triggers and other
+    /// settings stored in the catalog are not carried over.
     ///
     /// - Parameters:
     ///   - source: The `.blazedb` file that will not open.
@@ -117,7 +117,7 @@ extension BlazeDBClient {
                 metaURL: file(destination, "meta"),
                 password: password,
                 salt: (try? Data(contentsOf: file(destination, "salt"))) ?? KeyManager.legacyPasswordSalt,
-                indexDefinitions: readableIndexDefinitions(in: file(source, "meta"))
+                damagedCatalog: decodeWithoutVerifying(file(source, "meta"))
             )
         } catch {
             for url in created {
@@ -132,8 +132,12 @@ extension BlazeDBClient {
         metaURL: URL,
         password: String,
         salt: Data,
-        indexDefinitions: [String: [String]]
+        damagedCatalog: StorageLayout?
     ) throws -> DatabaseRecoveryReport {
+        // The old catalog is not trusted for anything that decides which records exist.
+        let indexDefinitions = damagedCatalog?.secondaryIndexDefinitions ?? [:]
+        let schemaVersion = damagedCatalog?.metaData["schemaVersion"]?.intValue ?? 1
+
         var keys = [try KeyManager.getKey(from: password, salt: salt)]
         for iterations in KeyManager.crossContextPBKDF2IterationCandidates {
             let derived = try KeyManager.deriveKeyPBKDF2(
@@ -168,6 +172,8 @@ extension BlazeDBClient {
             layout.deletedPages = scan.empty
             // Open fills an index that has a definition and no entries.
             layout.secondaryIndexDefinitions = indexDefinitions
+            // Without a schema version the next open would migrate, and so rewrite, every record.
+            layout.metaData["schemaVersion"] = .int(schemaVersion)
             try layout.saveSecure(to: metaURL, signingKey: key)
             if skippedWAL {
                 let walURL = dataURL.deletingPathExtension().appendingPathExtension("wal")
@@ -243,15 +249,13 @@ extension BlazeDBClient {
         }
     }
 
-    /// Index definitions, when that part of the damaged catalog still decodes.
-    private static func readableIndexDefinitions(in metaURL: URL) -> [String: [String]] {
-        guard let data = try? Data(contentsOf: metaURL) else { return [:] }
+    /// The damaged catalog, when it still decodes. Its signature is not checked.
+    private static func decodeWithoutVerifying(_ metaURL: URL) -> StorageLayout? {
+        guard let data = try? Data(contentsOf: metaURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let secure = try? decoder.decode(StorageLayout.SecureLayout.self, from: data) {
-            return secure.layout.secondaryIndexDefinitions
-        }
-        return (try? decoder.decode(StorageLayout.self, from: data))?.secondaryIndexDefinitions ?? [:]
+        return (try? decoder.decode(StorageLayout.SecureLayout.self, from: data))?.layout
+            ?? (try? decoder.decode(StorageLayout.self, from: data))
     }
 }
 

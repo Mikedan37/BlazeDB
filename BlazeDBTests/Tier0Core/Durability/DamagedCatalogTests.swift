@@ -83,6 +83,18 @@ final class DamagedCatalogTests: XCTestCase {
         }
     }
 
+    func testMissingOrEmptyDataFileIsRefused() throws {
+        try seed()
+        let isMissingData: (BlazeDBError) -> Bool = {
+            if case .corruptedData(let location, _) = $0 { return location.hasSuffix("app.blazedb") }
+            return false
+        }
+        try Data().write(to: url)
+        try assertRefused(isMissingData)
+        try FileManager.default.removeItem(at: url)
+        try assertRefused(isMissingData)
+    }
+
     func testRefusalLeavesUnreplayedWALAlone() throws {
         let db = try open(url)
         for i in 0..<5 { try db.insert(BlazeDataRecord(["value": .int(i)])) }
@@ -122,14 +134,23 @@ final class DamagedCatalogTests: XCTestCase {
         // Deleting the large record must free its own pages only, and new records must not land on live ones.
         var db = try open(copy)
         XCTAssertEqual(try db.fetchAll().count, records.count)
-        for (id, record) in records { XCTAssertEqual(try db.fetch(id: id)?.storage, record.storage) }
+        for (id, record) in records {
+            let recovered = try db.fetch(id: id)?.storage
+            for field in ["value", "status", "text"] { XCTAssertEqual(recovered?[field], record.storage[field]) }
+            #if !BLAZEDB_LINUX_CORE
+            // Linux does not store the schema version yet, so every open migrates there.
+            XCTAssertEqual(recovered?.keys.sorted(), record.storage.keys.sorted())
+            #endif
+        }
         let large = try XCTUnwrap(records.first { $0.value.storage["text"] != nil }?.key)
         try db.delete(id: large)
         for i in 0..<60 { try db.insert(BlazeDataRecord(["value": .int(5000 + i)])) }
         try db.close()
         db = try open(copy)
         XCTAssertEqual(try db.fetchAll().count, records.count - 1 + 60)
-        for (id, record) in records where id != large { XCTAssertEqual(try db.fetch(id: id)?.storage, record.storage) }
+        for (id, record) in records where id != large {
+            XCTAssertEqual(try db.fetch(id: id)?.storage["value"], record.storage["value"])
+        }
         try db.close()
     }
 

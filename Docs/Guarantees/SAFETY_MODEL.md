@@ -29,7 +29,7 @@ This document exists to calm fear and set expectations.
 ### What BlazeDB Does NOT Guarantee
 
 - **In-flight writes may be lost** if crash occurs before `persist()` or `close()`
-- **Metadata updates** may be lost if crash occurs mid-update (recovered via rebuild)
+- **Metadata updates** may be lost if crash occurs mid-update (the previous catalog stays in place)
 - **Concurrent process writers** are not supported; a second writer must fail with a clear lock error rather than proceed
 
 ---
@@ -149,14 +149,14 @@ This document exists to calm fear and set expectations.
 - Manual file tampering
 
 **What BlazeDB does:**
-- Refuses to open corrupted database
-- Provides clear error message
-- Suggests recovery options
+- Refuses to open when the catalog (`.meta`) is damaged, missing next to existing data, or when the data file is gone: `BlazeDBError.corruptedData`
+- Refuses with `BlazeDBError.permissionDenied` when the catalog cannot be read right now, for example on a locked iPhone. Try again later
+- Changes no file in either case, and never replaces the database with an empty one
 
 **What you can do:**
 - Restore from backup (export/restore)
 - Use `blazedb doctor` to diagnose
-- Rebuild from data pages (if metadata corrupted)
+- Write the readable records to a new database with `BlazeDBClient.recoverDatabase(at:password:to:)` (see [Recovery without a backup](#recovery-without-a-backup))
 
 ---
 
@@ -276,8 +276,23 @@ This document exists to calm fear and set expectations.
  ```
 
 3. **If no backup:**
-- Metadata may be rebuildable from data pages
+- See [Recovery without a backup](#recovery-without-a-backup)
 - Contact support with error details
+
+---
+
+## Recovery without a backup
+
+```swift
+let report = try BlazeDBClient.recoverDatabase(at: damagedURL, password: password, to: newURL)
+print(report.recoveredRecords, report.unreadablePages)
+```
+
+The original files are only read. The catalog records which data is current, so a recovery without it has limits:
+
+- Records deleted while MVCC was on, or by older versions that could leave a deleted page behind, may come back. Show the result to the user before replacing anything.
+- Index definitions are kept when that part of the catalog still decodes. Search indexes, triggers and other catalog settings are not.
+- `unreadablePages` lists pages with data that could not be read.
 
 ---
 

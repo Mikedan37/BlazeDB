@@ -53,65 +53,33 @@ final class FailureInjectionTests: XCTestCase {
     
     // MARK: - Corrupted Metadata Tests
     
-    /// Test: Corrupted metadata file falls back gracefully
-    func testCorruptedMetadataRecovery() throws {
-        // Insert records
+    /// Test: a corrupted metadata file is refused and left as it is
+    func testCorruptedMetadataIsRefused() throws {
+        try assertRefused(afterDamaging: { try Data("CORRUPTED DATA NOT JSON".utf8).write(to: $0) })
+    }
+
+    /// Test: a missing metadata file is refused, not replaced by an empty one
+    func testMissingMetadataIsRefused() throws {
+        try assertRefused(afterDamaging: { try FileManager.default.removeItem(at: $0) })
+    }
+
+    private func assertRefused(afterDamaging damage: (URL) throws -> Void) throws {
         for i in 0..<10 {
             try db.insert(BlazeDataRecord(["value": .int(i)]))
         }
         try db.persist()
-        
-        // Close database
         db = nil
-        
-        // Corrupt metadata file
+
         let metaURL = tempURL.deletingPathExtension().appendingPathExtension("meta")
-        try "CORRUPTED DATA NOT JSON".write(to: metaURL, atomically: true, encoding: .utf8)
-        
-        // Try to reopen - should detect corruption and rebuild
+        try damage(metaURL)
+        let damaged = try? Data(contentsOf: metaURL)
         BlazeDBClient.clearCachedKey()
-
-        do {
-            db = try BlazeDBClient(name: "fail_test", fileURL: tempURL, password: "SecureTestDB-456!")
-        } catch {
-            XCTFail("Should handle corrupted metadata gracefully, got: \(error)")
-            return
+        XCTAssertThrowsError(try BlazeDBClient(name: "fail_test", fileURL: tempURL, password: "SecureTestDB-456!")) { error in
+            guard case BlazeDBError.corruptedData = error else { return XCTFail("unexpected error: \(error)") }
         }
-
-        // Database should initialize (may lose some records without valid metadata)
-        // The important thing is it doesn't crash
-        XCTAssertNotNil(db)
+        XCTAssertEqual(try? Data(contentsOf: metaURL), damaged)
     }
-    
-    /// Test: Missing metadata file recovers gracefully
-    func testMissingMetadataRecovery() throws {
-        // Insert records
-        for i in 0..<10 {
-            try db.insert(BlazeDataRecord(["value": .int(i)]))
-        }
-        try db.persist()
-        
-        // Close database
-        db = nil
-        
-        // Delete metadata file
-        let metaURL = tempURL.deletingPathExtension().appendingPathExtension("meta")
-        try FileManager.default.removeItem(at: metaURL)
-        
-        // Reopen - should rebuild from pages
-        BlazeDBClient.clearCachedKey()
 
-        do {
-            db = try BlazeDBClient(name: "fail_test", fileURL: tempURL, password: "SecureTestDB-456!")
-        } catch {
-            XCTFail("Should handle missing metadata gracefully, got: \(error)")
-            return
-        }
-
-        // Should attempt to rebuild metadata from data file
-        XCTAssertNotNil(db)
-    }
-    
     /// Test: Truncated metadata file
     func testTruncatedMetadataFile() throws {
         for i in 0..<10 {

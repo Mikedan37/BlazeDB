@@ -257,25 +257,25 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// The verified key becomes the client key for both signing and page
     /// encryption, so a database written in one KDF context opens in the other.
     /// Falls back to the given key when no meta exists, the meta is not a
-    /// decodable secure layout, or no candidate verifies (existing error paths
-    /// then report the failure).
+    /// decodable secure layout, or no candidate verifies (`requireReadableCatalog`
+    /// then reports the failure). Also returns the layout that verified, if any.
     private static func reconcileKeyWithStoredLayout(
         candidateKey: SymmetricKey,
         metaURL: URL,
         password: String,
         kdfSalt: Data
-    ) -> (key: SymmetricKey, verified: Bool) {
+    ) -> (key: SymmetricKey, layout: StorageLayout?) {
         guard FileManager.default.fileExists(atPath: metaURL.path),
               let data = try? Data(contentsOf: metaURL) else {
-            return (candidateKey, false)
+            return (candidateKey, nil)
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let secureLayout = try? decoder.decode(StorageLayout.SecureLayout.self, from: data) else {
-            return (candidateKey, false)
+            return (candidateKey, nil)
         }
         if secureLayout.verify(using: candidateKey) {
-            return (candidateKey, true)
+            return (candidateKey, secureLayout.layout)
         }
         for iterations in KeyManager.crossContextPBKDF2IterationCandidates {
             guard let derived = try? KeyManager.deriveKeyPBKDF2(
@@ -287,18 +287,19 @@ public final class BlazeDBClient: @unchecked Sendable {
             let crossContextKey = SymmetricKey(data: derived)
             if secureLayout.verify(using: crossContextKey) {
                 BlazeLogger.warn("Layout was signed under a different KDF context; adopting key derived with \(iterations) PBKDF2 iterations")
-                return (crossContextKey, true)
+                return (crossContextKey, secureLayout.layout)
             }
         }
-        return (candidateKey, false)
+        return (candidateKey, nil)
     }
 
-    /// Refuse to open an existing database whose catalog is missing or cannot be loaded.
+    /// Refuse to open an existing database whose catalog is missing or cannot be loaded,
+    /// or whose data file is gone.
     /// Runs before anything writes to the data file or the WAL.
     private static func requireReadableCatalog(
         fileURL: URL,
         metaURL: URL,
-        signatureVerified: Bool,
+        verifiedLayout: StorageLayout?,
         key: SymmetricKey,
         password: String,
         kdfSalt: Data
@@ -309,7 +310,18 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             return
         }
-        guard !signatureVerified else { return }
+        if let verifiedLayout {
+            let hasPages = [fileURL, fileURL.deletingPathExtension().appendingPathExtension("wal")].contains {
+                ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
+            }
+            guard verifiedLayout.indexMap.isEmpty || hasPages else {
+                throw BlazeDBError.corruptedData(
+                    location: fileURL.path,
+                    reason: "the data file is missing or empty but the catalog lists \(verifiedLayout.indexMap.count) records; no file was changed"
+                )
+            }
+            return
+        }
         do {
             _ = try StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
         } catch {
@@ -579,7 +591,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         try Self.requireReadableCatalog(
             fileURL: fileURL,
             metaURL: metaURL,
-            signatureVerified: reconciled.verified,
+            verifiedLayout: reconciled.layout,
             key: key,
             password: password,
             kdfSalt: kdfSalt
