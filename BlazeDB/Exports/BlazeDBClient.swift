@@ -827,9 +827,10 @@ public final class BlazeDBClient: @unchecked Sendable {
     }
 
     private func clearDurableTransactionArtifacts() {
+        // The state file marks the backup as the version to restore, so it goes first.
+        BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionBackupURL, context: "clearDurableTransactionArtifacts(backup)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionMetaBackupURL, context: "clearDurableTransactionArtifacts(metaBackup)")
-        BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
     }
 
     private static func restoreDurableTransactionBackupIfPresent(
@@ -843,6 +844,15 @@ public final class BlazeDBClient: @unchecked Sendable {
         let hasBackup = fm.fileExists(atPath: backupURL.path)
         let hasState = fm.fileExists(atPath: stateURL.path)
         guard hasBackup || hasState else { return }
+
+        // beginTransaction writes the state file only after both copies are complete. Without it
+        // the backup may be half written, or belong to a transaction that already committed.
+        guard hasState else {
+            BlazeLogger.warn("Discarding transaction backup without a state file")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: backupURL, context: "restoreDurableTransactionBackupIfPresent(incomplete backup)")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "restoreDurableTransactionBackupIfPresent(incomplete metaBackup)")
+            return
+        }
 
         let state: DurableTransactionState? = {
             guard fm.fileExists(atPath: stateURL.path) else { return nil }
@@ -876,9 +886,16 @@ public final class BlazeDBClient: @unchecked Sendable {
             try fm.copyItem(at: metaBackupURL, to: metaURL)
         }
 
+        // beginTransaction empties the WAL before it takes the backup, so everything in the WAL
+        // now belongs to the interrupted transaction. Replaying it would undo this restore.
+        let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
+        if fm.fileExists(atPath: walURL.path) {
+            try fm.removeItem(at: walURL)
+        }
+
+        BlazeAuthoritativeFileOps.removeItemIfExists(at: stateURL, context: "restoreDurableTransactionBackupIfPresent(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: backupURL, context: "restoreDurableTransactionBackupIfPresent(backup)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "restoreDurableTransactionBackupIfPresent(metaBackup)")
-        BlazeAuthoritativeFileOps.removeItemIfExists(at: stateURL, context: "restoreDurableTransactionBackupIfPresent(state)")
     }
 
     internal func legacyTransactionLogNoOp(_ operation: String, payload: [String: BlazeDocumentField]) {
