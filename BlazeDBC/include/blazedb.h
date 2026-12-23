@@ -91,8 +91,9 @@ BlazeDB *blazedb_open(const char *path, const char *password);
  *                                that cannot be used: its parent directory is
  *                                missing or cannot be reached, or it contains
  *                                ".." after a relative path was made absolute.
- *   BLAZEDB_INTERNAL_ERROR       Any other failure, also one while replaying the
- *                                write-ahead log; see the message.
+ *   BLAZEDB_INTERNAL_ERROR       Any other failure, for example when the
+ *                                write-ahead log cannot be written back to the
+ *                                data file; see the message.
  */
 BlazeDBResult blazedb_last_error(void);
 

@@ -126,7 +126,7 @@ if (db == NULL) {
 | A file could not be opened, the catalog or the salt could not be read, or a file other than the data file could not be written, for example because of its permissions | `IO_ERROR` |
 | The database is already open, in this process or another | `IO_ERROR` |
 | `NULL` or empty argument, or a password that fails the strength policy | `INVALID_ARGUMENT` |
-| The parent directory does not exist, the path contains `..` (see below), or the file name is longer than 255 characters | `INVALID_ARGUMENT` |
+| The parent directory does not exist, or the path contains `..` (see below) | `INVALID_ARGUMENT` |
 | Any other failure, for example when the write-ahead log cannot be written back to the data file | `INTERNAL_ERROR` |
 
 Some causes cannot be told apart, or hide another one:
