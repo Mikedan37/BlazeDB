@@ -171,6 +171,8 @@ public final class BlazeTransaction {
 
         // Phase 2: WAL commit — this fsyncs the WAL. Durability guarantee.
         try dm.appendCommit(transactionID: txID)
+        // From here on recovery applies it, so an error below must not leave it open for a rollback.
+        state = .committed
 
         // Phase 3: Apply pages to the main file (WAL is now durable)
         for pageID in deletedPageIDs {
