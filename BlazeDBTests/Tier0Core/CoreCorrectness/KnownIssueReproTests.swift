@@ -210,7 +210,6 @@ final class KnownIssueReproTests: XCTestCase {
     // single-field example; the sibling updateMany(where:set:) merges (BlazeDBClient.swift:1067-1110).
 
     func testUpdateManyByIDs_PartialPatch_PreservesUnpatchedFields() async throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: updateMany(ids:set:) replaces the whole record and drops every field not in the patch") }
         let db = try open(tempDir.appendingPathComponent("patch.blazedb"))
         defer { try? db.close() }
         let id = try await db.insert(BlazeDataRecord([
