@@ -47,12 +47,10 @@ final class KnownIssueReproTests: XCTestCase {
     // Docs/Guarantees/SAFETY_MODEL.md:150-153 "Refuses ... Provides clear error message".
 
     func testFetchByID_CatalogAliasesAnotherRecord_NeverReturnsForeignRecord() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: fetch(id: A) returns and caches record B when the catalog maps A to B's page") }
         try assertAliasedFetchIsRejected(enableMVCC: false)
     }
 
     func testFetchByIDUnderMVCC_CatalogAliasesAnotherRecord_NeverReturnsForeignRecord() throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: MVCC fetch(id: A) returns record B when the catalog maps A to B's page") }
         try assertAliasedFetchIsRejected(enableMVCC: true)
     }
 
@@ -179,7 +177,6 @@ final class KnownIssueReproTests: XCTestCase {
     // single-field example; the sibling updateMany(where:set:) merges (BlazeDBClient.swift:1067-1110).
 
     func testUpdateManyByIDs_PartialPatch_PreservesUnpatchedFields() async throws {
-        guard ProcessInfo.processInfo.environment["BLAZEDB_RUN_KNOWN_ISSUES"] == "1" else { throw XCTSkip("Known issue: updateMany(ids:set:) replaces the whole record and drops every field not in the patch") }
         let db = try open(tempDir.appendingPathComponent("patch.blazedb"))
         defer { try? db.close() }
         let id = try await db.insert(BlazeDataRecord([
