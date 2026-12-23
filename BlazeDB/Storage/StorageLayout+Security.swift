@@ -705,24 +705,34 @@ extension StorageLayout {
         
         // Sync the new file before it takes the old one's place. Renaming first could leave an
         // empty catalog after a power loss, and open refuses a database without a usable one.
-        let tempURL = url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        // One fixed name: only one process writes a database, and the next save replaces a leftover.
+        let tempURL = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp")
+        let isFirstSave = !FileManager.default.fileExists(atPath: url.path)
         do {
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "saveSecure(leftover)")
             #if os(iOS) || os(tvOS) || os(watchOS)
             try data.write(to: tempURL, options: .completeFileProtection)
             #else
             try data.write(to: tempURL)
             #endif
+            let handle = try FileHandle(forWritingTo: tempURL)
+            defer { handle.compatClose() }
             if let mode = try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] {
                 try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: tempURL.path)
             }
-            let handle = try FileHandle(forWritingTo: tempURL)
-            defer { handle.compatClose() }
             try handle.compatSynchronize()
             guard rename(tempURL.path, url.path) == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
                     NSLocalizedDescriptionKey: "Could not replace the catalog: \(String(cString: strerror(errno)))"
                 ])
+            }
+            if isFirstSave {
+                // Make the new name durable before any record depends on it.
+                let directory = open(url.deletingLastPathComponent().path, O_RDONLY)
+                if directory >= 0 {
+                    _ = fsync(directory)
+                    _ = close(directory)
+                }
             }
         } catch {
             BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "saveSecure(temp)")

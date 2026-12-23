@@ -7,6 +7,11 @@
 //
 
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 /// Manages automatic format migration
 public final class AutoMigration {
@@ -65,7 +70,7 @@ public final class AutoMigration {
         
         if !needsMigration {
             // No migration needed, mark as BlazeBinary
-            try saveFormatVersion(.blazeBinary)
+            try saveFormatVersion(.blazeBinary, signingKey: pageStore.key)
             status = .notNeeded
             BlazeLogger.info("✅ No migration needed")
             return false
@@ -78,7 +83,7 @@ public final class AutoMigration {
         
         do {
             try performMigration(pageStore: pageStore)
-            try saveFormatVersion(.blazeBinary)
+            try saveFormatVersion(.blazeBinary, signingKey: pageStore.key)
             status = .completed
             BlazeLogger.info("✅ Migration completed successfully!")
             return true
@@ -239,7 +244,7 @@ public final class AutoMigration {
         return layout == nil ? nil : .json
     }
     
-    private func saveFormatVersion(_ format: EncodingFormat) throws {
+    private func saveFormatVersion(_ format: EncodingFormat, signingKey: SymmetricKey) throws {
         // ✅ FIX: Store format INSIDE JSON, not as binary prefix!
         var layout = (try? StorageLayout.load(from: metaURL)) ?? StorageLayout.empty()
         
@@ -247,7 +252,7 @@ public final class AutoMigration {
         layout.encodingFormat = "blazeBinary"
         
         // Save the updated layout
-        try layout.save(to: metaURL)
+        try layout.saveSecure(to: metaURL, signingKey: signingKey)
     }
     
     // MARK: - Status

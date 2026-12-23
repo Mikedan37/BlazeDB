@@ -65,11 +65,7 @@ extension DynamicCollection {
             // Keep runtime cache in sync so immediate read-your-writes search works.
             cachedSearchIndex = searchIndex
             cachedSearchIndexedFields = fields
-            if password != nil {
-                try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
-            } else {
-                try updatedLayout.save(to: metaURL)
-            }
+            try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
             
             let duration = Date().timeIntervalSince(startTime)
             let stats = searchIndex.getStats()
@@ -100,11 +96,7 @@ extension DynamicCollection {
             layout.searchIndexedFields = []
             cachedSearchIndex = nil
             cachedSearchIndexedFields = []
-            if password != nil {
-                try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-            } else {
-                try layout.save(to: metaURL)
-            }
+            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
             
             BlazeLogger.info("Search index disabled, memory freed")
         }
@@ -176,11 +168,7 @@ extension DynamicCollection {
             layout.searchIndex = newIndex
             cachedSearchIndex = newIndex
             cachedSearchIndexedFields = layout.searchIndexedFields
-            if password != nil {
-                try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-            } else {
-                try layout.save(to: metaURL)
-            }
+            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Search index rebuilt in \(String(format: "%.2f", duration))s")
@@ -360,11 +348,7 @@ extension DynamicCollection {
             }
             layout.metaData["_searchAutoThreshold"] = .int(threshold)
             layout.metaData["_searchAutoFields"] = .array(fields.map { .string($0) })
-            if password != nil {
-                try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-            } else {
-                try layout.save(to: metaURL)
-            }
+            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
         }
     }
     

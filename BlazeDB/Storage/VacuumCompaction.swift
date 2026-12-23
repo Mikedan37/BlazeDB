@@ -165,6 +165,17 @@ extension BlazeDBClient {
             try collection.saveLayout()
             try collection.store.checkpoint()
 
+            // Remove leftovers before the intent log exists. Recovery acts on these files only
+            // when it finds the log, and must never see a backup from an earlier run.
+            let dataBackupURL = collection.store.fileURL
+                .deletingPathExtension()
+                .appendingPathExtension("vacuum_backup.blazedb")
+            let metaBackupURL = collection.metaURL
+                .deletingPathExtension()
+                .appendingPathExtension("vacuum_backup.meta")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: dataBackupURL, context: "VACUUM(stale data backup)")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "VACUUM(stale meta backup)")
+
             // CRASH SAFETY: Write VACUUM intent log
             let vacuumLogURL = collection.store.fileURL
                 .deletingPathExtension()
@@ -196,6 +207,13 @@ extension BlazeDBClient {
                 activeRecords = try collection._fetchAllNoSync()
             }
             BlazeLogger.info("   📊 Found \(activeRecords.count) active records")
+            // The compacted file replaces this one, so a record that cannot be read now would be gone.
+            guard activeRecords.count >= collection.indexMap.count else {
+                throw BlazeDBError.corruptedData(
+                    location: collection.store.fileURL.path,
+                    reason: "VACUUM stopped: \(collection.indexMap.count - activeRecords.count) records cannot be read and would be lost"
+                )
+            }
             
             // Create temporary database
             let tempURL = collection.store.fileURL
@@ -208,6 +226,9 @@ extension BlazeDBClient {
             // Clean up any existing temp files
             BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "VACUUM(temp data)")
             BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(temp meta)")
+            let tempWALURL = tempURL.deletingPathExtension().appendingPathExtension("wal")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: tempWALURL, context: "VACUUM(temp wal)")
+            defer { BlazeAuthoritativeFileOps.removeItemIfExists(at: tempWALURL, context: "VACUUM(temp wal)") }
             
             // Create new store
             let tempStore = try PageStore(fileURL: tempURL, key: collection.encryptionKey)
@@ -257,12 +278,6 @@ extension BlazeDBClient {
             // Strategy: Keep old file as .backup until new file is confirmed
             
             // Step 1: Rename old files to .backup (atomic on POSIX)
-            let dataBackupURL = collection.store.fileURL
-                .deletingPathExtension()
-                .appendingPathExtension("vacuum_backup.blazedb")
-            let metaBackupURL = collection.metaURL
-                .deletingPathExtension()
-                .appendingPathExtension("vacuum_backup.meta")
             let originalDataURL = collection.store.fileURL
             let originalMetaURL = collection.metaURL
             let originalProject = collection.project
@@ -270,10 +285,6 @@ extension BlazeDBClient {
             let originalPassword = collection.password
             let originalSalt = collection.kdfSalt
             
-            // Clean up any old backups first
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: dataBackupURL, context: "VACUUM(stale data backup)")
-            BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "VACUUM(stale meta backup)")
-
             // Release the live file handles before swapping files in place.
             collection.store.close()
             collection.releaseAfterDirectStoreClose()

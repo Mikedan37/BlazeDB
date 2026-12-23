@@ -302,12 +302,19 @@ public final class DynamicCollection {
                 // If password is provided, try alternative KDF methods if signature verification fails
                 BlazeLogger.debug("Attempting to load secure layout with signature verification...")
                 var layout = try OpenProfileCollector.measure("collection.layout_load_secure") {
-                    try StorageLayout.loadSecure(
-                        from: metaURL,
-                        signingKey: encryptionKey,
-                        password: password,
-                        salt: self.kdfSalt
-                    )
+                    do {
+                        return try StorageLayout.loadSecure(
+                            from: metaURL,
+                            signingKey: encryptionKey,
+                            password: password,
+                            salt: self.kdfSalt
+                        )
+                    } catch {
+                        guard let unsigned = StorageLayout.unsignedLayout(at: metaURL) else { throw error }
+                        let layout = try store.bringUpToDate(unsigned).checked(against: store, metaURL: metaURL)
+                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                        return layout
+                    }
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
                 layoutSignatureVerified = true
@@ -1046,11 +1053,7 @@ public final class DynamicCollection {
                     layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
 
                     // Persist per-insert metadata update to preserve crash-prefix durability.
-                    if password != nil {
-                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    } else {
-                        try layout.save(to: metaURL)
-                    }
+                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                     cachedDeletedPages = layout.deletedPages
                 }
                 if forensicsEnabled {
@@ -1655,11 +1658,7 @@ public final class DynamicCollection {
                 // This significantly improves delete performance for bulk operations
                 if unsavedChanges >= metadataFlushThreshold {
                     // Save layout with updated deletedPages
-                    if password != nil {
-                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                    } else {
-                        try layout.save(to: metaURL)
-                    }
+                    try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                     unsavedChanges = 0
                     // Clear fetchAll cache when we save layout (batch operation)
                     #if !BLAZEDB_LINUX_CORE
@@ -1793,11 +1792,7 @@ public final class DynamicCollection {
                         }
                         BlazeLogger.debug("💾 [DELETE] Saving layout with \(layout.deletedPages.count) deleted pages, nextPageIndex=\(layout.nextPageIndex) (maxUsedPage=\(maxUsedPage))")
                         // Save using secure method if password is available
-                        if password != nil {
-                            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                        } else {
-                            try layout.save(to: metaURL)
-                        }
+                        try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                         BlazeLogger.debug("💾 [DELETE] ✅ Layout saved with \(layout.deletedPages.count) deleted pages, nextPageIndex=\(layout.nextPageIndex)")
                         // Layout already saved above, so we don't need to save again
                         // But we still track unsavedChanges for other metadata updates

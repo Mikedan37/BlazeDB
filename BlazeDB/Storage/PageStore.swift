@@ -277,7 +277,7 @@ public final class PageStore: @unchecked Sendable {
     }
     #endif
 
-    public init(
+    public convenience init(
         fileURL: URL,
         key: SymmetricKey,
         enableWAL: Bool = true,
@@ -1442,6 +1442,8 @@ public final class PageStore: @unchecked Sendable {
     internal func close(keepingWAL: Bool) {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
+            // An open that failed before it saved the recovered catalog ends here too.
+            let keepingWAL = keepingWAL || !recoveredCommits.isEmpty
 
             switch walMode {
             case .legacy:
