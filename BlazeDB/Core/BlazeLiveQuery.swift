@@ -211,9 +211,9 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
     }
 
     private func runQuery() throws -> [T] {
-        let namespace = BlazeRecordKind.normalizedName(for: T.self)
-        var query = db.query().where {
-            BlazeRecordKind.recordMatchesNamespace($0, normalizedNamespace: namespace)
+        let names = BlazeRecordKind.names(of: T.self)
+        var query = db.query().where { record in
+            names.contains { BlazeRecordKind.recordMatchesNamespace(record, normalizedNamespace: $0) }
         }
 
         for filter in filters {
@@ -246,13 +246,7 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
 
         let result = try query.execute()
         let records = try result.records
-        var rows: [T] = []
-        for record in records {
-            if let row = try? T.fromBlazeRecord(record) {
-                rows.append(row)
-            }
-        }
-        return rows
+        return TypedRows<T>().decode(records)
     }
 
     private struct ResultBox: @unchecked Sendable {

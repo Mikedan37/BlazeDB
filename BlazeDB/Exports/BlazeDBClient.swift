@@ -191,7 +191,34 @@ public enum BlazeCorruptionError: Error {
 /// **Most apps only need the <doc:DailyAPI>:** hold one client on `SeekerDatabase.shared`, then `put`, `get`, namespace `query`, and `delete`.
 /// This symbol page groups methods by task; the auto-generated list at the bottom is the full advanced reference.
 public final class BlazeDBClient: @unchecked Sendable {
-    internal var collection: DynamicCollection
+    /// `vacuum()` and rollback replace the collection while other threads use the client.
+    internal var collection: DynamicCollection {
+        get {
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
+            return currentCollection
+        }
+        set {
+            collectionLock.lock()
+            defer { collectionLock.unlock() }
+            currentCollection = newValue
+        }
+    }
+    /// `vacuum()` holds this while it runs, so that new readers wait for the new collection.
+    internal let collectionLock = NSRecursiveLock()
+    private var currentCollection: DynamicCollection
+
+    /// Runs a read, again if `vacuum()` replaced the collection after the read had picked it up.
+    internal func readCollection<T>(_ read: (DynamicCollection) throws -> T) throws -> T {
+        while true {
+            let used = collection
+            do {
+                return try read(used)
+            } catch {
+                guard collection !== used else { throw error }
+            }
+        }
+    }
     public let name: String
     
     // MARK: - Process session key storage (see DATABASE_SESSION_KEY_LIFECYCLE.md)
@@ -633,7 +660,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             
             BlazeLogger.debug("Creating PageStore...")
             let store = try OpenProfileCollector.measure("open.page_store_init") {
-                try PageStore(fileURL: fileURL, key: key)
+                try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
             BlazeLogger.debug("PageStore created")
             
@@ -650,7 +677,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                                       password: password,
                                       kdfSalt: kdfSalt)
             }
-            self.collection = collection
+            self.currentCollection = collection
             BlazeLogger.debug("✅ DynamicCollection created")
             
             // Validate format version after collection is initialized
@@ -1115,16 +1142,8 @@ public final class BlazeDBClient: @unchecked Sendable {
 
             var ids: [UUID] = []
             try performSafeWrite {
-                #if !BLAZEDB_LINUX_CORE
-                // Use optimized batch insert (3-5x faster!)
+                // One commit for the whole batch, so a crash leaves all of it or none.
                 ids = try collection.insertBatch(preparedRecords)
-                #else
-                // Linux: Fallback to individual inserts
-                for record in preparedRecords {
-                    let id = try collection.insert(record)
-                    ids.append(id)
-                }
-                #endif
                 
                 // Log to transaction log
                 for (index, record) in preparedRecords.enumerated() where index < ids.count {
@@ -1238,16 +1257,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             var deletedCount = 0
             try performSafeWrite {
-                #if !BLAZEDB_LINUX_CORE
                 deletedCount = try collection.deleteBatch(allowedIDs)
-                #else
-                for id in allowedIDs {
-                    if try collection.fetch(id: id) != nil {
-                        try collection.delete(id: id)
-                        deletedCount += 1
-                    }
-                }
-                #endif
                 
                 // Log to transaction log
                 for id in allowedIDs {
@@ -1364,7 +1374,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let record = try collection.fetch(id: id)
+            let record = try readCollection { try $0.fetch(id: id) }
 
             // Filter out soft-deleted records
             if let record = record,
@@ -1420,14 +1430,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let records = try collection.fetchAll().filter { record in
-                // Exclude soft-deleted records
-                guard let isDeleted = record.storage["isDeleted"]?.boolValue else { return true }
-                return !isDeleted
-            }
-            let visibleRecords = shouldEnforceRLS
-                ? rls.filterRecords(operation: .select, records: records)
-                : records
+            let visibleRecords = visible(try readCollection { try $0.fetchAll() })
 
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1446,6 +1449,33 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
     
+    /// Reads every record, and says which ones could not be read and why.
+    ///
+    /// `fetchAll()` returns the readable records and logs the rest. Use this when a missing record
+    /// matters:
+    /// ```swift
+    /// let report = try db.readAll()
+    /// show(report.records)
+    /// for lost in report.unreadable { print(lost.id, lost.reason) }
+    ///
+    /// // All records or an error
+    /// let all = try db.readAll().requireComplete()
+    /// ```
+    /// Nothing is repaired or removed. With row-level security on, `unreadable` can list records
+    /// the current user may not see, because their contents are needed to decide that.
+    public func readAll() throws -> RecordReadReport {
+        try ensureNotClosed()
+        var report = try readCollection { try $0.readAll() }
+        report.records = visible(report.records)
+        return report
+    }
+
+    /// Without soft-deleted records and those the RLS select policy hides.
+    private func visible(_ records: [BlazeDataRecord]) -> [BlazeDataRecord] {
+        let kept = records.filter { $0.storage["isDeleted"]?.boolValue != true }
+        return shouldEnforceRLS ? rls.filterRecords(operation: .select, records: kept) : kept
+    }
+
     /// Get distinct values for a field
     /// - Parameter field: Field name to get unique values for
     /// - Returns: Array of unique field values
@@ -1521,7 +1551,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     public func update(id: UUID, with data: BlazeDataRecord) throws {
         try ensureNotClosed()
         // Get existing record for triggers
-        guard let existingRecord = try collection.fetch(id: id) else {
+        guard let existingRecord = try readCollection({ try $0.fetch(id: id) }) else {
             throw BlazeDBError.recordNotFound(id: id)
         }
 
@@ -1629,7 +1659,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         do {
             // Get existing record for triggers and foreign keys
             // Delete is idempotent: if record doesn't exist, return silently
-            guard let existingRecord = try collection.fetch(id: id) else {
+            guard let existingRecord = try readCollection({ try $0.fetch(id: id) }) else {
                 // Record doesn't exist - delete is idempotent, so just return
                 #if !BLAZEDB_LINUX_CORE
                 let duration = Date().timeIntervalSince(startTime) * 1000
@@ -1696,7 +1726,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// ```
     public func softDelete(id: UUID) throws {
         try ensureNotClosed()
-        guard let existingRecord = try collection.fetch(id: id) else {
+        guard let existingRecord = try readCollection({ try $0.fetch(id: id) }) else {
             throw BlazeDBError.recordNotFound(id: id)
         }
         try enforceRLS(.delete, record: existingRecord)
@@ -2099,23 +2129,24 @@ public final class BlazeDBClient: @unchecked Sendable {
         try collection.store.synchronize()
         try collection.store.checkpoint()
 
-        // Create crash-safe backup and mark transaction as open.
-        try createDurableTransactionBackups()
-        try writeDurableTransactionState(phase: "open")
-
         // Snapshot collection state under its barrier so the rollback baseline cannot
         // race concurrent reads or collection mutations.
         let snapshot = try collection.queue.sync(flags: .barrier) {
             let indexMap = collection.indexMap
+            // Rollback leaves the pages of a record it has no copy of as they are.
             var baselineRecords: [UUID: BlazeDataRecord] = [:]
-            for id in indexMap.keys {
-                if let record = try collection._fetchNoSync(id: id) {
-                    baselineRecords[id] = record
-                }
+            for record in try collection._fetchAllNoSync() {
+                if let id = record.storage["id"]?.uuidValue { baselineRecords[id] = record }
             }
             return (indexMap, collection.secondaryIndexes, baselineRecords,
                     collection.cachedDeletedPages, collection.nextPageIndex)
         }
+
+        // Create crash-safe backup and mark transaction as open. Nothing after this may throw: the
+        // next open restores the backup, and with it drops every write made in between.
+        try createDurableTransactionBackups()
+        try writeDurableTransactionState(phase: "open")
+
         transactionIndexMapSnapshot = snapshot.0
         transactionSecondaryIndexesSnapshot = snapshot.1
         transactionRecordSnapshot = snapshot.2

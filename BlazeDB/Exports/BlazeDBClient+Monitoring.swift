@@ -240,6 +240,7 @@ extension BlazeDBClient {
     }
     
     private func getStorageInfo() throws -> StorageInfo {
+        let collection = self.collection
         let (recordCount, totalPages) = collection.queue.sync {
             (collection.indexMap.count, collection.nextPageIndex)
         }
@@ -273,6 +274,7 @@ extension BlazeDBClient {
     }
     
     private func getPerformanceInfo() -> PerformanceInfo {
+        let collection = self.collection
         let (mvccEnabled, indexNames, indexCount) = collection.queue.sync {
             (
                 collection.mvccEnabled,
@@ -348,6 +350,7 @@ extension BlazeDBClient {
         var typeInference: [String: String] = [:]
         
         // Sample first 100 records to infer schema
+        let collection = self.collection
         let sampleIDs: [UUID] = collection.queue.sync {
             Array(collection.indexMap.keys.prefix(min(100, collection.indexMap.count)))
         }
@@ -458,6 +461,7 @@ extension BlazeDBClient {
         if shouldEnforceRLS {
             return (try? count()) ?? 0
         }
+        let collection = self.collection
         return collection.queue.sync { collection.indexMap.count }
     }
     

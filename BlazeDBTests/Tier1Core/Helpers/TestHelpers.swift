@@ -46,8 +46,7 @@ extension XCTestCase {
 
 /// Utility to count test files in temp directory
 class TestFileMonitor {
-    static func countBlazeDBFilesInTemp() -> Int {
-        let tempDir = FileManager.default.temporaryDirectory
+    static func countBlazeDBFiles(in tempDir: URL) -> Int {
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: tempDir,
             includingPropertiesForKeys: nil
@@ -73,8 +72,7 @@ class TestFileMonitor {
         return blazeFiles.count
     }
     
-    static func cleanupAllBlazeDBTestFiles() {
-        let tempDir = FileManager.default.temporaryDirectory
+    static func cleanupBlazeDBTestFiles(in tempDir: URL) {
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: tempDir,
             includingPropertiesForKeys: nil

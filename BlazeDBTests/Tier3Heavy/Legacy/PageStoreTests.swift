@@ -20,19 +20,24 @@ import Crypto
 
 final class PageStoreTests: XCTestCase {
 
+    var directory: URL!
     var tempURL: URL!
     var key: SymmetricKey!
     var store: PageStore!
 
     override func setUpWithError() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-        tempURL = tempDir.appendingPathComponent("test.blz")
+        // Its own directory: a log left next to a shared path belongs to another key, and open refuses it.
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("PageStoreTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        tempURL = directory.appendingPathComponent("test.blz")
         key = SymmetricKey(size: .bits256)
         store = try PageStore(fileURL: tempURL, key: key)
     }
 
     override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: tempURL)
+        store?.close()
+        store = nil
+        try? FileManager.default.removeItem(at: directory)
     }
 
     func testWriteAndReadPage() throws {

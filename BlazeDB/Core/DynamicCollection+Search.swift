@@ -40,32 +40,15 @@ extension DynamicCollection {
             BlazeLogger.info("Enabling search index on fields: \(fields)")
             let startTime = Date()
             
-            // Load existing index or create new one (prefer secure signed metadata).
-            let layout: StorageLayout
-            do {
-                layout = try StorageLayout.loadSecure(
-                    from: metaURL,
-                    signingKey: encryptionKey,
-                    password: password,
-                    salt: kdfSalt
-                )
-            } catch {
-                layout = try StorageLayout.load(from: metaURL)
-            }
-            let searchIndex = layout.searchIndex ?? InvertedIndex()
+            let searchIndex = cachedSearchIndex ?? InvertedIndex()
             
             // Build index from all existing records
             let allRecords = try _fetchAllNoSync()
             searchIndex.indexRecords(allRecords, fields: fields)
             
-            // Save to layout
-            var updatedLayout = layout
-            updatedLayout.searchIndex = searchIndex
-            updatedLayout.searchIndexedFields = fields
-            // Keep runtime cache in sync so immediate read-your-writes search works.
             cachedSearchIndex = searchIndex
             cachedSearchIndexedFields = fields
-            try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
+            try saveLayout()
             
             let duration = Date().timeIntervalSince(startTime)
             let stats = searchIndex.getStats()
@@ -81,22 +64,9 @@ extension DynamicCollection {
         try queue.sync(flags: .barrier) {
             BlazeLogger.info("Disabling search index")
             
-            var layout: StorageLayout
-            do {
-                layout = try StorageLayout.loadSecure(
-                    from: metaURL,
-                    signingKey: encryptionKey,
-                    password: password,
-                    salt: kdfSalt
-                )
-            } catch {
-                layout = try StorageLayout.load(from: metaURL)
-            }
-            layout.searchIndex = nil
-            layout.searchIndexedFields = []
             cachedSearchIndex = nil
             cachedSearchIndexedFields = []
-            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+            try saveLayout()
             
             BlazeLogger.info("Search index disabled, memory freed")
         }
@@ -105,36 +75,14 @@ extension DynamicCollection {
     /// Check if search is enabled
     public func isSearchEnabled() throws -> Bool {
         return try queue.sync {
-            let layout: StorageLayout
-            do {
-                layout = try StorageLayout.loadSecure(
-                    from: metaURL,
-                    signingKey: encryptionKey,
-                    password: password,
-                    salt: kdfSalt
-                )
-            } catch {
-                layout = try StorageLayout.load(from: metaURL)
-            }
-            return layout.searchIndex != nil
+            return cachedSearchIndex != nil
         }
     }
     
     /// Get search index statistics
     public func getSearchStats() throws -> IndexStats? {
         return try queue.sync {
-            let layout: StorageLayout
-            do {
-                layout = try StorageLayout.loadSecure(
-                    from: metaURL,
-                    signingKey: encryptionKey,
-                    password: password,
-                    salt: kdfSalt
-                )
-            } catch {
-                layout = try StorageLayout.load(from: metaURL)
-            }
-            return layout.searchIndex?.getStats()
+            return cachedSearchIndex?.getStats()
         }
     }
     
@@ -144,18 +92,7 @@ extension DynamicCollection {
             BlazeLogger.info("Rebuilding search index")
             let startTime = Date()
             
-            var layout: StorageLayout
-            do {
-                layout = try StorageLayout.loadSecure(
-                    from: metaURL,
-                    signingKey: encryptionKey,
-                    password: password,
-                    salt: kdfSalt
-                )
-            } catch {
-                layout = try StorageLayout.load(from: metaURL)
-            }
-            guard !layout.searchIndexedFields.isEmpty else {
+            guard !cachedSearchIndexedFields.isEmpty else {
                 BlazeLogger.warn("No indexed fields configured, skipping rebuild")
                 return
             }
@@ -163,12 +100,10 @@ extension DynamicCollection {
             // Clear and rebuild
             let newIndex = InvertedIndex()
             let allRecords = try _fetchAllNoSync()
-            newIndex.indexRecords(allRecords, fields: layout.searchIndexedFields)
+            newIndex.indexRecords(allRecords, fields: cachedSearchIndexedFields)
             
-            layout.searchIndex = newIndex
             cachedSearchIndex = newIndex
-            cachedSearchIndexedFields = layout.searchIndexedFields
-            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+            try saveLayout()
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Search index rebuilt in \(String(format: "%.2f", duration))s")
@@ -231,6 +166,7 @@ extension DynamicCollection {
     /// - Throws: If search fails
     public func searchOptimized(query: String, in fields: [String], config: SearchConfig? = nil) throws -> [FullTextSearchResult] {
         return try queue.sync {
+            try requireOpen()
             var effectiveFields = fields
             if effectiveFields.isEmpty {
                 effectiveFields = cachedSearchIndexedFields
@@ -278,8 +214,10 @@ extension DynamicCollection {
             
             // Fetch only matching records
             var results: [FullTextSearchResult] = []
-            for (id, score) in scoredIDs {
-                if let record = try? _fetchNoSync(id: id) {
+            let scores = Dictionary(scoredIDs.map { ($0.0, $0.1) }, uniquingKeysWith: { first, _ in first })
+            let listed = scoredIDs.map { $0.0 }.filter { indexMap[$0] != nil }
+            for record in try RecordReadReport(reading: listed, with: _fetchNoSync).readableRecords() {
+                if let id = record.storage["id"]?.uuidValue, let score = scores[id] {
                     // Extract actual matches for display
                     var matches: [String: [String]] = [:]
                     for field in effectiveFields {
@@ -335,47 +273,27 @@ extension DynamicCollection {
         } else {
             BlazeLogger.info("Record count (\(recordCount)) < threshold (\(threshold)), will enable later")
             // Store threshold in metadata for future checks
-            var layout: StorageLayout
-            do {
-                layout = try StorageLayout.loadSecure(
-                    from: metaURL,
-                    signingKey: encryptionKey,
-                    password: password,
-                    salt: kdfSalt
-                )
-            } catch {
-                layout = try StorageLayout.load(from: metaURL)
-            }
-            layout.metaData["_searchAutoThreshold"] = .int(threshold)
-            layout.metaData["_searchAutoFields"] = .array(fields.map { .string($0) })
-            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+            var meta = try fetchMeta()
+            meta["_searchAutoThreshold"] = .int(threshold)
+            meta["_searchAutoFields"] = .array(fields.map { .string($0) })
+            try updateMeta(meta)
         }
     }
     
     /// Internal: Check if auto-indexing threshold has been reached
     internal func checkAutoIndexThreshold() throws {
-        let layout: StorageLayout
-        do {
-            layout = try StorageLayout.loadSecure(
-                from: metaURL,
-                signingKey: encryptionKey,
-                password: password,
-                salt: kdfSalt
-            )
-        } catch {
-            layout = try StorageLayout.load(from: metaURL)
-        }
+        let meta = try fetchMeta()
         
         // Check if auto-indexing is configured
-        guard let thresholdField = layout.metaData["_searchAutoThreshold"],
+        guard let thresholdField = meta["_searchAutoThreshold"],
               case .int(let threshold) = thresholdField,
-              let fieldsField = layout.metaData["_searchAutoFields"],
+              let fieldsField = meta["_searchAutoFields"],
               case .array(let fieldValues) = fieldsField else {
             return // Auto-indexing not configured
         }
         
         // Already indexed?
-        if layout.searchIndex != nil {
+        if cachedSearchIndex != nil {
             return
         }
         

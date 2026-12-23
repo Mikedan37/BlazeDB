@@ -235,6 +235,13 @@ public class VersionManager {
         versions[recordID] = recordVersions
     }
     
+    /// Pages of every version of a record.
+    internal func pages(of recordID: UUID) -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return versions[recordID]?.flatMap { $0.diskPageIndices } ?? []
+    }
+
     /// MVCC delete frees the record's pages itself, so it takes every version of
     /// the record out of the version store at the same time and gets their pages
     /// back. Version GC then never frees those pages a second time, after another

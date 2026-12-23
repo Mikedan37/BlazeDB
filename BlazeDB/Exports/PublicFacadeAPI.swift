@@ -33,10 +33,11 @@ public enum BlazeDB {
 
 public final class BlazeNamespaceQueryBuilder: @unchecked Sendable {
     private var builder: QueryBuilder
+    private let namespace: String
 
     fileprivate init(db: BlazeDBClient, namespace: String) {
-        let norm = namespace.lowercased()
-        self.builder = db.query().where { BlazeRecordKind.recordMatchesNamespace($0, normalizedNamespace: norm) }
+        self.namespace = namespace.lowercased()
+        self.builder = db.query()
     }
 
     @discardableResult
@@ -70,6 +71,15 @@ public final class BlazeNamespaceQueryBuilder: @unchecked Sendable {
         return self
     }
 
+    /// The rows of this namespace. When it names `T`, also those stored under a previous name of `T`.
+    private func rows<T: BlazeStorable>(of type: T.Type) -> QueryBuilder {
+        let known = BlazeRecordKind.names(of: type)
+        let names = known.contains(namespace) ? known : [namespace]
+        return builder.where { record in
+            names.contains { BlazeRecordKind.recordMatchesNamespace(record, normalizedNamespace: $0) }
+        }
+    }
+
     /// Execute and decode all matching rows as a typed array.
     ///
     /// ```swift
@@ -78,20 +88,20 @@ public final class BlazeNamespaceQueryBuilder: @unchecked Sendable {
     ///     .all()
     /// ```
     public func all<T: BlazeStorable>() throws -> [T] {
-        try builder.all().compactMap { try? T.fromBlazeRecord($0) }
+        TypedRows<T>(also: namespace).decode(try rows(of: T.self).all())
     }
 
     public func all<T: BlazeStorable>() async throws -> [T] {
-        try await builder.all().compactMap { try? T.fromBlazeRecord($0) }
+        TypedRows<T>(also: namespace).decode(try await rows(of: T.self).all())
     }
 
     /// Execute and decode the first matching row, or `nil`.
     public func first<T: BlazeStorable>() throws -> T? {
-        try builder.limit(1).all().compactMap { try? T.fromBlazeRecord($0) }.first
+        TypedRows<T>(also: namespace).decode(try rows(of: T.self).limit(1).all()).first
     }
 
     public func first<T: BlazeStorable>() async throws -> T? {
-        try await builder.limit(1).all().compactMap { try? T.fromBlazeRecord($0) }.first
+        TypedRows<T>(also: namespace).decode(try await rows(of: T.self).limit(1).all()).first
     }
 }
 
@@ -144,7 +154,9 @@ extension BlazeDBClient {
         guard let record = try fetch(id: id) else { return nil }
         if let ns {
             let want = ns.lowercased()
-            if let have = record.storage[BlazeRecordKind.storageKey]?.stringValue?.lowercased(), have != want {
+            let names = BlazeRecordKind.names(of: T.self)
+            if let have = record.storage[BlazeRecordKind.storageKey]?.stringValue?.lowercased(), have != want,
+               !(names.contains(want) && names.contains(have)) {
                 return nil
             }
         }

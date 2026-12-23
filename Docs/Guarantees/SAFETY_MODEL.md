@@ -10,7 +10,7 @@ This document exists to calm fear and set expectations.
 
 ### What BlazeDB Guarantees
 
-**After a crash (SIGKILL, power loss, kernel panic):**
+**After a crash (SIGKILL, power loss, kernel panic; see [the difference](#process-crash-and-power-loss)):**
 
 1. **All committed writes survive**
 - If `persist()` was called, data is on disk
@@ -28,8 +28,9 @@ This document exists to calm fear and set expectations.
 
 ### What BlazeDB Does NOT Guarantee
 
-- **In-flight writes may be lost** if crash occurs before `persist()` or `close()`
-- **Metadata updates** may be lost if crash occurs mid-update (the previous catalog stays in place)
+- **A write that has not returned yet** may be missing after a crash. One that returned is in the write-ahead log and survives a crash of the process, with MVCC on or off
+- **The last moments before a power loss** may be missing on Apple platforms. BlazeDB uses `fsync`, which does not force the drive to write out its own cache
+- **Settings changes** (schema version, index definitions) may be missing if the crash happens before that call returned; the previous catalog stays in place
 - **Concurrent process writers** are not supported; a second writer must fail with a clear lock error rather than proceed
 
 ---
@@ -61,31 +62,27 @@ This document exists to calm fear and set expectations.
 
 ---
 
-## Power Loss Behavior
+## Process Crash and Power Loss
 
-### What Happens
+These are different events with different guarantees.
 
-1. **Process terminates immediately** (no cleanup)
-2. **WAL contains committed writes** (if `persist()` was called)
-3. **On next open:**
-- WAL is replayed
-- Committed writes are restored
-- Uncommitted writes are discarded
+| | Process dies (crash, SIGKILL, iOS ends the app) | Power loss or kernel panic |
+|---|---|---|
+| A write that returned | Kept | Kept on Linux if the drive honors `fsync`. On Apple platforms the last moments can be lost |
+| A write or transaction in progress | All of it or nothing | All of it or nothing |
+| Consistency | Opens in the state of the last kept commit | The same. If the drive wrote things out of order and damaged the log or catalog, open refuses and changes nothing |
 
-### What You'll See
+**Why they differ.** Every commit is written to the write-ahead log and handed over with `fsync` before the call returns. The operating system then has the data, and a dead process cannot take it back. On Apple platforms `fsync` does not force the drive to empty its own cache; only `F_FULLFSYNC` does, and BlazeDB does not use it because of its cost per commit. A sudden loss of power can therefore take the most recent commits. `persist()` uses the same `fsync`.
 
-**On next open after power loss:**
+**On the next open** the commits in the log are applied to the last saved catalog, and unfinished ones are dropped. This needs no `persist()`.
 
-- Database opens successfully (no corruption)
-- All committed data is present
-- Uncommitted transactions are rolled back
-- Health status is OK (unless corruption detected)
+What the tests cover: `CrashRecoveryModelTests` cuts the log at every commit and in the middle of commits, and combines it with every saved catalog version. Processes are also killed with SIGKILL. A real power loss, with a drive that reorders writes, is not tested.
 
-**If corruption is detected:**
+### Opening with an older BlazeDB version
 
-- Database refuses to open
-- Error message explains what happened
-- Recovery instructions provided
+The catalog on disk can be up to 100 changes behind the log. This version catches up on open. Versions up to 2.8.2 do not: they clear the log and keep the older catalog, so those changes are missing.
+
+This only matters when the process died and an older version opens the database next, for example after going back to an earlier app build. `persist()` and `close()` save the complete catalog. If your users may go back, call `persist()` when the app moves to the background, or open the database once with this version first.
 
 ---
 
@@ -152,6 +149,19 @@ This document exists to calm fear and set expectations.
 - Refuses to open when the catalog (`.meta`) is damaged, missing next to existing data, or when the data file is gone: `BlazeDBError.corruptedData`
 - Refuses with `BlazeDBError.permissionDenied` when the catalog cannot be read right now, for example on a locked iPhone. Try again later
 - Changes no file in either case, and never replaces the database with an empty one
+
+**When single records are damaged** the database opens and the other records stay readable:
+
+| Read | Damaged record |
+|---|---|
+| `fetchAll()`, `fetchBatch(ids:)` on a collection, queries | Left out, with an error in the log that names it |
+| `readAll()` | Listed in `unreadable` with its id and a reason |
+| `readAll().requireComplete()` | Throws `BlazeDBError.corruptedData` |
+| `fetch(id:)`, `update`, `delete(id:)` | Throws. `deleteMany(ids:)` removes the record |
+| `beginTransaction()` | Works; rollback leaves the record's pages as they are |
+| `vacuum()` | Refuses, because compacting would remove it |
+
+The reason tells damage (`damaged`, `authenticationFailed`) from a record this version cannot decode (`undecodable`, `unsupportedVersion`), a page that is empty (`empty`) and a file that cannot be read right now (`inaccessible`). When the system denies access to the file, as on a locked iPhone, all of these reads throw, except `readAll()`, which reports it. No read repairs, overwrites or removes a record.
 
 **What you can do:**
 - Restore from backup (export/restore)

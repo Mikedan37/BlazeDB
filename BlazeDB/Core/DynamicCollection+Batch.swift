@@ -8,8 +8,6 @@
 //  Created by Michael Danylchuk on 7/1/25.
 //
 
-#if !BLAZEDB_LINUX_CORE
-
 import Foundation
 
 // MARK: - Optimized Batch Operations
@@ -38,7 +36,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch insert too large: \(records.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        return try queue.sync(flags: .barrier) {
+        return try write {
             BlazeLogger.info("Batch insert: \(records.count) records")
             let startTime = Date()
             let writeProfile = WriteProfileCollector.isEnabled
@@ -61,7 +59,7 @@ extension DynamicCollection {
             // Page allocation uses the in-memory free list. Loading the signed
             // catalog here decodes every record's index entry.
             var layout = WriteProfileCollector.measure("transaction.setup") {
-                mutationLayoutFromMemory()
+                pageAllocationLayout()
             }
             if mvccEnabled && !layout.deletedPages.isEmpty {
                 drainCachedDeletedPagesIntoMVCC()
@@ -494,7 +492,9 @@ extension DynamicCollection {
             // Phase 2.5: Clear fetchAll cache (new records were inserted!)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 2.6 - Clearing fetchAll cache...")
             // Keep fetch paths consistent with single-record insert behavior.
+            #if !BLAZEDB_LINUX_CORE
             clearFetchAllCache()
+            #endif
             
             // Invalidate ordering index cache (new records may change sort order)
             if supportsOrdering() {
@@ -505,27 +505,9 @@ extension DynamicCollection {
             // Phase 3: Update search index (batch mode)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Updating search index...")
             let searchStart = Date()
-            // CRITICAL: Use loadSecure to maintain signature consistency
-            // Use inline salt since defaultSalt is fileprivate
-            if let layout = try? StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt),
-               let index = layout.searchIndex,
-               !layout.searchIndexedFields.isEmpty {
-                // Batch index all records at once
-                index.indexRecords(insertedRecords, fields: layout.searchIndexedFields)
-                // Keep runtime cache consistent so search sees batch writes immediately.
-                cachedSearchIndex = index
-                cachedSearchIndexedFields = layout.searchIndexedFields
-                
-                var updatedLayout = layout
-                updatedLayout.searchIndex = index
-                do {
-                    // CRITICAL: Use saveSecure to maintain HMAC signature protection
-                    // This ensures signature verification succeeds on next database open
-                    try updatedLayout.saveSecure(to: metaURL, signingKey: encryptionKey)
-                } catch {
-                    // Log warning but don't fail batch insert - search index update is non-critical
-                    BlazeLogger.warn("⚠️ Failed to save search index after batch insert: \(error)")
-                }
+            // Phase 4 saves the index together with the rest of the catalog.
+            if let index = cachedSearchIndex, !cachedSearchIndexedFields.isEmpty {
+                index.indexRecords(insertedRecords, fields: cachedSearchIndexedFields)
             }
             let searchDuration = Date().timeIntervalSince(searchStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 3 - Search index update complete in \(String(format: "%.2f", searchDuration * 1000))ms")
@@ -534,8 +516,6 @@ extension DynamicCollection {
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Saving layout metadata...")
             let saveStart = Date()
             // Update layout with current state before saving
-            layout.indexMap = indexMap  // indexMap is already [UUID: [Int]] format
-            layout.secondaryIndexes = StorageLayout.fromRuntimeIndexes(secondaryIndexes)
             // CRITICAL: layout.deletedPages was already updated by allocatePage() calls
             // Make sure nextPageIndex is correctly set (it was updated by allocatePage)
             // CRITICAL: nextPageIndex should be max(layout.nextPageIndex, maxUsedPage + 1)
@@ -575,7 +555,9 @@ extension DynamicCollection {
                 BlazeLogger.debug("📦 [INSERT] Batch: Filtered out \(deletedPagesBeforeFilter - deletedPagesAfterFilter) pages from deletedPages")
             }
             // Use secure save if password is available
-            try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+            nextPageIndex = layout.nextPageIndex
+            cachedDeletedPages = layout.deletedPages
+            saveCatalogAfterDurableWrite()
             let saveDuration = Date().timeIntervalSince(saveStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Layout save complete in \(String(format: "%.2f", saveDuration * 1000))ms")
             // Update in-memory nextPageIndex to match layout
@@ -603,7 +585,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch update too large: \(updates.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        try queue.sync(flags: .barrier) {
+        try write {
             BlazeLogger.info("Batch update: \(updates.count) records")
             let startTime = Date()
             
@@ -612,8 +594,7 @@ extension DynamicCollection {
             }
             
             // Save metadata once
-            try saveLayout()
-            unsavedChanges = 0
+            saveCatalogAfterDurableWrite()
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Batch update complete: \(updates.count) records in \(String(format: "%.2f", duration * 1000))ms")
@@ -642,7 +623,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch delete too large: \(ids.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        return try queue.sync(flags: .barrier) {
+        return try write {
             BlazeLogger.info("Batch delete: \(ids.count) records")
             let startTime = Date()
             
@@ -673,7 +654,6 @@ extension DynamicCollection {
             }
             
             // CRITICAL: Backup state for rollback
-            let indexMapBackup = indexMap
             let secondaryIndexesBackup = secondaryIndexes
             
             // Remove from secondary indexes BEFORE deleting pages
@@ -701,10 +681,7 @@ extension DynamicCollection {
             // OPTIMIZATION: Batch delete all pages in a single sync block
             do {
                 if !pagesToDelete.isEmpty {
-                    // Use public deletePage API instead of accessing private properties
-                    for pageIndex in pagesToDelete {
-                        try? PageStore.deletePage(store)(index: pageIndex)
-                    }
+                    try store.deletePages(pagesToDelete)
                 }
                 
                 // CRITICAL: Synchronize before updating indexMap to ensure deletion is persisted
@@ -724,16 +701,7 @@ extension DynamicCollection {
             }
             
             // Save metadata once (instead of N times)
-            do {
-                try saveLayout()
-                unsavedChanges = 0
-            } catch {
-                // CRITICAL: Rollback indexMap if saveLayout() fails
-                BlazeLogger.error("❌ [DELETE] Batch: saveLayout() failed, rolling back indexMap: \(error)")
-                indexMap = indexMapBackup
-                secondaryIndexes = secondaryIndexesBackup
-                throw error
-            }
+            saveCatalogAfterDurableWrite()
             
             // CRITICAL: Clear caches AFTER saveLayout() succeeds
             // This ensures caches are only cleared if the operation is fully persisted
@@ -751,5 +719,3 @@ extension DynamicCollection {
         }
     }
 }
-
-#endif // !BLAZEDB_LINUX_CORE

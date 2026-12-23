@@ -31,11 +31,11 @@ final class WALTransactionAtomicityTests: XCTestCase {
         let store = try PageStore(fileURL: url, key: key)
         try store.writePageUnsynchronized(index: 0, plaintext: Data("uncommitted".utf8))
         store.simulateCrashForTests()
+        XCTAssertGreaterThan(fileSize(walURL(url)), 0, "The complete page record can be on disk")
 
         let recovered = try PageStore(fileURL: url, key: key)
         defer { recovered.close() }
         XCTAssertNil(try recovered.readPage(index: 0))
-        XCTAssertGreaterThan(fileSize(walURL(url)), 0, "The complete page record can be on disk")
     }
 
     func testTornCommitMarkerIsNotRecovered() throws {
