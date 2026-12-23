@@ -38,7 +38,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch insert too large: \(records.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        return try queue.sync(flags: .barrier) {
+        return try write {
             BlazeLogger.info("Batch insert: \(records.count) records")
             let startTime = Date()
             let writeProfile = WriteProfileCollector.isEnabled
@@ -603,7 +603,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch update too large: \(updates.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        try queue.sync(flags: .barrier) {
+        try write {
             BlazeLogger.info("Batch update: \(updates.count) records")
             let startTime = Date()
             
@@ -642,7 +642,7 @@ extension DynamicCollection {
             throw BlazeDBError.invalidQuery(reason: "Batch delete too large: \(ids.count) records (max: 100,000). Split into smaller batches.")
         }
         
-        return try queue.sync(flags: .barrier) {
+        return try write {
             BlazeLogger.info("Batch delete: \(ids.count) records")
             let startTime = Date()
             

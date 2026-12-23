@@ -487,8 +487,8 @@ public final class PageStore: @unchecked Sendable {
 
     private func _replayLegacyWAL() throws {
         guard let wal = self.wal else { return }
-        let commits = try wal.replayGroups()
-        let entries = commits.flatMap { $0 }
+        let commits = try wal.replayCommits()
+        let entries = commits.flatMap(\.pages)
         guard !entries.isEmpty else {
             // Nothing was committed. Drop a torn tail, or the next commit lands behind it and
             // the replay after that sees damage in the middle of the log.
@@ -560,9 +560,9 @@ public final class PageStore: @unchecked Sendable {
             throw RecoveryError.walReplayFsyncFailed(underlying: error)
         }
 
-        guard !catalogOwnsWAL else {
-            recoveredCommits = commits
-            return
+        if catalogOwnsWAL {
+            recoveredCommits = commits.filter(\.logsDeletes).map(\.pages)
+            guard recoveredCommits.isEmpty else { return }
         }
         try wal.clear()
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (legacy)")
@@ -857,18 +857,28 @@ public final class PageStore: @unchecked Sendable {
         try queue.sync(flags: .barrier) {
             try ensureOpenLocked()
             let zeroed = Data(repeating: 0, count: pageSize)
-            let ownCommit = stagedPageImages.isEmpty
             // The WAL may hold an older image of these pages. Checkpoint and replay would copy
             // it back, so the deleted record would return. Record the zeroed pages there too.
-            for index in indexes {
-                try _noteMainFilePageImageLocked(index: index, buffer: zeroed)
-            }
-            // Commit before touching the main file, so a crash leaves the whole record or none
-            // of it. When another write is still open, its caller commits both.
-            if ownCommit, let wal {
-                try wal.commitPendingGroup()
-                try wal.sync()
-                publishStagedWALPagesLocked()
+            if let wal, stagedPageImages.isEmpty {
+                // Commit before anything else changes, here or in the main file. A crash then
+                // leaves the whole record or none of it, and an error leaves the record in place.
+                do {
+                    for index in indexes { try wal.appendDeferred(pageIndex: index, data: zeroed) }
+                    try wal.commitPendingGroup()
+                    try wal.sync()
+                } catch {
+                    wal.abortPendingGroup()
+                    throw error
+                }
+                for index in indexes {
+                    pageCache.remove(index)
+                    uncheckpointedPlaintext.removeValue(forKey: index)
+                    uncheckpointedPageImages[index] = zeroed
+                    logicalPageCount = max(logicalPageCount, index + 1)
+                }
+            } else {
+                // Part of a write that is still open; its caller commits both.
+                for index in indexes { try _noteMainFilePageImageLocked(index: index, buffer: zeroed) }
             }
             for index in indexes {
                 try atomicWrite(offset: off_t(index * pageSize), data: zeroed)

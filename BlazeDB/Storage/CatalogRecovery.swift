@@ -69,7 +69,8 @@ extension PageStore {
         for name in layout.secondaryIndexes.keys where result.secondaryIndexDefinitions[name] == nil {
             result.secondaryIndexDefinitions[name] = name.components(separatedBy: "+")
         }
-        result.secondaryIndexes = [:]
+        // Present but empty: open fills them, and inserts only maintain indexes that are present.
+        result.secondaryIndexes = result.secondaryIndexDefinitions.mapValues { _ in [:] }
         BlazeLogger.info("Recovered \(recoveredCommits.count) commits: \(layout.indexMap.count) records in the saved catalog, \(result.indexMap.count) now")
         return result
     }

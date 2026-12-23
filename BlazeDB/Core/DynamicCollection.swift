@@ -152,6 +152,19 @@ public final class DynamicCollection {
     internal var layoutSignatureVerified: Bool = true
     private var closed: Bool = false
     
+    /// Runs one write operation. When it throws, the pages it logged so far are taken back, or the
+    /// next commit would include them and recovery would find records the caller was told failed.
+    internal func write<T>(_ body: () throws -> T) rethrows -> T {
+        try queue.sync(flags: .barrier) {
+            do {
+                return try body()
+            } catch {
+                store.abortUncommittedWALGroup()
+                throw error
+            }
+        }
+    }
+
     private func applyLayoutFromStorage(_ layout: StorageLayout) {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap
@@ -451,7 +464,8 @@ public final class DynamicCollection {
                                     unreadableRecords += 1
                                     // Fail fast: a poisoned store can make init spend seconds rebuilding indexes
                                     // from unreadable records. Abort rebuild and keep runtime responsive.
-                                    if unreadableRecords >= 1 {
+                                    // After a recovery the saved entries are gone, so a partial index is the best one.
+                                    if !recovered {
                                         abortedRebuild = true
                                         BlazeLogger.warn("⚠️ [INIT] Aborting rebuild for index '\(compoundKey)' after \(unreadableRecords) unreadable records (total records: \(self.indexMap.count))")
                                         break
@@ -777,7 +791,7 @@ public final class DynamicCollection {
         public func insert(_ data: BlazeDataRecord) throws -> UUID {
             // MVCC Path: Use versioned insert with snapshot isolation
             if mvccEnabled {
-                return try queue.sync(flags: .barrier) {
+                return try write {
                     var document = data.storage
                     let id: UUID
                     if let providedID = document["id"]?.uuidValue {
@@ -882,7 +896,7 @@ public final class DynamicCollection {
             // Legacy Path: Original single-version implementation
             let lockRequestMs = Self.writeForensicsEnabled ? Self.monotonicNowMs() : 0.0
             let writeProfile = WriteProfileCollector.isEnabled
-            return try queue.sync(flags: .barrier) {
+            return try write {
                 let forensicsEnabled = Self.writeForensicsEnabled
                 let totalStartMs = Self.monotonicNowMs()
                 let lockWaitMs = forensicsEnabled ? (Self.monotonicNowMs() - lockRequestMs) : 0.0
@@ -1358,7 +1372,7 @@ public final class DynamicCollection {
         public func update(id: UUID, with data: BlazeDataRecord) throws {
             // MVCC Path: Create new version for update
             if mvccEnabled {
-                try queue.sync(flags: .barrier) {
+                try write {
                     // Read current version
                     let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
                     guard let current = try tx.read(recordID: id) else {
@@ -1476,7 +1490,7 @@ public final class DynamicCollection {
             }
             
             // Legacy Path: Original implementation — barrier on all platforms (insert/delete already do).
-            try queue.sync(flags: .barrier) {
+            try write {
                 try _updateNoSync(id: id, with: data)
             }
         }
@@ -1696,14 +1710,14 @@ public final class DynamicCollection {
         public func delete(id: UUID, record: BlazeDataRecord? = nil) throws {
             // MVCC Path: Mark version as deleted
             if mvccEnabled {
-                try queue.sync(flags: .barrier) {
+                try write {
                     // Get page indices BEFORE removing from indexMap
                     let pageIndices = indexMap[id]
                     
                     let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
                     try tx.delete(recordID: id)
                     // Without this, recovery finds the record in the WAL and brings it back.
-                    try store.emptyPagesOnRecovery(pageIndices ?? [])
+                    try store.emptyPagesOnRecovery(Array(Set(pageIndices ?? []).union(versionManager.pages(of: id))))
                     try tx.commit()
                     // From here the delete owns every page of every version of this record
                     // (freed below). Dropping the versions keeps version GC from freeing them
@@ -1817,7 +1831,7 @@ public final class DynamicCollection {
             // Legacy Path: Original implementation
             // OPTIMIZATION: Pass record to avoid double-fetch
             // Legacy delete mutates shared indexes/layout state and must be serialized as a writer.
-            try queue.sync(flags: .barrier) {
+            try write {
                 try _deleteNoSync(id: id, record: record)
             }
         }

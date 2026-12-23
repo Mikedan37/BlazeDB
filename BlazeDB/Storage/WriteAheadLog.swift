@@ -61,6 +61,13 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// On-disk bytes of page records not yet covered by a commit record.
     private var openGroupRaw: [Data] = []
     private var nextTransactionID: UInt32 = 1
+    /// End of the last commit that was synced. A failed or abandoned group is cut off here.
+    private var durableOffset: off_t = 0
+
+    /// Set in the transaction id of commits written by versions that also log deletes. Older
+    /// versions ignore the id, and their commits lack this bit: a WAL of theirs can hold a record
+    /// that was deleted later, so it cannot be used to extend the catalog.
+    private static let logsDeletes: UInt32 = 0x8000_0000
 
     /// Fixed size of a commit record. Tests use this to locate records.
     internal static let commitRecordSize = 20
@@ -95,6 +102,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
         // Seek to end so appends go to the right place
         self.currentOffset = lseek(fd, 0, SEEK_END)
+        self.durableOffset = currentOffset
     }
 
     // MARK: - Append
@@ -112,9 +120,16 @@ internal final class WriteAheadLog: @unchecked Sendable {
     }
 
     /// Drop page records that were appended but not committed.
-    /// Their bytes may already be in the file. A later commit does not cover them.
+    /// Also undoes a commit whose sync failed, so an operation that threw does not take effect later.
     func abortPendingGroup() {
         openGroupRaw.removeAll()
+        guard fd >= 0, currentOffset > durableOffset else { return }
+        guard ftruncate(fd, durableOffset) == 0 else {
+            BlazeLogger.error("Could not cut an abandoned group off the WAL: \(String(cString: strerror(errno)))")
+            return
+        }
+        currentOffset = durableOffset
+        needsFsync = true
     }
 
     /// Append a commit record for the current page group. Does not fsync.
@@ -131,7 +146,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
             chainInput.append(raw)
         }
         let chainCRC = crc32Checksum(chainInput)
-        let txnID = nextTransactionID
+        let txnID = nextTransactionID | Self.logsDeletes
 
         var record = Data(capacity: walCommitRecordSize)
         var magic = walCommitMagic.littleEndian
@@ -170,6 +185,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
             IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: 0)
             WriteProfileCollector.addSyscall(kind: .fsync)
             needsFsync = false
+            if openGroupRaw.isEmpty { durableOffset = currentOffset }
         }
     }
 
@@ -281,11 +297,17 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// is mid-log corruption: throw `WALError.midLogCorruption` so the caller does
     /// not apply a prefix and then `clear()` the unread tail.
     func replay() throws -> [(pageIndex: Int, data: Data)] {
-        try replayGroups().flatMap { $0 }
+        try replayCommits().flatMap(\.pages)
+    }
+
+    struct Commit {
+        let pages: [(pageIndex: Int, data: Data)]
+        /// Whether the version that wrote this commit logs deletes, see `logsDeletes`.
+        let logsDeletes: Bool
     }
 
     /// The same records, one element per commit, in commit order.
-    func replayGroups() throws -> [[(pageIndex: Int, data: Data)]] {
+    func replayCommits() throws -> [Commit] {
         guard fd >= 0 else { return [] }
 
         var st = stat()
@@ -299,7 +321,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
             let raw: Data
         }
 
-        var committed: [[(pageIndex: Int, data: Data)]] = []
+        var committed: [Commit] = []
         var pending: [PendingPage] = []
         var offset = 0
 
@@ -339,7 +361,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
                     try stopOrThrowMidLog(fileSize: fileSize, after: nextOffset, reason: "commit chain CRC mismatch at offset \(offset)")
                     break
                 }
-                committed.append(group.map { (pageIndex: $0.pageIndex, data: $0.data) })
+                let txnID = record.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }
+                committed.append(Commit(
+                    pages: group.map { (pageIndex: $0.pageIndex, data: $0.data) },
+                    logsDeletes: txnID & Self.logsDeletes != 0
+                ))
                 pending.removeAll()
                 offset = nextOffset
                 continue
@@ -453,6 +479,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         }
         IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: 0, context: ["phase": "clear"])
         currentOffset = 0
+        durableOffset = 0
         needsFsync = false
         openGroupRaw.removeAll()
     }

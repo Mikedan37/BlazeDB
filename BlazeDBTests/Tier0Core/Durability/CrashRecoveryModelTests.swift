@@ -255,5 +255,125 @@ final class CrashRecoveryModelTests: XCTestCase {
         XCTAssertEqual(try again.fetchAll().count, 0)
         try again.close()
     }
+
+    // MARK: - Operations that throw
+
+    /// A write that threw must not take effect later, and must not keep the next one from being durable.
+    func testFailedBatchLeavesNothingForRecovery() throws {
+        for mvcc in [false, true] {
+            try setUpWithError()
+            let run = try runWorkload(mvcc: mvcc, writes: 10)
+            var model = try XCTUnwrap(run.steps.last).model
+            let ids = model.keys.sorted { $0.uuidString < $1.uuidString }
+            var duplicate = record(1, large: false).storage
+            duplicate["id"] = .uuid(ids[0])
+            let batch = [record(9_001, large: false), record(9_002, large: true), BlazeDataRecord(duplicate)]
+            XCTAssertThrowsError(try run.db.insertMany(batch))
+            try run.db.delete(id: ids[1])
+            model[ids[1]] = nil
+            XCTAssertThrowsError(try run.db.insertMany(batch))
+            model[try run.db.insert(record(9_003, large: false))] = 9_003
+            run.db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(run.db) {
+                let db = try open()
+                try assertHolds(model, db, "mvcc=\(mvcc)")
+                try db.close()
+            }
+            tearDown()
+        }
+        try setUpWithError()
+    }
+
+    func testDeleteAfterRecoveryOfAnEmptyIndexKeepsTheIndexWorking() throws {
+        let db = try open()
+        try db.collection.createIndex(on: "group")
+        try db.persist()
+        let id = try db.insert(record(1, large: false))
+        try db.delete(id: id)
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            let again = try open()
+            try again.insert(record(4, large: false))
+            XCTAssertEqual(try again.collection.fetch(byIndexedField: "group", value: "g1").count, 1)
+            try again.close()
+        }
+    }
+
+    /// Older versions did not log deletes, so their WAL must not add records to the catalog.
+    func testWALOfAnOlderVersionDoesNotBringBackDeletedRecords() throws {
+        let run = try runWorkload(mvcc: true)
+        let last = try XCTUnwrap(run.steps.last)
+        var wal = read("wal")
+        try run.db.collection.queue.sync(flags: .barrier) { try run.db.collection.saveLayout() }
+        let catalog = read("meta"), data = read("blazedb")
+        run.db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(run.db) {
+            var offset = 0, commits = 0
+            var old = Data()
+            while offset < wal.count {
+                if wal[offset..<(offset + 4)].elementsEqual("CLAW".utf8) {
+                    var head = Data(wal[offset..<(offset + 16)])
+                    XCTAssertEqual(head[7] & 0x80, 0x80, "this version marks its commits")
+                    head[7] &= 0x7F
+                    var crc = crc32Checksum(head).littleEndian
+                    old += head + Data(bytes: &crc, count: 4)
+                    offset += 20
+                    commits += 1
+                } else {
+                    let end = offset + 16 + 4096
+                    let page = wal[offset..<end]
+                    // Leave out what an older version did not write: the emptied pages.
+                    old += page
+                    offset = end
+                }
+            }
+            XCTAssertGreaterThan(commits, 0)
+            wal = old
+            try wal.write(to: file("wal"))
+            let log = try WriteAheadLog(logURL: file("wal"))
+            XCTAssertGreaterThan(try log.replay().count, 0, "the rewritten log must still replay")
+            log.close()
+            try assertRecovers(last.model, data: data, catalog: catalog, wal: wal, mvcc: true, "older WAL, current catalog")
+            // An older catalog stays as it was: nothing is added from this log.
+            try data.write(to: file("blazedb")); try run.baseCatalog.write(to: file("meta")); try wal.write(to: file("wal"))
+            let db = try open()
+            XCTAssertTrue(Set(db.collection.indexMap.keys).isSubset(of: Set(run.steps[0].model.keys)))
+            try db.close()
+        }
+    }
+
+    private func crc32Checksum(_ data: Data) -> UInt32 {
+        ~data.reduce(~UInt32(0)) { crc, byte in
+            (0..<8).reduce(crc ^ UInt32(byte)) { value, _ in value & 1 == 1 ? (value >> 1) ^ 0xEDB8_8320 : value >> 1 }
+        }
+    }
+
+    // MARK: - Savepoints
+
+    func testRollbackToSavepointRestoresDeletedAndUpdatedRecords() throws {
+        for mvcc in [false, true] {
+            try setUpWithError()
+            let db = try open()
+            if mvcc { db.setMVCCEnabled(true) }
+            var model: Model = [:]
+            for value in 0..<6 { model[try db.insert(record(value, large: value % 3 == 0))] = value }
+            try db.collection.createIndex(on: "group")
+            let ids = model.keys.sorted { $0.uuidString < $1.uuidString }
+            try db.beginTransaction()
+            try db.savepoint("s")
+            try db.delete(id: ids[0])
+            try db.update(id: ids[1], with: record(50, large: true))
+            try db.insert(record(51, large: false))
+            try db.rollbackToSavepoint("s")
+            XCTAssertEqual(try values(in: db), model, "after rollback, mvcc=\(mvcc)")
+            try db.commitTransaction()
+            try db.close()
+            let again = try open()
+            try assertHolds(model, again, "after reopening, mvcc=\(mvcc)")
+            try again.close()
+            tearDown()
+        }
+        try setUpWithError()
+    }
 }
 #endif
