@@ -282,7 +282,8 @@ public final class QueryBuilder: @unchecked Sendable {
     // MARK: - JOIN Operations
     
     /// Join with another collection
-    /// - Note: Like `BlazeDBClient.join(with:on:equals:type:)`, every join type reads the other collection in full.
+    /// - Note: Inner and left joins on `id` read only the records of the other collection that this side
+    ///   references; every other join reads the other collection in full.
     @discardableResult
     public func join(
         _ other: DynamicCollection,
@@ -888,9 +889,16 @@ public final class QueryBuilder: @unchecked Sendable {
     }
     
     private func performJoin(records: [BlazeDataRecord], operation: JoinOperation) throws -> [JoinedRecord] {
-        // Every visible right row is needed: `primaryKey` may be any field, and right/full joins
-        // emit right rows no left row references.
-        let rightRecords = visibleRecords(try operation.collection.fetchAll())
+        // Inner and left joins on `id` can only emit right rows a left row references. Any other join needs
+        // every right row: `primaryKey` may be any field, and right/full joins emit unreferenced right rows.
+        let loadedRecords: [BlazeDataRecord]
+        if operation.primaryKey == "id", operation.type == .inner || operation.type == .left {
+            let referencedIDs = Set(records.compactMap { $0.storage[operation.foreignKey]?.uuidValue })
+            loadedRecords = Array(try operation.collection.fetchBatch(ids: Array(referencedIDs)).values)
+        } else {
+            loadedRecords = try operation.collection.fetchAll()
+        }
+        let rightRecords = visibleRecords(loadedRecords)
         BlazeLogger.debug("Loaded \(rightRecords.count) records from right collection")
 
         let results = BlazeDBClient.joinRecords(
