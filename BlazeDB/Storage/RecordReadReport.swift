@@ -28,7 +28,8 @@ public struct UnreadableRecord: Sendable {
         /// The page is empty. A crash in 2.8 or earlier could leave a deleted record in the catalog,
         /// so this is either such a deletion or a lost record.
         case empty
-        /// The file cannot be read right now, for example on a locked iPhone. Try again later.
+        /// The page could not be read: the file is protected, for example on a
+        /// locked iPhone, or the read failed. Try again later.
         case inaccessible
     }
 
@@ -74,7 +75,7 @@ public struct RecordReadReport: Sendable {
         throw BlazeDBError.corruptedData(location: "records", reason: summary)
     }
 
-    /// An unreadable file says nothing about the records in it.
+    /// A file that cannot be read right now says nothing about the records in it.
     func throwIfInaccessible() throws {
         if let blocked = unreadable.first(where: { $0.reason == .inaccessible }) { throw blocked.error }
     }
@@ -105,7 +106,8 @@ public struct RecordReadReport: Sendable {
     /// For reads that return what is readable: never leave a record out without saying so.
     func readableRecords() throws -> [BlazeDataRecord] {
         guard !isComplete else { return records }
-        try throwIfInaccessible()
+        // One failing disk sector must not hide the other records, so an I/O error alone is no reason to throw.
+        if records.isEmpty || unreadable.contains(where: { $0.error.isPermissionDenied }) { try throwIfInaccessible() }
         BlazeLogger.error("\(summary). They are not in the result and were not changed. readAll() returns the details.")
         return records
     }

@@ -157,10 +157,11 @@ This only matters when the process died and an older version opens the database 
 | `fetchAll()`, `fetchBatch(ids:)` on a collection, queries | Left out, with an error in the log that names it |
 | `readAll()` | Listed in `unreadable` with its id and a reason |
 | `readAll().requireComplete()` | Throws `BlazeDBError.corruptedData` |
-| `fetch(id:)` | Throws |
+| `fetch(id:)`, `update`, `delete(id:)` | Throws. `deleteMany(ids:)` removes the record |
+| `beginTransaction()` | Works; rollback leaves the record's pages as they are |
 | `vacuum()` | Refuses, because compacting would remove it |
 
-The reason tells damage (`damaged`, `authenticationFailed`) from a record this version cannot decode (`undecodable`, `unsupportedVersion`), a page that is empty (`empty`) and a file that cannot be read right now (`inaccessible`). In the last case all of these reads throw, except `readAll()`, which reports it. No read repairs, overwrites or removes a record.
+The reason tells damage (`damaged`, `authenticationFailed`) from a record this version cannot decode (`undecodable`, `unsupportedVersion`), a page that is empty (`empty`) and a file that cannot be read right now (`inaccessible`). When the system denies access to the file, as on a locked iPhone, all of these reads throw, except `readAll()`, which reports it. No read repairs, overwrites or removes a record.
 
 **What you can do:**
 - Restore from backup (export/restore)

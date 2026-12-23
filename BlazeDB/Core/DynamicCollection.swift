@@ -1355,9 +1355,18 @@ public final class DynamicCollection {
                 BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(indexMap.count) entries. Reading the ones in indexMap.")
                 return nil
             }
-            let report = RecordReadReport(reading: ids, with: tx.read)
-            // A store that vacuum() closed meanwhile says nothing about the records.
-            if !report.isComplete { try store.requireOpen() }
+            var report = RecordReadReport(reading: ids, with: tx.read)
+            if !report.isComplete {
+                // A store that vacuum() closed meanwhile says nothing about the records.
+                try store.requireOpen()
+                // A delete may have freed the page after the record was listed. Look again without writers.
+                let again = exclusively {
+                    let ids = report.unreadable.map(\.id).filter { indexMap[$0] != nil }
+                    return RecordReadReport(reading: ids, with: MVCCTransaction(versionManager: versionManager, pageStore: store).read)
+                }
+                report.records += again.records
+                report.unreadable = again.unreadable
+            }
             return report
         }
 
@@ -1882,6 +1891,8 @@ public final class DynamicCollection {
                 if let flushError { throw flushError }
             }
         }
+
+        internal var isClosed: Bool { queue.sync { closed } }
 
         /// A closed store is not an unreadable record.
         internal func requireOpen() throws {
