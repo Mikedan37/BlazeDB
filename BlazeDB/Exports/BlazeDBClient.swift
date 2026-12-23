@@ -2161,8 +2161,11 @@ public final class BlazeDBClient: @unchecked Sendable {
             #endif
 
             // Persist the rolled-back layout before readers can observe restored state.
+            // saveLayout syncs the WAL; checkpoint copies those restored pages onto
+            // the main file so a copy of the database matches the rollback.
             try collection.saveLayout()
             try collection.store.synchronize()
+            try collection.store.checkpoint()
         }
 
         // Writes during the transaction invalidate query caches, but a subsequent

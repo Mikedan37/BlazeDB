@@ -157,6 +157,7 @@ extension BlazeDBClient {
             // are still only in the WAL or in-memory cache.
             // We're already inside queue.sync(.barrier), so call store/layout directly.
             try collection.store.synchronize()
+            try collection.store.checkpoint()
             try collection.saveLayout()
 
             // CRASH SAFETY: Write VACUUM intent log

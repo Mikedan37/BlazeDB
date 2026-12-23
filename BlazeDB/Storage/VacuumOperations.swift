@@ -105,10 +105,36 @@ extension BlazeDBClient {
         
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
+                // Same exclusivity as sync vacuum: writers, close, and the other
+                // vacuum path take writeLock first, then the collection queue.
+                self.writeLock.lock()
+                defer { self.writeLock.unlock() }
+
+                self.vacuumLock.lock()
+                if self.isVacuuming {
+                    self.vacuumLock.unlock()
+                    continuation.resume(throwing: BlazeDBError.databaseLocked(
+                        operation: "VACUUM",
+                        timeout: nil
+                    ))
+                    return
+                }
+                self.isVacuuming = true
+                self.vacuumLock.unlock()
+                defer {
+                    self.vacuumLock.lock()
+                    self.isVacuuming = false
+                    self.vacuumLock.unlock()
+                }
+
                 do {
-                    // Use queue barrier to ensure exclusive access during vacuum
-                    // (No separate writeLock needed - queue handles synchronization)
-                    
+                    try self.ensureNotClosed()
+                    guard self.transactionIndexMapSnapshot == nil else {
+                        throw BlazeDBError.transactionFailed(
+                            "Cannot VACUUM while a transaction is open; commit or rollback first"
+                        )
+                    }
+
                     // Get storage stats before
                     let statsBefore = try self._getStorageStatsSync()
                     

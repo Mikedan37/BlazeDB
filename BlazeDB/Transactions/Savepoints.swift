@@ -122,6 +122,7 @@ extension BlazeDBClient {
         
         // Ensure store is fully synced before creating savepoint
         try collection.store.synchronize()
+        try collection.store.checkpoint()
         
         // CRITICAL: Small delay to ensure all file system operations are complete
         // This is especially important for nested savepoints where multiple operations occur

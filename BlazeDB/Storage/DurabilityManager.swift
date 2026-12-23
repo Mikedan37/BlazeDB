@@ -148,9 +148,10 @@ public final class DurabilityManager: @unchecked Sendable {
             throw WALError.recoveryFailed("pwrite failed while appending WAL entry")
         }
 
-        // Fsync only on commit, abort, or checkpoint
+        // Fsync only on commit, abort, or checkpoint. A failed sync must fail the
+        // durability boundary; synchronizeFile() ignores the fsync result.
         if operation == .commit || operation == .abort || operation == .checkpoint {
-            fh.synchronizeFile()
+            try fsyncOrThrow(fh)
         }
 
         entriesSinceCheckpoint += 1
@@ -242,9 +243,10 @@ public final class DurabilityManager: @unchecked Sendable {
         }
         try Self.fsyncDirectory(at: metaURL.deletingLastPathComponent())
 
-        // Truncate WAL file to 0
+        // Truncate WAL file to 0. If this sync fails, the caller must not treat
+        // the checkpoint as complete: the truncated log may still be in cache.
         fh.truncateFile(atOffset: 0)
-        fh.synchronizeFile()
+        try fsyncOrThrow(fh)
 
         _lastCheckpointLSN = checkpointLSN
         entriesSinceCheckpoint = 0
@@ -293,10 +295,13 @@ public final class DurabilityManager: @unchecked Sendable {
     /// Force fsync on the WAL file.
     /// Used by PageStore for standalone writes (outside a transaction) where
     /// there is no commit record to trigger the fsync.
-    public func sync() {
+    public func sync() throws {
         lock.lock()
         defer { lock.unlock() }
-        fileHandle?.synchronizeFile()
+        guard let fh = fileHandle else {
+            throw WALError.recoveryFailed("WAL file handle is closed")
+        }
+        try fsyncOrThrow(fh)
     }
 
     // MARK: - Close
@@ -335,6 +340,25 @@ public final class DurabilityManager: @unchecked Sendable {
         }
         if fsync(fd) != 0 {
             throw WALError.recoveryFailed("Directory fsync failed for WAL metadata")
+        }
+    }
+
+    #if DEBUG
+    /// Next `fsyncOrThrow` fails once, so tests can prove commit/checkpoint
+    /// surface a failed durability sync instead of reporting success.
+    nonisolated(unsafe) static var failNextFsyncForTests = false
+    #endif
+
+    private func fsyncOrThrow(_ fh: FileHandle) throws {
+        #if DEBUG
+        if Self.failNextFsyncForTests {
+            Self.failNextFsyncForTests = false
+            throw WALError.recoveryFailed("WAL fsync failed: forced for tests")
+        }
+        #endif
+        if fsync(fh.fileDescriptor) != 0 {
+            let err = errno
+            throw WALError.recoveryFailed("WAL fsync failed: \(String(cString: strerror(err)))")
         }
     }
 }

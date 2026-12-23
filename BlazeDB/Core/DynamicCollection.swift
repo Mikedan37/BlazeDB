@@ -1120,6 +1120,9 @@ public final class DynamicCollection {
 
                 let tFsync = forensicsEnabled ? Self.monotonicNowMs() : 0
                 try store.synchronize()
+                // Committed pages stay in the WAL until checkpoint. Publish them so the
+                // main file matches what insert just made durable.
+                try store.checkpoint()
                 if forensicsEnabled {
                     fsyncMs += Self.monotonicNowMs() - tFsync
                 }
@@ -2028,6 +2031,7 @@ public final class DynamicCollection {
                 }
                 // First, ensure all page writes are flushed to disk
                 try store.synchronize()
+                try store.checkpoint()
                 
                 // Clear fetchAll cache to ensure fresh reads after persist
                 #if !BLAZEDB_LINUX_CORE
@@ -2176,8 +2180,9 @@ public final class DynamicCollection {
                 try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                 cachedDeletedPages = layout.deletedPages
                 
-                // OPTIMIZATION: Sync store to flush any unsynchronized deletes/writes
-                // This ensures data is persisted when layout is saved
+                // The layout write is the metadata file. Page images are already
+                // published by insert, persist, vacuum, or rollback. Sync the WAL
+                // here so a crash cannot replay a group the layout does not name.
                 try store.synchronize()
                 
                 BlazeLogger.debug("💾 [SAVELAYOUT] ✅ Layout saved successfully")

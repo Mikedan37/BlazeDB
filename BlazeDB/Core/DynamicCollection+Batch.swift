@@ -382,6 +382,7 @@ extension DynamicCollection {
             let flushStart = Date()
             do {
                 try store.synchronize()
+                try store.checkpoint()
             } catch {
                 // CRITICAL: If synchronize() fails, indexMap was never updated (updates are in pendingIndexMapUpdates)
                 // So we don't need to rollback indexMap - it was never modified
@@ -718,6 +719,7 @@ extension DynamicCollection {
                 // CRITICAL: Synchronize before updating indexMap to ensure deletion is persisted
                 // This prevents indexMap from being out of sync if synchronize() fails
                 try store.synchronize()
+                try store.checkpoint()
             } catch {
                 // CRITICAL: Rollback secondaryIndexes if page deletion or synchronize() fails
                 BlazeLogger.error("❌ [DELETE] Batch: Page deletion or synchronize() failed, rolling back secondaryIndexes: \(error)")

@@ -182,4 +182,22 @@ final class DurabilityManagerTests: XCTestCase {
         let entries = try DurabilityManager.scanEntries(from: walURL)
         XCTAssertEqual(entries.count, 2)
     }
+
+    func testCommitFsyncFailureIsReported() throws {
+        #if DEBUG
+        defer { DurabilityManager.failNextFsyncForTests = false }
+        let walURL = tempDir.appendingPathComponent("test.wal")
+        let dm = try DurabilityManager(walURL: walURL)
+        let txID = UUID()
+        _ = try dm.appendBegin(transactionID: txID)
+        DurabilityManager.failNextFsyncForTests = true
+        XCTAssertThrowsError(try dm.appendCommit(transactionID: txID)) { error in
+            guard case WALError.recoveryFailed = error else {
+                XCTFail("Expected recoveryFailed, got: \(error)")
+                return
+            }
+        }
+        try dm.close()
+        #endif
+    }
 }

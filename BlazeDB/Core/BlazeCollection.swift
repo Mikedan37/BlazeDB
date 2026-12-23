@@ -60,6 +60,7 @@ public final class BlazeCollection<Record: BlazeRecord> {
             
             // Single fsync at the end (10-100x faster!)
             try store.synchronize()
+            try store.checkpoint()
             try saveLayout()
         }
     }

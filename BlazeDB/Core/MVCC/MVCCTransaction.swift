@@ -278,8 +278,11 @@ public class MVCCTransaction {
             )
         }
         
-        // Flush all pending writes to disk
+        // Flush all pending writes to disk, then copy committed pages onto the main file.
+        // synchronize() only commits the WAL; callers that measure or copy the .blazedb
+        // file need the checkpoint or they see an empty database.
         try pageStore.synchronize()
+        try pageStore.checkpoint()
         
         // Add all versions to version manager
         for (_, version) in pendingWrites {
