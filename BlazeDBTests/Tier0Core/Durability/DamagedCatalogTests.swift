@@ -269,7 +269,8 @@ final class DamagedCatalogTests: XCTestCase {
         try seed()
         let key = try signingKey()
         var layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
-        layout.indexMap = layout.indexMap.filter { $0.value.count > 1 }
+        // Only the main page: the check would otherwise try the overflow pages as main pages, and fail there instead.
+        layout.indexMap = layout.indexMap.filter { $0.value.count > 1 }.mapValues { [$0[0]] }
         let main = try XCTUnwrap(layout.indexMap.values.first?.first)
         let store = try PageStore(fileURL: url, key: key)
         defer { store.close() }
