@@ -1680,7 +1680,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///   - primaryKey: Field name in the other database to match against (default: "id")
     ///   - type: Type of join operation (default: .inner)
     /// - Returns: Array of joined records
-    /// - Note: Uses batch fetching for optimal performance
+    /// - Note: Reads both databases in full for every join type
     ///
     /// Example:
     /// ```swift
@@ -1709,7 +1709,18 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         let leftRecords = try fetchAll()
         let rightRecords = try other.fetchAll()
+        return Self.joinRecords(left: leftRecords, right: rightRecords, on: foreignKey, equals: primaryKey, type: type)
+    }
 
+    /// Matches `leftRecords` to `rightRecords` for `join(with:on:equals:type:)`; a `QueryBuilder` join
+    /// runs it too when executed, so both APIs match rows the same way.
+    internal static func joinRecords(
+        left leftRecords: [BlazeDataRecord],
+        right rightRecords: [BlazeDataRecord],
+        on foreignKey: String,
+        equals primaryKey: String,
+        type: JoinType
+    ) -> [JoinedRecord] {
         var rightIndexByField: [BlazeDocumentField: [BlazeDataRecord]] = [:]
         var rightIndexByUUID: [UUID: [BlazeDataRecord]] = [:]
         for right in rightRecords {
