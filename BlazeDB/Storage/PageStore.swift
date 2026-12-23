@@ -818,6 +818,9 @@ public final class PageStore: @unchecked Sendable {
             let offset = off_t(index * pageSize)
             BlazeLogger.trace("Deleting page at index \(index), zeroing bytes at offset \(offset)")
             let zeroed = Data(repeating: 0, count: pageSize)
+            // The WAL may hold an older image of this page. Checkpoint and replay would copy
+            // it back, so the deleted record would return. Record the zeroed page there too.
+            try _noteMainFilePageImageLocked(index: index, buffer: zeroed)
             try atomicWrite(offset: offset, data: zeroed)
             try fileHandle.compatSynchronize()
             BlazeLogger.trace("Page \(index) deleted (zeroed)")
