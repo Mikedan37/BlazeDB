@@ -1346,6 +1346,11 @@ public final class DynamicCollection {
                                 for (mapID, mapPages) in indexMapSnapshot where mapPages.contains(firstPageIndex) {
                                     BlazeLogger.error("  indexMap[\(mapID.uuidString.prefix(8))] = \(mapPages)")
                                 }
+                                // Never return or cache another record's data under this id.
+                                throw BlazeDBError.corruptedData(
+                                    location: "fetch(id: \(id.uuidString))",
+                                    reason: "The catalog points at a page that holds record \(actualID.uuidString)."
+                                )
                             } else {
                                 BlazeLogger.debug("✅ [FETCH] Record \(id.uuidString.prefix(8)) from page \(firstPageIndex) matches (value: \(record.storage["value"]?.intValue ?? -1))")
                             }
