@@ -33,7 +33,7 @@ Use this table for day-to-day expectations.
 ### Cadence: PR gate vs nightly vs weekly deep
 
 - **PR (`ci.yml`):** Fast gate on every push/PR — macOS Tier0 + Tier1, README L1/L3, **KMM iOS bridge build + framework link + `iosSimulatorArm64Test`**, Apple platform cross-compile (iOS/watchOS/tvOS/visionOS), Linux Tier0, Android `BlazeDBAndroidBridge` cross-compile + **`:shared:compileDebugKotlinAndroid`** (see workflow file for CLI/build steps).
-- **Nightly (`nightly.yml`):** **Bounded** daily confidence — macOS Tier2 strict, clean checkout, README quickstart, Tier0 TSan, Linux Tier1 + Tier2 **core** only. It does **not** own Linux Tier2 extended, Linux Tier3 heavy/perf, macOS Tier3, or Tier1 TSan.
+- **Nightly (`nightly.yml`):** **Bounded** daily confidence — macOS Tier2 strict, clean checkout, README quickstart, a build of the [Journal](../../Examples/JournalApp/README.md) example app, Tier0 TSan, Linux Tier1 + Tier2 **core** only. It does **not** own Linux Tier2 extended, Linux Tier3 heavy/perf, macOS Tier3, or Tier1 TSan.
 - **Weekly deep (`deep-validation.yml`):** **Delta-only** — runs **only** surfaces not already owned above: macOS Tier3 heavy (+ `RUN_HEAVY_STRESS`) + Tier3 destructive (`./Scripts/run-tier3.sh`), macOS **Tier1** ThreadSanitizer (nightly already runs Tier0 TSan), Linux **`BlazeDB_Tier2_Extended`** + Tier3 heavy/perf. No full-stack re-run of Tier0–Tier2 on a weekly schedule.
 
 ### Rollout status
@@ -108,7 +108,7 @@ In short: the nightly workflow optimizes for coverage visibility and time-to-sig
 - Runs medium-confidence coverage in **separate rerunnable jobs** (Linux Tier1 and Tier2 core are sibling jobs, not a promotion pipeline):
   - `macOS 15 — Tier2 (strict)`: `BlazeDB_Tier2` + `BlazeDB_Tier2_Extended` via `./Scripts/run-tier2.sh --strict`
   - `macOS 15 — clean checkout verification`: `./Scripts/verify-clean-checkout.sh`
-  - `macOS 15 — README quickstart verification`: `./Scripts/verify-readme-quickstart.sh` and `./Scripts/verify-readme-samples.sh`
+  - `macOS 15 — README quickstart verification`: `./Scripts/verify-readme-quickstart.sh` and `./Scripts/verify-readme-samples.sh`, then a build of `Examples/JournalApp` for the iOS simulator
   - `macOS 15 — Tier0 (ThreadSanitizer)`: `swift test --sanitize thread --filter BlazeDB_Tier0`
   - `Linux (Swift 6.2) — Tier1`: canonical `BlazeDB_Tier1` via filter `'BlazeDB_Tier1\.'` (`linux-tier1`)
   - `Linux (Swift 6.2) — Tier2 (core)`: `BlazeDB_Tier2` via `'BlazeDB_Tier2\.'` only (`linux-tier2-core`). Linux Tier2 extended and Tier3 heavy/perf are **not** nightly; they run in weekly **`deep-validation.yml`** (`deep-linux-tier2-extended`, `deep-linux-tier3-heavy`, `deep-linux-tier3-heavy-profile`, `deep-linux-tier3-heavy-perf`).

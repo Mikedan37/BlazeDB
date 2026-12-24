@@ -19,6 +19,7 @@ Use only when you need full control over **`BlazeDataRecord`** fields:
 
 ## Where to read more
 
+- **A finished app to run and copy from:** [Journal](../../Examples/JournalApp/README.md)
 - **Reference (filters, raw rows, explicit `db:`, troubleshooting):** [SwiftUI Integration Guide](../Guides/SWIFTUI_INTEGRATION.md)
 - **Older API names / migration:** [SwiftUI facade migration](SWIFTUI_FACADE_MIGRATION.md)
 

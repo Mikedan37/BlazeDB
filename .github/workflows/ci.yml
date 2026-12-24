@@ -45,6 +45,13 @@ jobs:
           swift --version
           which swift
 
+      - name: TEMPORARY - build the Journal example with this Xcode
+        run: |
+          set -euo pipefail
+          xcodebuild build -project Examples/JournalApp/JournalApp.xcodeproj -scheme JournalApp \
+            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 -quiet
+          echo "Journal example: built"
+
       - name: SwiftPM cache identity
         id: cache-identity
         run: |

@@ -18,6 +18,14 @@ Runnable examples from basic to advanced. Prefer the curated order below for onb
 
 ---
 
+## A finished app
+
+| Example | What it shows | How to run it |
+|---------|---------------|---------------|
+| [Journal](JournalApp/README.md) | A SwiftUI app with an encrypted database: password in the Keychain, live list, search, filter, add, change and delete, and a database that does not open | Open `JournalApp/JournalApp.xcodeproj` in Xcode and press Run |
+
+---
+
 ## Embeddable C ABI
 
 | Example | What you learn |
