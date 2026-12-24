@@ -155,8 +155,8 @@ final class InsertBatchIndexRollbackTests: XCTestCase {
         XCTAssertEqual(try ids(in: db, field: "status", value: "closed"), [third])
     }
 
-    /// Calls `insertBatch` itself: insertMany puts indexMap back after a throw, which would hide a
-    /// batch that does not.
+    /// Calls `insertBatch` itself, so that nothing the client does after a throw hides a batch that
+    /// does not restore the maps.
     func testInsertBatch_failureAtAnyPoint_leavesEveryIndexAsItWas() throws {
         let db = try openDB()
         defer { try? db.close() }

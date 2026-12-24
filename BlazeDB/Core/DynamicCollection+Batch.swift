@@ -53,7 +53,7 @@ extension DynamicCollection {
             }
             
             // The loop can drop stale entries from both maps, and a throw puts them back. Released at the
-            // commit: while this copy lives, adding an id copies the whole index it goes into.
+            // commit: while this copy lives, the first id added to an index copies that whole index.
             var rollback: (indexMap: [UUID: [Int]], secondaryIndexes: [String: [CompoundIndexKey: Set<UUID>]])?
                 = (indexMap, secondaryIndexes)
             defer {
