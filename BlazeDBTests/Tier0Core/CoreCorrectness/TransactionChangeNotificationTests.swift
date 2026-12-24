@@ -126,16 +126,11 @@ final class TransactionChangeNotificationTests: XCTestCase {
             _ = try await other.insert(makeRecord(id: marker))
         }
 
-        let last = try await other.insert(makeRecord())
-        let deadline = Date().addingTimeInterval(5)
-        while !recorder.contains(.insert(last)), Date() < deadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
         var expected = existing.map(Change.insert)
         expected.append(.insert(marker))
         expected += [.insert(inserted), .insert(batched), .update(existing[0]), .insert(upserted)]
-        expected += [.delete(existing[1]), .delete(existing[2]), .insert(last)]
-        XCTAssertEqual(recorder.drain(), expected)
+        expected += [.delete(existing[1]), .delete(existing[2])]
+        try await assertDelivered(expected)
     }
 
     func testCloseWithAnOpenTransactionDeliversNothing() throws {
@@ -158,6 +153,57 @@ final class TransactionChangeNotificationTests: XCTestCase {
         try assertDelivered([.insert(marker), .insert(inside)])
     }
     #endif
+
+    /// Every write here fails in the storage layer, after all checks of the client.
+    func testAFailedWriteInATransactionIsNotDelivered() throws {
+        let db = self.db!
+        // Only with MVCC does deleting a record that is already gone throw.
+        db.setMVCCEnabled(true)
+        let existing = try db.insertMany([makeRecord(), makeRecord(), makeRecord()])
+        var vanishing: UUID?
+        for event in [TriggerEvent.beforeUpdate, .beforeDelete] {
+            db.createTrigger(name: "deletes the record first \(event)", event: event) { [weak db] _, _ in
+                guard let id = vanishing else { return }
+                vanishing = nil
+                try db?.delete(id: id)
+            }
+        }
+
+        try db.beginTransaction()
+        XCTAssertThrowsError(try db.insert(makeRecord(id: existing[0])))
+        XCTAssertThrowsError(try db.insert(makeRecord(), id: existing[0]))
+        XCTAssertThrowsError(try db.insertMany([makeRecord(id: existing[0])]))
+        vanishing = existing[1]
+        XCTAssertThrowsError(try db.update(id: existing[1], with: makeRecord()))
+        vanishing = existing[2]
+        XCTAssertThrowsError(try db.delete(id: existing[2]))
+        #if DEBUG
+        defer { PageStore._setSynchronizeFailureForTests(false) }
+        PageStore._setSynchronizeFailureForTests(true)
+        XCTAssertThrowsError(try db.deleteMany(ids: [UUID()]))
+        PageStore._setSynchronizeFailureForTests(false)
+        #endif
+        let written = try insert(into: db)
+        try db.commitTransaction()
+
+        // The two deletes are the triggers' own.
+        let committed: [Change] = [.delete(existing[1]), .delete(existing[2]), .insert(written)]
+        try assertDelivered(existing.map(Change.insert) + committed)
+    }
+
+    /// `upsertMany` starts outside a transaction, and its first insert's trigger begins one.
+    func testATransactionBegunInsideUpsertManyHoldsBackTheRest() async throws {
+        let db = self.db!
+        db.createTrigger(name: "begins transaction", event: .afterInsert) { [weak db] _, _ in
+            guard let db, db.transactionIndexMapSnapshot == nil else { return }
+            try db.beginTransaction()
+        }
+        let (before, inside) = (UUID(), UUID())
+        _ = try await db.upsertMany([(id: before, record: makeRecord()), (id: inside, record: makeRecord())])
+        let marker = try insert(into: other)
+        try db.commitTransaction()
+        try await assertDelivered([.insert(before), .insert(marker), .insert(inside)])
+    }
 
     /// A trigger runs after the write has released the write lock and before the call returns. Ending the
     /// transaction there gives the order that another thread could produce, without depending on timing.
@@ -291,6 +337,20 @@ final class TransactionChangeNotificationTests: XCTestCase {
         let last = Change.insert(try insert(into: other))
         pumpMainRunLoop(atMost: 5) { recorder.contains(last) }
         XCTAssertEqual(recorder.drain(), expected + [last], message, file: file, line: line)
+    }
+
+    /// The same for async tests, which do not run on the main thread.
+    private func assertDelivered(
+        _ expected: [Change],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let last = Change.insert(try insert(into: other))
+        let deadline = Date().addingTimeInterval(5)
+        while !recorder.contains(last), Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(recorder.drain(), expected + [last], file: file, line: line)
     }
 }
 
