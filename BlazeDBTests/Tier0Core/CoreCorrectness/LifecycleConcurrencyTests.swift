@@ -17,8 +17,9 @@ final class LifecycleConcurrencyTests: XCTestCase {
     override func setUp() {
         super.setUp()
         KeyManager.setTestPBKDF2IterationsOverride(1_000)
-        dbURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LifeConc-\(UUID().uuidString).blazedb")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LifeConc-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        dbURL = folder.appendingPathComponent("LifeConc.blazedb")
         db = try! BlazeDBClient(
             name: "LifeConc",
             fileURL: dbURL,
@@ -28,17 +29,7 @@ final class LifecycleConcurrencyTests: XCTestCase {
 
     override func tearDown() {
         try? db.close()
-        let base = dbURL.deletingPathExtension()
-        for ext in ["blazedb", "meta", "wal", "salt", "indexes"] {
-            try? FileManager.default.removeItem(at: base.appendingPathExtension(ext))
-        }
-        // Vacuum may leave backup sidecars
-        let parent = dbURL.deletingLastPathComponent()
-        if let items = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
-            for url in items where url.lastPathComponent.contains("LifeConc") || url.path.contains(dbURL.deletingPathExtension().lastPathComponent) {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
+        try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
         db = nil
         dbURL = nil
         KeyManager.setTestPBKDF2IterationsOverride(nil)
@@ -186,6 +177,21 @@ final class LifecycleConcurrencyTests: XCTestCase {
         guard group.wait(timeout: .now() + 60) == .success else {
             fatalError("deadlock: health() and a writer wait for each other")
         }
+    }
+
+    /// ThreadSanitizer checks this one: the first use of the garbage collector, and changing its settings, from many threads.
+    func testGarbageCollectorIsSafeToUseFromManyThreads() throws {
+        db.setMVCCEnabled(true)
+        let client = db!
+        DispatchQueue.concurrentPerform(iterations: 40) { n in
+            switch n % 4 {
+            case 0: _ = client.getGCStats()
+            case 1: client.configureGC(MVCCGCConfiguration())
+            case 2: _ = try? client.stats()
+            default: _ = try? client.insert(BlazeDataRecord(["n": .int(n)]))
+            }
+        }
+        XCTAssertEqual(try db.fetchAll().count, 10)
     }
 
     /// #296: close concurrent with writers must not trap; post-close ops fail cleanly.

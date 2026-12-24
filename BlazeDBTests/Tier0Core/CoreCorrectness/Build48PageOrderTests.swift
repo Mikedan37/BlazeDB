@@ -67,6 +67,7 @@ final class Build48PageOrderTests: XCTestCase {
             ([2, 3, 5], [5, 2, 3, 3], [2, 3, 5]), // a page twice
             ([2, 2, 5], [5, 2, 2], [2, 2, 5]), // a page twice in both lists
             ([0, 2, 5], [5, 0, 2], [0, 2, 5]), // page 0 cut the chain
+            ([5, 2, 3], [2, 3, 5], [5, 2, 3]), // not sorted, so signed with its order
             ([4], [7], [4]),
         ]
         let ids = cases.map { _ in UUID() }
