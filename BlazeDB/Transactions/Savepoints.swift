@@ -132,6 +132,8 @@ extension BlazeDBClient {
         guard FileManager.default.fileExists(atPath: backupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot create savepoint: not in a transaction")
         }
+        // Before the first copy: a call that fails halfway leaves a file too.
+        savepointsNeedCleanup = true
         
         // Ensure all changes are persisted before creating savepoint
         try persist()
@@ -381,8 +383,11 @@ extension BlazeDBClient {
         BlazeLogger.info("Released savepoint '\(name)'")
     }
     
-    /// Forgets every savepoint and removes their files, at the end of a transaction.
+    /// Forgets every savepoint and removes their files, at the end of a transaction. Without a `savepoint()` call
+    /// since the last time it does nothing, because listing the folder takes longer the more files are in it.
     internal func endAllSavepoints() {
+        guard savepointsNeedCleanup else { return }
+        savepointsNeedCleanup = false
         savepointManager.releaseAllSavepoints()
         
         // By name, because released savepoints leave files that the manager no longer knows.
