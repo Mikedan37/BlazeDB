@@ -486,6 +486,8 @@ final class TransactionChangeNotificationTests: XCTestCase {
     // MARK: - Live query
 
     func testLiveQueryNeverShowsARolledBackRow() throws {
+        // Changes that earlier tests left behind would refresh the query while the transaction is open.
+        try assertDelivered([])
         var results: [[String]] = []
         let live = BlazeLiveQuery<Note>(db: db)
         live.onResults = { result in
