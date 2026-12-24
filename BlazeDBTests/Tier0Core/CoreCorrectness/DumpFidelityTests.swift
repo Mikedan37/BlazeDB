@@ -110,9 +110,10 @@ final class DumpFidelityTests: XCTestCase {
     func testSecondListOfRecordsIsRefused() throws {
         for original in [Self.dumpOf282, try currentDump()] {
             let start = try XCTUnwrap(original.range(of: ",\"records\":"))
-            let list = original[start.upperBound...].dropLast()
+            let before = String(original[..<start.lowerBound]), after = String(original[start.lowerBound...])
+            let edited = String(original[start.upperBound...].dropLast()).replacingOccurrences(of: "plain", with: "HACKED")
             for key in [",\"records\": ", ",\"rec\\u006frds\":"] {
-                let changed = original[..<start.lowerBound] + key + list.replacingOccurrences(of: "plain", with: "HACKED") + original[start.lowerBound...]
+                let changed: String = before + key + edited + after
                 XCTAssertThrowsError(try DatabaseDump.decodeAndVerify(Data(changed.utf8)), key)
             }
         }
