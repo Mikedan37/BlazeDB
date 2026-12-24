@@ -295,6 +295,8 @@ final class TransactionChangeNotificationTests: XCTestCase {
             return checks.value <= 4
         })
         db.setRLSContext(userID: UUID(), teamIDs: [], roles: ["member"])
+        // Not in the loop: every change of these settings clears the query cache.
+        db.enableRLS()
 
         for inTransaction in [false, true] {
             let existing = try db.insertMany([makeRecord(), makeRecord(), makeRecord()])
@@ -302,13 +304,12 @@ final class TransactionChangeNotificationTests: XCTestCase {
             if inTransaction { try db.beginTransaction() }
             let countBefore = try cachedCountOfUpdatedRecords()
 
+            XCTAssertGreaterThan(QueryCache.shared.stats().entries, 0, "the count must still be cached here")
             checks.value = 0
-            db.enableRLS()
             XCTAssertThrowsError(try db.updateMany(
                 where: { record in existing.contains { record.storage["id"]?.uuidValue == $0 } },
                 set: ["value": .int(2)]
             ))
-            db.disableRLS()
             if inTransaction { try db.commitTransaction() }
 
             let changed = try existing.filter { try value(of: $0) == 2 }
@@ -316,6 +317,51 @@ final class TransactionChangeNotificationTests: XCTestCase {
             XCTAssertEqual(try cachedCountOfUpdatedRecords(), countBefore + 2, "in transaction: \(inTransaction)")
             try assertDeliveredInAnyOrder(changed.map(Change.update), "in transaction: \(inTransaction)")
         }
+    }
+
+    /// Only with MVCC does deleting a record that is already gone throw. The predicate deletes the second match
+    /// after it was chosen, so `deleteMany` deletes the first one and fails at the second.
+    func testADeleteManyThatFailsHalfWayDeliversTheDeletes() throws {
+        let db = self.db!
+        db.setMVCCEnabled(true)
+        let existing = try db.insertMany([makeRecord(), makeRecord(), makeRecord()])
+        var matches: [UUID] = []
+        let predicate: (BlazeDataRecord) -> Bool = { record in
+            guard let id = record.storage["id"]?.uuidValue else { return false }
+            matches.append(id)
+            if matches.count == 3 {
+                do { try db.delete(id: matches[1]) } catch { XCTFail("\(error)") }
+            }
+            return true
+        }
+        XCTAssertThrowsError(try db.deleteMany(where: predicate))
+        XCTAssertEqual(matches.count, 3)
+        XCTAssertEqual(Array(db.collection.indexMap.keys), [matches[2]])
+        var expected = existing.map(Change.insert)
+        expected += [.delete(matches[1]), .delete(matches[0])]
+        try assertDelivered(expected)
+    }
+
+    /// With row-level security on, `purge()` checks every record before it deletes the first one.
+    func testAPurgeWithRowLevelSecurityDeliversItsDeletesOrNothing() throws {
+        let ids = try db.insertMany([makeRecord(), makeRecord()])
+        for id in ids { try db.softDelete(id: id) }
+        _ = try delivered()
+        let checks = Counter()
+        db.rls.addPolicy(SecurityPolicy(name: "delete", operation: .delete, type: .permissive) { _, _ in
+            checks.value += 1
+            return checks.value != 2
+        })
+        db.setRLSContext(userID: UUID(), teamIDs: [], roles: ["member"])
+        db.enableRLS()
+
+        XCTAssertThrowsError(try db.purge(), "the second record must be refused")
+        XCTAssertEqual(Set(db.collection.indexMap.keys), Set(ids))
+        try assertDelivered([])
+
+        try db.purge()
+        XCTAssertEqual(db.collection.indexMap.count, 0)
+        try assertDeliveredInAnyOrder(ids.map(Change.delete))
     }
 
     /// `purge()` deletes what it can and then reports the record it could not read.
