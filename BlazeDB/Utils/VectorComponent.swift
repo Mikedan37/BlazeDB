@@ -17,4 +17,7 @@ enum VectorComponent {
     static func decode(_ bits: UInt32) -> Double {
         Double(bitPattern: UInt64(bits) << 32)
     }
+
+    /// What reading `value` back from disk gives.
+    static func stored(_ value: Double) -> Double { decode(encode(value)) }
 }

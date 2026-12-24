@@ -64,11 +64,18 @@ final class TypedRows<T: BlazeStorable>: @unchecked Sendable {
         return rows
     }
 
-    /// Nothing stored under this name, but other kinds are: that is what a renamed type looks like.
+    /// For a read of one row by its id.
+    func acceptsOrWarns(_ record: BlazeDataRecord) -> Bool {
+        if accepts(record) { return true }
+        warnIfTypeWasRenamed()
+        return false
+    }
+
+    /// Nothing of this kind, but other kinds are there: that is what a renamed type looks like.
     private func warnIfTypeWasRenamed() {
         let skipped = lock.withLock { foundOwnKind ? [] : otherKinds.sorted() }
         guard !skipped.isEmpty, TypedRowsWarnings.isFirst(String(reflecting: T.self)) else { return }
-        BlazeLogger.warn("No stored rows of kind '\(BlazeRecordKind.normalizedName(for: T.self))'; skipped rows of: \(skipped.joined(separator: ", ")). If \(T.self) was renamed, list its old name in previousTypeNames.")
+        BlazeLogger.warn("A read of kind '\(BlazeRecordKind.normalizedName(for: T.self))' found only rows of: \(skipped.joined(separator: ", ")). If \(T.self) was renamed, list its old name in previousTypeNames.")
     }
 }
 

@@ -82,7 +82,7 @@ BlazeDB *blazedb_open(const char *path, const char *password);
  *   BLAZEDB_CORRUPT              A database file is damaged or missing, or the
  *                                file is not a BlazeDB database. Also a wrong
  *                                password for a database whose catalog is not
- *                                signed, for example one written by BlazeDB 1.0.
+ *                                signed, which 2.8.2 could leave after a restore.
  *   BLAZEDB_UNSUPPORTED_VERSION  The format version is not supported or cannot be
  *                                read.
  *   BLAZEDB_IO_ERROR             Permission or I/O error, or the database is

@@ -159,6 +159,9 @@ extension BlazeDBClient {
                !(names.contains(want) && names.contains(have)) {
                 return nil
             }
+        } else if !TypedRows<T>().acceptsOrWarns(record) {
+            // Saving another kind of row as a T would replace it.
+            return nil
         }
         return try T.fromBlazeRecord(record)
     }

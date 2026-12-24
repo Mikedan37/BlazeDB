@@ -30,7 +30,7 @@ extension BlazeDBClient {
         let schemaVersion = try getSchemaVersion() ?? SchemaVersion(major: 0, minor: 0)
         
         // Get all records in canonical order (sorted by ID)
-        let allRecords = try fetchAll()
+        let allRecords = try recordsForExport()
         let sortedRecords = allRecords.sorted { record1, record2 in
             let id1 = record1.storage["id"]?.uuidValue?.uuidString ?? ""
             let id2 = record2.storage["id"]?.uuidValue?.uuidString ?? ""
@@ -49,9 +49,20 @@ extension BlazeDBClient {
         
         // Encode dump (manifest computed during encoding)
         let data = try DatabaseDump.encode(header: header, records: sortedRecords)
-        try data.write(to: url, options: [])
+        // A failed write must not destroy an earlier dump. Atomic writing would replace a link, not its target.
+        try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
     }
     
+    /// Every record that `fetchAll()` returns. Throws when one cannot be read: an export that silently lacks a
+    /// record would pass every later check.
+    internal func recordsForExport() throws -> [BlazeDataRecord] {
+        let report = try readAll()
+        let collection = self.collection
+        return try report.requireComplete(exceptLeftovers: { id in
+            collection.queue.sync { collection.isLeftoverOfDelete(id) }
+        })
+    }
+
     /// Export database to dump file (async)
     ///
     /// - Parameter url: File URL to write dump to

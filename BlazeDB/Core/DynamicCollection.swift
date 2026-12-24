@@ -87,6 +87,7 @@ public final class DynamicCollection {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+    nonisolated(unsafe) internal static let wholeSecondISO8601Formatter = ISO8601DateFormatter()
     
     /// Stable identity for cache keying. ObjectIdentifier (memory address) is unsafe because
     /// a deallocated collection's address can be reused by a new instance, returning stale cache.

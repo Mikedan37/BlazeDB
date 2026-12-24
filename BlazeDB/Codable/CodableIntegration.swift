@@ -264,7 +264,7 @@ extension BlazeDBClient {
         guard let record = try self.fetch(id: id) else {
             return nil
         }
-        guard TypedRows<T>().accepts(record) else {
+        guard TypedRows<T>().acceptsOrWarns(record) else {
             return nil
         }
         return try T.fromBlazeRecord(record)
@@ -275,7 +275,7 @@ extension BlazeDBClient {
         guard let record = try await self.fetch(id: id) else {
             return nil
         }
-        guard TypedRows<T>().accepts(record) else {
+        guard TypedRows<T>().acceptsOrWarns(record) else {
             return nil
         }
         return try T.fromBlazeRecord(record)
