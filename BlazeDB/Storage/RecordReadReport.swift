@@ -75,6 +75,17 @@ public struct RecordReadReport: Sendable {
         throw BlazeDBError.corruptedData(location: "records", reason: summary)
     }
 
+    /// The records, if none is missing other than the leftovers of deletes.
+    /// Everything else that cannot be read throws, as in `requireComplete()`.
+    func requireComplete(exceptLeftovers isLeftover: (UUID) -> Bool) throws -> [BlazeDataRecord] {
+        let leftovers = Set(unreadable.filter { $0.reason == .empty && isLeftover($0.id) }.map(\.id))
+        guard !leftovers.isEmpty else { return try requireComplete() }
+        BlazeLogger.warn("Leaving out deleted records the catalog still lists: \(leftovers.map(\.uuidString).joined(separator: ", "))")
+        var report = self
+        report.unreadable.removeAll { leftovers.contains($0.id) }
+        return try report.requireComplete()
+    }
+
     /// A file that cannot be read right now says nothing about the records in it.
     func throwIfInaccessible() throws {
         if let blocked = unreadable.first(where: { $0.reason == .inaccessible }) { throw blocked.error }

@@ -65,6 +65,14 @@ public class PageGarbageCollector {
         BlazeLogger.trace("🗑️ \(pageNumbers.count) pages marked obsolete")
     }
     
+    /// Records use these pages again, so they are not free.
+    internal func keepInUse(_ pages: Set<Int>) {
+        lock.lock()
+        defer { lock.unlock() }
+        freePages.subtract(pages)
+        pendingPages.subtract(pages)
+    }
+
     /// Get a free page for reuse (if available)
     ///
     /// Returns nil if no free pages available.

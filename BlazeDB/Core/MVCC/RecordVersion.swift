@@ -167,6 +167,27 @@ public class VersionManager {
         activeSnapshots.removeAll()
         pageGC.reset()
     }
+
+    /// Makes the catalog's entry the only version of every record. Pages of other versions become free,
+    /// unless a reader may still use them.
+    internal func replaceVersions(with indexMap: [UUID: [Int]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        let replaced = versions.values.flatMap { $0.flatMap(\.diskPageIndices) }
+        currentVersion = max(currentVersion, 1)
+        versions = [:]
+        for (recordID, pages) in indexMap {
+            guard let main = pages.first else { continue }
+            // The oldest version number, so that readers that already took their snapshot see it too.
+            versions[recordID] = [RecordVersion(
+                recordID: recordID, version: 1, pageNumber: main, pageIndices: pages,
+                createdAt: Date(), deletedAt: nil, createdByTransaction: 1, deletedByTransaction: 0
+            )]
+        }
+        pageGC.keepInUse(Set(indexMap.values.joined()))
+        if activeSnapshots.isEmpty { releasePages(replaced) }
+    }
+
     // MARK: - Version Management
     
     /// Get the next version number

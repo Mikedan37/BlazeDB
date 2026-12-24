@@ -196,6 +196,36 @@ public final class DynamicCollection {
         }
     }
 
+    /// Undoes what it can of a write of several records that threw half way. Call it as a writer.
+    ///
+    /// Every single step was durable when it returned, so the catalog in memory is right as it is. Records the
+    /// write added are deleted again. Updates and deletes it made stay: the old contents are gone, and
+    /// listing a deleted record again would hand its pages to the next insert while the catalog names them.
+    internal func undoFailedWrite(backTo backup: [UUID: [Int]]) {
+        for id in indexMap.keys where backup[id] == nil {
+            do {
+                try _deleteNoSync(id: id)
+            } catch {
+                BlazeLogger.error("Could not remove \(id) after the write that added it failed: \(error)")
+            }
+        }
+    }
+
+    /// Whether every page the catalog names for this record is empty. That is what 2.8.2 left when it was
+    /// killed between emptying the pages of a deleted record and saving the catalog.
+    internal func isLeftoverOfDelete(_ id: UUID) -> Bool {
+        guard let pages = indexMap[id], !pages.isEmpty else { return false }
+        return (try? pages.allSatisfy { try store.isEmptyPage($0) }) ?? false
+    }
+
+    /// Call it when something other than an MVCC write changed the catalog. Stale versions would make reads
+    /// miss records, and hand out pages that records use.
+    internal func resyncMVCCWithCatalog() {
+        guard mvccEnabled else { return }
+        versionManager.replaceVersions(with: indexMap)
+        drainCachedDeletedPagesIntoMVCC()
+    }
+
     internal func applyLayoutFromStorage(_ layout: StorageLayout) {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap
@@ -1596,7 +1626,9 @@ public final class DynamicCollection {
             let indexMapSnapshot = indexMap
             
             // Check if record exists - if not, delete is idempotent
-            guard let pageIndices = indexMapSnapshot[id] else { return }
+            guard var pageIndices = indexMapSnapshot[id] else { return }
+            // Older versions of the record go with it.
+            if mvccEnabled { pageIndices = Array(Set(pageIndices).union(versionManager.pages(of: id))) }
             
             // 🔒 Atomic delete: backup state before modifications
             // Use snapshot for backup to avoid accessing indexMap again
@@ -1644,6 +1676,7 @@ public final class DynamicCollection {
                 // to allow concurrent reads. Barrier would block everything unnecessarily.
                 // Use public deletePage API (works on both Apple and Linux)
                 try store.deletePages(pageIndices)
+                if mvccEnabled { _ = versionManager.removeRecord(id) }
                 for pageIndex in pageIndices {
                     markPageForReuse(pageIndex: pageIndex, layout: &layout)
                 }

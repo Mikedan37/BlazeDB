@@ -93,6 +93,113 @@ final class LegacyWALMidLogTests: XCTestCase {
         XCTAssertEqual(try byte(at: (2 * stride) + 16, in: walURL), 0xA3, "Valid tail entry must still be on disk")
     }
 
+    /// Whichever byte is damaged, a log with later synced commits must be refused or read in full.
+    /// Dropping the rest as a torn tail would lose acknowledged writes, because open then empties the log.
+    func testNoDamagedByteBeforeALaterCommitIsTakenForATornTail() throws {
+        let walURL = tempDir.appendingPathComponent("any-byte.wal")
+        let payloads = [
+            Data(repeating: 0x11, count: 32),
+            Data(repeating: 0x22, count: 32),
+            Data(repeating: 0x33, count: 32)
+        ]
+        try writeEntries(payloads, to: walURL)
+        let log = try Data(contentsOf: walURL)
+        let stride = 16 + 32 + WriteAheadLog.commitRecordSize
+
+        var dropped: [String] = []
+        for offset in 0..<(2 * stride) {
+            for mask: UInt8 in [0x01, 0x80, 0xFF] {
+                var damaged = log
+                damaged[offset] ^= mask
+                try damaged.write(to: walURL)
+                let wal = try WriteAheadLog(logURL: walURL)
+                defer { wal.close() }
+                do {
+                    let entries = try wal.replay()
+                    if entries.map(\.data) != payloads { dropped.append("byte \(offset) ^ \(mask): \(entries.count) of 3") }
+                } catch WALError.midLogCorruption {
+                    continue
+                }
+            }
+        }
+        XCTAssertEqual(dropped, [], "committed records were dropped without an error")
+    }
+
+    /// The same through the client: a damaged length field must not cost the writes behind it.
+    func testOpenKeepsTheLogWhenALengthFieldIsDamaged() throws {
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+        defer {
+            KeyManager.setTestPBKDF2IterationsOverride(nil)
+            BlazeDBClient.clearCachedKey()
+        }
+        let url = tempDir.appendingPathComponent("length.blazedb")
+        let walURL = tempDir.appendingPathComponent("length.wal")
+        let password = "DamagedLength-2026!"
+        let db = try BlazeDBClient.open(at: url, password: password)
+        for value in 0..<5 { _ = try db.insert(BlazeDataRecord(["value": .int(value)])) }
+        db.collection.store.simulateCrashForTests()
+
+        try withExtendedLifetime(db) {
+            // The length of the first page record: byte 10 makes it reach past the end, byte 8 makes it a little shorter.
+            for offset in [10, 8] {
+                let log = try Data(contentsOf: walURL)
+                XCTAssertGreaterThan(log.count, 4096, "the test needs a log to replay")
+                try flipByte(at: offset, in: walURL)
+                let damaged = try Data(contentsOf: walURL)
+                XCTAssertThrowsError(try BlazeDBClient.open(at: url, password: password).close(), "byte \(offset)") { error in
+                    guard case WALError.midLogCorruption = Self.cause(of: error) else {
+                        return XCTFail("byte \(offset): expected midLogCorruption, got: \(error)")
+                    }
+                }
+                XCTAssertTrue(try Data(contentsOf: walURL) == damaged, "byte \(offset): the refused open changed the log")
+                try log.write(to: walURL)
+            }
+        }
+
+        let reopened = try BlazeDBClient.open(at: url, password: password)
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.fetchAll().compactMap { $0.storage["value"]?.intValue }.sorted(), Array(0..<5))
+    }
+
+    /// Open keeps the log until the catalog is saved, and can write to it before that. A commit behind a torn
+    /// record would make the next replay refuse the log, or lose that commit.
+    func testCommitsAfterATornTailCanBeReplayed() throws {
+        let storeURL = tempDir.appendingPathComponent("torn.blazedb")
+        let walURL = tempDir.appendingPathComponent("torn.wal")
+        let key = SymmetricKey(size: .bits256)
+        func open() throws -> PageStore { try PageStore(fileURL: storeURL, key: key, catalogOwnsWAL: true) }
+
+        let store = try open()
+        for page in 0..<2 {
+            try store.writePageUnsynchronized(index: page, plaintext: Data("page \(page)".utf8))
+            try store.synchronize()
+        }
+        store.simulateCrashForTests()
+        let log = try Data(contentsOf: walURL)
+        let stride = 16 + 4096 + WriteAheadLog.commitRecordSize
+        XCTAssertEqual(log.count, 2 * stride)
+        let files = try Data(contentsOf: storeURL)
+
+        for torn in [1, 2, 4, 10, 16, 100, 4096, 4120, stride - 1] {
+            try files.write(to: storeURL)
+            try log.prefix(stride + torn).write(to: walURL)
+            let recovered = try open()
+            try recovered.writePageUnsynchronized(index: 5, plaintext: Data("later".utf8))
+            try recovered.synchronize()
+            recovered.simulateCrashForTests()
+
+            let reopened = try open()
+            defer { reopened.simulateCrashForTests() }
+            XCTAssertEqual(try reopened.readPage(index: 0), Data("page 0".utf8), "\(torn) torn bytes")
+            XCTAssertEqual(try reopened.readPage(index: 5), Data("later".utf8), "\(torn) torn bytes")
+        }
+    }
+
+    private static func cause(of error: Error) -> Error {
+        if case BlazeDBError.transactionFailed(_, let underlying?) = error { return cause(of: underlying) }
+        return error
+    }
+
     private func writeEntries(_ payloads: [Data], to walURL: URL) throws {
         let wal = try WriteAheadLog(logURL: walURL)
         for (index, payload) in payloads.enumerated() {
