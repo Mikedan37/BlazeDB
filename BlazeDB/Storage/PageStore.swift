@@ -111,8 +111,11 @@ public final class PageStore: @unchecked Sendable {
     /// Batches unsynchronized unified-mode writes into one auto-transaction.
     private var pendingUnifiedAutoTransactionID: UUID?
     /// Encrypted page buffers staged for unified unsynchronized writes.
-    /// These are flushed to the main file only after a durable WAL commit.
+    /// A durable WAL commit moves them to `committedUnifiedWrites`.
     private var pendingUnifiedBufferedWrites: [(index: Int, buffer: Data)] = []
+    /// Pages whose commit is in the unified WAL, but that are not in the main file yet.
+    /// The WAL must not be emptied while a page is listed here.
+    private var committedUnifiedWrites: [(index: Int, buffer: Data)] = []
     /// Legacy WAL images not yet copied into the main file. Commit is durable
     /// once the WAL is synced; checkpoint/close/recovery apply these bytes.
     private var uncheckpointedPageImages: [Int: Data] = [:]
@@ -1051,56 +1054,66 @@ public final class PageStore: @unchecked Sendable {
         try atomicWrite(offset: offset, data: buffer)
     }
 
-    /// Zeros a page slot in the main file during unified commit (mirrors WAL recovery delete replay).
-    internal func _zeroMainFilePage(index: Int) throws {
-        pageCache.remove(index)
-        let offset = off_t(index * pageSize)
-        let zeroed = Data(repeating: 0, count: pageSize)
-        try atomicWrite(offset: offset, data: zeroed)
-    }
-
     /// Durability boundary: WAL (or unified commit) must be durable before the main-file
     /// page write. Crash between those steps recovers from WAL; the reverse order loses data.
     /// Must be called under barrier on `queue`.
     internal func _writeEncryptedBufferDurablyLocked(index: Int, buffer: Data) throws {
-        // Flush any staged unified batch before an immediate synchronized write so
-        // commit ordering stays one writer timeline.
-        try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-        try _flushPendingUnifiedBufferedWritesLocked()
+        if let dm = durabilityManager {
+            return try _writeUnifiedPagesDurablyLocked([(index: index, buffer: buffer)], dm: dm)
+        }
 
         if let wal = wal {
             try wal.appendDeferred(pageIndex: index, data: buffer)
             try wal.commitPendingGroup()
             try wal.sync()
-        } else if let dm = durabilityManager {
-            // Unified mode: durable WAL commit before writing main file.
-            let txID = UUID()
-            try dm.appendBegin(transactionID: txID)
-            guard index >= 0, index <= Int(UInt32.max) else {
-                throw NSError(domain: "PageStore", code: -1, userInfo: [
-                    NSLocalizedDescriptionKey: "Page index \(index) out of UInt32 range for WAL entry"
-                ])
-            }
-            try dm.appendWrite(transactionID: txID, pageIndex: UInt32(index), data: buffer)
-            try dm.appendCommit(transactionID: txID)
         }
 
         try _writeEncryptedBuffer(index: index, buffer: buffer)
         try fileHandle.compatSynchronize()
     }
 
-    private func _commitPendingUnifiedAutoTransactionIfNeededLocked() throws {
+    /// Commits the pages to the unified WAL as one transaction, then writes them to the main file.
+    /// Must be called under barrier on `queue`.
+    private func _writeUnifiedPagesDurablyLocked(_ pages: [(index: Int, buffer: Data)], dm: DurabilityManager) throws {
+        // Flush any staged unified batch before an immediate synchronized write so
+        // commit ordering stays one writer timeline.
+        try _commitPendingUnifiedAutoTransactionIfNeededLocked()
+        try _flushPendingUnifiedBufferedWritesLocked()
+
+        let txID = UUID()
+        try dm.appendBegin(transactionID: txID)
+        for page in pages {
+            guard page.index >= 0, page.index <= Int(UInt32.max) else {
+                throw NSError(domain: "PageStore", code: -1, userInfo: [
+                    NSLocalizedDescriptionKey: "Page index \(page.index) out of UInt32 range for WAL entry"
+                ])
+            }
+            try dm.appendWrite(transactionID: txID, pageIndex: UInt32(page.index), data: page.buffer)
+        }
+        try dm.appendCommit(transactionID: txID)
+
+        try _flushPendingUnifiedBufferedWritesLocked(adding: pages)
+        try fileHandle.compatSynchronize()
+    }
+
+    /// Must be called under barrier on `queue`.
+    internal func _commitPendingUnifiedAutoTransactionIfNeededLocked() throws {
         guard let dm = durabilityManager, let txID = pendingUnifiedAutoTransactionID else { return }
         try dm.appendCommit(transactionID: txID)
         pendingUnifiedAutoTransactionID = nil
+        committedUnifiedWrites += pendingUnifiedBufferedWrites
+        pendingUnifiedBufferedWrites.removeAll(keepingCapacity: false)
     }
 
-    internal func _flushPendingUnifiedBufferedWritesLocked() throws {
-        guard pendingUnifiedBufferedWrites.isEmpty == false else { return }
-        for entry in pendingUnifiedBufferedWrites {
+    /// Writes committed pages to the main file, in commit order. If one fails, all stay listed for the next try.
+    /// Must be called under barrier on `queue`.
+    internal func _flushPendingUnifiedBufferedWritesLocked(adding pages: [(index: Int, buffer: Data)] = []) throws {
+        committedUnifiedWrites += pages
+        guard committedUnifiedWrites.isEmpty == false else { return }
+        for entry in committedUnifiedWrites {
             try _writeEncryptedBuffer(index: entry.index, buffer: entry.buffer)
         }
-        pendingUnifiedBufferedWrites.removeAll(keepingCapacity: false)
+        committedUnifiedWrites.removeAll(keepingCapacity: false)
     }
 
     /// Remember a raw page image that was just written to the main file.
@@ -1539,18 +1552,18 @@ public final class PageStore: @unchecked Sendable {
                 if let dm = durabilityManager {
                     do {
                         try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-                        try _flushPendingUnifiedBufferedWritesLocked()
                     } catch {
                         BlazeLogger.error("📜 Failed to commit pending unified auto-transaction during close: \(error.localizedDescription)")
                     }
                     var mainSyncSucceeded = false
                     do {
+                        try _flushPendingUnifiedBufferedWritesLocked()
                         try fileHandle.compatSynchronize()
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: 0, context: ["phase": "close"])
                         mainSyncSucceeded = true
                     } catch {
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: -1, errnoValue: errno, context: ["phase": "close"])
-                        BlazeLogger.error("📜 Close fsync failed; preserving WAL: \(RecoveryError.closeFsyncFailed(underlying: error).localizedDescription)")
+                        BlazeLogger.error("📜 Close could not write or sync the main file; preserving WAL: \(error.localizedDescription)")
                     }
 
                     if mainSyncSucceeded {
@@ -1560,7 +1573,7 @@ public final class PageStore: @unchecked Sendable {
                             BlazeLogger.error("📜 WAL checkpoint failed during close: \(error.localizedDescription)")
                         }
                     } else {
-                        BlazeLogger.warn("📜 WAL preserved because close fsync did not succeed")
+                        BlazeLogger.warn("📜 WAL preserved because the main file is not up to date")
                     }
                     try? dm.close()
                 }
