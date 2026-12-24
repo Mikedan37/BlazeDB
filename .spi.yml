@@ -1,0 +1,5 @@
+# Swift Package Index: builds and hosts the documentation of these targets.
+version: 1
+builder:
+  configs:
+    - documentation_targets: [BlazeDB, BlazeDBCore]

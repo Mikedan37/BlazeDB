@@ -79,7 +79,7 @@ import BlazeDBCore // Core database functionality
 // Creates database in ~/Library/Application Support/BlazeDB/
 let db = try BlazeDBClient(
  name: "MyApp",
- password: "your-secure-password-123"
+ password: "Example-Passw0rd"
 )
 ```
 
@@ -93,7 +93,7 @@ let url = FileManager.default
 let db = try BlazeDBClient(
  name: "MyApp",
  fileURL: url,
- password: "your-secure-password-123"
+ password: "Example-Passw0rd"
 )
 ```
 
@@ -102,7 +102,7 @@ let db = try BlazeDBClient(
 ```swift
 guard let db = BlazeDBClient(
  name: "MyApp",
- password: "your-secure-password-123"
+ password: "Example-Passw0rd"
 ) else {
  print("Failed to initialize database")
  return
@@ -114,7 +114,7 @@ guard let db = BlazeDBClient(
 ```swift
 let db = try BlazeDBClient(
  name: "MyApp",
- password: "your-secure-password-123",
+ password: "Example-Passw0rd",
  project: "Production" // Optional namespace
 )
 ```
@@ -122,7 +122,7 @@ let db = try BlazeDBClient(
 ### Pattern 5: Singleton (Recommended for App-wide Access)
 
 ```swift
-class AppDatabase {
+final class AppDatabase: Sendable {
  static let shared = AppDatabase()
  let db: BlazeDBClient
 
@@ -135,7 +135,7 @@ class AppDatabase {
  db = try BlazeDBClient(
  name: "App",
  fileURL: url,
- password: "your-secure-password-123"
+ password: "Example-Passw0rd"
  )
  } catch {
  fatalError("Failed to initialize database: \(error)")
@@ -868,7 +868,7 @@ struct ServerMain {
  static func main() async throws {
  let config = BlazeDBServerConfig(
  databaseName: "ServerMainDB",
- password: "secure-password-123",
+ password: "Example-Passw0rd",
  project: "Production",
  port: 9090,
  authToken: "secret-token-123", // Optional: require auth
@@ -891,7 +891,7 @@ struct ServerMain {
 let serverDB = try BlazeDBClient(
  name: "ServerDB",
  fileURL: serverURL,
- password: "server-password"
+ password: "Example-Passw0rd"
 )
 
 // Create server
@@ -989,7 +989,7 @@ docker stop blazedb-server
 let clientDB = try BlazeDBClient(
  name: "ClientDB",
  fileURL: clientURL,
- password: "client-password"
+ password: "Example-Passw0rd"
 )
 
 // Connect to server
@@ -1270,7 +1270,7 @@ let all = try db.fetchAll() // May be slow for large datasets
 
 ```swift
 // Good: Singleton
-class AppDatabase {
+final class AppDatabase: Sendable {
  static let shared = AppDatabase()
  let db: BlazeDBClient
  //...
@@ -1384,7 +1384,7 @@ struct Bug: BlazeDocument {
 }
 
 // Database
-class AppDatabase {
+final class AppDatabase: Sendable {
  static let shared = AppDatabase()
  let db: BlazeDBClient
 
@@ -1394,7 +1394,7 @@ class AppDatabase {
 .appendingPathComponent("bugs.blazedb")
 
  do {
- db = try BlazeDBClient(name: "Bugs", fileURL: url, password: "secure-password-123")
+ db = try BlazeDBClient(name: "Bugs", fileURL: url, password: "Example-Passw0rd")
  try db.createIndex(on: "status")
  try db.createIndex(on: "priority")
  } catch {
@@ -1444,7 +1444,7 @@ struct BugListView: View {
 
 ```swift
 // Initialize
-let db = try BlazeDBClient(name: "App", password: "pass")
+let db = try BlazeDBClient(name: "App", password: "Example-Passw0rd")
 
 // Insert
 let id = try db.insert(record)

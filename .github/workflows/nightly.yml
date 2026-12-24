@@ -147,7 +147,10 @@ jobs:
         run: mkdir -p .logs .artifacts
 
       - name: Prebuild README verification executables
-        run: swift build --product HelloBlazeDB --product ReadmeSamples
+        run: |
+          swift build --product HelloBlazeDB
+          swift build --product ReadmeSamples
+          swift build --product StartHere
 
       - name: Verify README quickstart
         run: |

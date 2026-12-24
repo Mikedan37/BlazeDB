@@ -19,9 +19,9 @@ Shared setup (all platforms): one **`App`** injects **`BlazeDBClient`**; the mod
 import SwiftUI
 import BlazeDB
 
-final class AppDatabase {
+final class AppDatabase: Sendable {
     static let shared = AppDatabase()
-    let db = try! BlazeDB.open(name: "myapp", password: "Password123!")
+    let db = try! BlazeDB.open(name: "myapp", password: DatabasePassword.loadOrCreate())
 }
 
 struct Item: BlazeStorable {
@@ -39,6 +39,8 @@ struct MyApp: App {
     }
 }
 ```
+
+**`DatabasePassword`** is the [Keychain helper from Getting Started](../GettingStarted/README.md#where-to-keep-the-password). **`try!`** keeps the sample short. A real app should handle a failed open, as the [README sample](../../README.md#swiftui) does.
 
 ### macOS — minimal list + toolbar
 

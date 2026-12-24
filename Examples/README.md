@@ -13,7 +13,8 @@ Runnable examples from basic to advanced. Prefer the curated order below for onb
 | 3 | [MVVMPattern](MVVMPattern/) | Repository + ViewModel without SwiftUI | `swift run MVVMPattern` |
 | 4 | [BasicExample](BasicExample/) | CRUD operations | `swift run BasicExample` |
 | 5 | [ReferenceConsumer](ReferenceConsumer/) | Lifecycle example | `swift run ReferenceConsumer` |
-| 6 | [ReadmeSamples](ReadmeSamples/) | CI-verified README snippets | `swift run ReadmeSamples` |
+| 6 | [StartHere](StartHere/) | The samples in the README, word for word | `swift run StartHere` |
+| 7 | [ReadmeSamples](ReadmeSamples/) | More documented patterns, run by CI | `swift run ReadmeSamples` |
 
 ---
 

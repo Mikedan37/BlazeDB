@@ -47,6 +47,7 @@ swift run HelloBlazeDB
 ## Minimal app snippet (same as Getting Started)
 
 ```swift
+import Foundation
 import BlazeDB
 
 struct Bug: BlazeStorable {

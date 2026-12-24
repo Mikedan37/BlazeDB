@@ -10,7 +10,8 @@ Verified against `Package.swift`, `.github/workflows/ci.yml`, and [COMPATIBILITY
 |----------|---------------------------|-------------------------------|--------|
 | macOS 15+ | Yes | Yes (Tier0, Tier1, CLI) | Primary contributor path |
 | Linux (incl. aarch64) | Yes | Yes (Tier0 on PR; Tier1 on nightly) | `BLAZEDB_LINUX_CORE` disables some advanced surfaces |
-| iOS, watchOS, tvOS, visionOS | Yes | Compile + KMM iOS simulator smoke | Not full host Tier0 on device in PR gate |
+| iOS, watchOS, tvOS | Yes | Compile + KMM iOS simulator smoke | Not full host Tier0 on device in PR gate |
+| visionOS | Yes | No, the build step is skipped | The SwiftUI property wrappers are not available there yet |
 | Android | Bridge products only | Cross-compile + KMM emulator smoke | **Experimental** — no published Maven/CocoaPods SDK ([android-status.md](../android-status.md)) |
 
 Compilation on a platform does **not** imply the same runtime test depth as macOS/Linux unless CI lists a runtime job ([CI_AND_TEST_TIERS.md](../Testing/CI_AND_TEST_TIERS.md)).

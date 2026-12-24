@@ -13,8 +13,8 @@
 import BlazeDB
 
 // 1. Create two databases
-let db1 = try BlazeDBClient(name: "DB1", fileURL: url1, password: "pass")
-let db2 = try BlazeDBClient(name: "DB2", fileURL: url2, password: "pass")
+let db1 = try BlazeDBClient(name: "DB1", fileURL: url1, password: "Example-Passw0rd")
+let db2 = try BlazeDBClient(name: "DB2", fileURL: url2, password: "Example-Passw0rd")
 
 // 2. Create topology and register
 let topology = BlazeTopology()
@@ -63,6 +63,7 @@ print(" Synced: \(synced?.string("message")?? "not found")")
 ### **Step 1: Create Two Databases**
 
 ```swift
+import Foundation
 import BlazeDB
 
 // Database 1: "Source"
@@ -71,7 +72,7 @@ let sourceURL = FileManager.default.temporaryDirectory
 let sourceDB = try BlazeDBClient(
  name: "Source",
  fileURL: sourceURL,
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 )
 
 // Database 2: "Destination"
@@ -80,7 +81,7 @@ let destURL = FileManager.default.temporaryDirectory
 let destDB = try BlazeDBClient(
  name: "Destination",
  fileURL: destURL,
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 )
 ```
 
@@ -139,6 +140,7 @@ print(" Synced to destination: \(synced?.string("title")?? "not found")")
 ### **Complete Example:**
 
 ```swift
+import Foundation
 import BlazeDB
 
 @main
@@ -148,13 +150,13 @@ struct SyncExample {
  let sourceDB = try BlazeDBClient(
  name: "Source",
  fileURL: URL(fileURLWithPath: "/tmp/source.blazedb"),
- password: "password123"
+ password: "Example-Passw0rd"
  )
 
  let destDB = try BlazeDBClient(
  name: "Destination",
  fileURL: URL(fileURLWithPath: "/tmp/dest.blazedb"),
- password: "password123"
+ password: "Example-Passw0rd"
  )
 
  // 2. Create topology
@@ -208,7 +210,7 @@ struct SyncExample {
 let serverDB = try BlazeDBClient(
  name: "ServerDB",
  fileURL: URL(fileURLWithPath: "/path/to/server.blazedb"),
- password: "server-password-123"
+ password: "Example-Passw0rd"
 )
 
 let topology = BlazeTopology()
@@ -242,7 +244,7 @@ let remoteNode = RemoteNode(
 let clientDB = try BlazeDBClient(
  name: "ClientDB",
  fileURL: URL(fileURLWithPath: "/path/to/client.blazedb"),
- password: "client-password-123"
+ password: "Example-Passw0rd"
 )
 
 let topology = BlazeTopology()
@@ -278,6 +280,7 @@ try await topology.connectRemote(
 ### **Complete Remote Sync Example:**
 
 ```swift
+import Foundation
 import BlazeDB
 
 @main
@@ -287,7 +290,7 @@ struct RemoteSyncExample {
  let clientDB = try BlazeDBClient(
  name: "ClientDB",
  fileURL: URL(fileURLWithPath: "/tmp/client.blazedb"),
- password: "password123"
+ password: "Example-Passw0rd"
  )
 
 // Configure remote server
@@ -339,12 +342,13 @@ let remoteNode = RemoteNode(
 ### **Step 2: Enable Cross-App Sync**
 
 ```swift
+import Foundation
 import BlazeDB
 
 let db = try BlazeDBClient(
  name: "SharedDB",
  fileURL: URL(fileURLWithPath: "/path/to/shared.blazedb"),
- password: "password123"
+ password: "Example-Passw0rd"
 )
 
 // Create cross-app sync coordinator
@@ -592,6 +596,7 @@ let policy = SyncPolicy(
 ## **COMPLETE EXAMPLE:**
 
 ```swift
+import Foundation
 import BlazeDB
 
 @main
@@ -601,13 +606,13 @@ struct CompleteSyncExample {
  let db1 = try BlazeDBClient(
  name: "DB1",
  fileURL: URL(fileURLWithPath: "/tmp/db1.blazedb"),
- password: "password123"
+ password: "Example-Passw0rd"
  )
 
  let db2 = try BlazeDBClient(
  name: "DB2",
  fileURL: URL(fileURLWithPath: "/tmp/db2.blazedb"),
- password: "password123"
+ password: "Example-Passw0rd"
  )
 
  // 2. Create topology

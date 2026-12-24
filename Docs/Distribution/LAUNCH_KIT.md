@@ -68,7 +68,10 @@ Release **v2.8.2** is tagged; Linux getting started and support matrix docs are 
 **Default branch:** `main`  
 **Check before submit:** `swift build` + `swift test --filter BlazeDB_Tier0` green on macOS/Linux; README pin `from: "2.8.2"` matches latest tag.
 
-Submit via SPI “Add a Package” flow after maintainer confirms build matrix.
+Submit with the prefilled form (the index asks that a person submits it in the browser):
+https://github.com/SwiftPackageIndex/PackageList/issues/new?template=add_package.yml&title=Add+BlazeDB&list=https%3A%2F%2Fgithub.com%2FMikedan37%2FBlazeDB.git
+
+`.spi.yml` in the repository tells the index to build and host the DocC documentation. Once BlazeDB is listed, add the two compatibility badges from its “Do you maintain this package?” page to the README.
 
 ---
 

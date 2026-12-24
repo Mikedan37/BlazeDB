@@ -11,7 +11,7 @@ There is **no** published Go module yet. A larger production worker/queue progra
 
 CI gate for `go run hello_blazedb.go` is tracked in [ROADMAP.md](../../ROADMAP.md) ([#264](https://github.com/Mikedan37/BlazeDB/issues/264)).
 
-Homepage: [Native interoperability (Go via cgo)](../../README.md#native-interoperability).
+C interface: [C_ABI_BYTE_KV.md](../../Docs/Architecture/C_ABI_BYTE_KV.md).
 
 ## Build BlazeDBC first
 

@@ -12,7 +12,7 @@ func rlsExample() throws {
     let db = try BlazeDBClient(
         name: "bugs",
         fileURL: fileURL,
-        password: "secure-password"
+        password: "Example-Passw0rd"
     )
     
     // 2. Insert bugs from different teams

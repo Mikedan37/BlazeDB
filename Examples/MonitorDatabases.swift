@@ -47,7 +47,7 @@ Full Monitoring Snapshot:
 ──────────────────────────
 
 ```swift
-let db = try BlazeDBClient.open(at: url, password: "secret")
+let db = try BlazeDBClient.open(at: url, password: "Example-Passw0rd")
 let snapshot = try db.getMonitoringSnapshot()
 
 // Access all stats:

@@ -15,7 +15,7 @@ The multi-workspace optimizations provide:
 ### 1. Initialize Workspace Indexes
 
 ```swift
-let db = try BlazeDBClient(name: "AgentCore", fileURL: dbURL, password: "password")
+let db = try BlazeDBClient(name: "AgentCore", fileURL: dbURL, password: "Example-Passw0rd")
 
 // Create all recommended indexes for workspace queries
 try db.initializeWorkspaceIndexes()
@@ -234,7 +234,7 @@ for workspace in workspaces {
 
 ```swift
 // 1. Initialize database with workspace indexes
-let db = try BlazeDBClient(name: "AgentCore", fileURL: dbURL, password: "password")
+let db = try BlazeDBClient(name: "AgentCore", fileURL: dbURL, password: "Example-Passw0rd")
 try db.initializeWorkspaceIndexes()
 
 // 2. Create workspace

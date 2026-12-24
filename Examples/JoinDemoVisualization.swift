@@ -12,8 +12,8 @@ func visualJoinDemo() throws {
     let bugsURL = FileManager.default.temporaryDirectory.appendingPathComponent("demo_bugs.blazedb")
     let usersURL = FileManager.default.temporaryDirectory.appendingPathComponent("demo_users.blazedb")
     
-    let bugsDB = try BlazeDBClient.open(at: bugsURL, password: "demo")
-    let usersDB = try BlazeDBClient.open(at: usersURL, password: "demo")
+    let bugsDB = try BlazeDBClient.open(at: bugsURL, password: "Example-Passw0rd")
+    let usersDB = try BlazeDBClient.open(at: usersURL, password: "Example-Passw0rd")
     
     // Insert sample data
     print("\n📝 SETTING UP DATA...")

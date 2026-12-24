@@ -10,9 +10,12 @@ README_VERIFY_BUILD_PATH="${ROOT_DIR}/.build"
 
 # Build `product` from worktree sources using the main repo's SwiftPM build path,
 # then run the executable (not `swift run`, which re-resolves and adds overhead).
+# A third argument is used as the home folder of the run, for samples that open a
+# database in the default location.
 readme_verify_run_product() {
     local product="$1"
     local worktree_dir="$2"
+    local run_home="${3:-$HOME}"
 
     if [ -z "$product" ] || [ -z "$worktree_dir" ]; then
         echo "readme_verify_run_product: product and worktree_dir required" >&2
@@ -20,15 +23,17 @@ readme_verify_run_product() {
     fi
 
     (
-        cd "$worktree_dir"
+        # Callers use this function in `if`, where bash ignores `set -e`. Without these exits
+        # a failed build would run the binary of the previous one.
+        cd "$worktree_dir" || exit 1
         env -i PATH="$PATH" HOME="$HOME" TERM="${TERM:-dumb}" \
-            swift build --product "$product" --build-path "$README_VERIFY_BUILD_PATH" -c debug
+            swift build --product "$product" --build-path "$README_VERIFY_BUILD_PATH" -c debug || exit 1
         local bin_dir
         bin_dir="$(
             env -i PATH="$PATH" HOME="$HOME" \
                 swift build --product "$product" --build-path "$README_VERIFY_BUILD_PATH" -c debug --show-bin-path
-        )"
-        env -i PATH="$PATH" HOME="$HOME" TERM="${TERM:-dumb}" \
+        )" || exit 1
+        env -i PATH="$PATH" HOME="$run_home" CFFIXED_USER_HOME="$run_home" TERM="${TERM:-dumb}" \
             "$bin_dir/$product"
     )
 }

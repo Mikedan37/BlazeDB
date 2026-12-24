@@ -48,18 +48,18 @@ See **[DEFAULT_STORAGE_PATHS.md](DEFAULT_STORAGE_PATHS.md)** for implementation 
 
 **Default location (recommended):**
 ```swift
-let db = try BlazeDB.open(name: "mydb", password: "your-password")
+let db = try BlazeDB.open(name: "mydb", password: "Example-Passw0rd")
 ```
 
 **Custom path:**
 ```swift
 let url = URL(fileURLWithPath: "./data/mydb.blazedb")
-let db = try BlazeDB.open(at: url, password: "password")
+let db = try BlazeDB.open(at: url, password: "Example-Passw0rd")
 ```
 
 **Find your database location:**
 ```swift
-let db = try BlazeDB.open(name: "mydb", password: "your-password")
+let db = try BlazeDB.open(name: "mydb", password: "Example-Passw0rd")
 print("Database at: \(db.fileURL.path)")
 ```
 
@@ -147,7 +147,7 @@ struct AddEmailField: BlazeDBMigration {
 
 **Step 3: Run migration**
 ```swift
-let db = try BlazeDB.open(name: "mydb", password: "your-password")
+let db = try BlazeDB.open(name: "mydb", password: "Example-Passw0rd")
 
 let migrations: [BlazeDBMigration] = [AddEmailField()]
 let targetVersion = MyAppSchema.version
@@ -240,7 +240,7 @@ These wrappers re-run queries when BlazeDB emits change notifications after writ
 **Open once per process. Close once at shutdown.**
 
 ```swift
-let db = try BlazeDB.open(name: "myapp", password: "your-password")
+let db = try BlazeDB.open(name: "myapp", password: "Example-Passw0rd")
 defer { try? db.close() }
 
 // Use database...
@@ -347,7 +347,7 @@ func routes(_ app: Application) throws {
 
 **Export database:**
 ```swift
-let db = try BlazeDB.open(name: "myapp", password: "your-password")
+let db = try BlazeDB.open(name: "myapp", password: "Example-Passw0rd")
 
 let backupURL = FileManager.default.temporaryDirectory
  .appendingPathComponent("backup.blazedump")
@@ -381,7 +381,7 @@ print("Record count: \(header.recordCount)")
 
 **Restore:**
 ```swift
-let restoredDB = try BlazeDB.open(name: "restored", password: "your-password")
+let restoredDB = try BlazeDB.open(name: "restored", password: "Example-Passw0rd")
 
 // Restore (target database must be empty)
 try BlazeDBImporter.restore(from: backupURL, to: restoredDB, allowSchemaMismatch: false)
@@ -487,7 +487,7 @@ blazedb info mydb --password "password"
 - Enabled by default
 - Password is required
 - If you lose the password, data is unrecoverable
-- In practice, store the password in an environment variable, config file, or OS keychain. This is no different from managing encryption keys in any other secure system.
+- In an app, keep a random password in the Keychain ([ready-made code](README.md#where-to-keep-the-password)). On a server, read it from the environment or your secret store.
 
 ---
 
@@ -502,7 +502,7 @@ blazedb info mydb --password "password"
 
 **Minimum viable usage:**
 ```swift
-let db = try BlazeDB.open(name: "myapp", password: "your-password")
+let db = try BlazeDB.open(name: "myapp", password: "Example-Passw0rd")
 defer { try? db.close() }
 
 // Use database...

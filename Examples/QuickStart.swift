@@ -23,7 +23,7 @@ func quickStartExample() throws {
     
     // 1. Open database (or create if doesn't exist)
     print("1. Opening database...")
-    let db = try BlazeDBClient.open(named: "quickstart", password: "demo-password-123")
+    let db = try BlazeDBClient.open(named: "quickstart", password: "Example-Passw0rd")
     print("   Database opened: \(db.fileURL.path)\n")
     
     let users = db.typed(QuickStartUser.self)

@@ -14,13 +14,13 @@ func joinExample() throws {
     let bugsDB = try BlazeDBClient(
         name: "bugs",
         fileURL: bugsURL,
-        password: "password"
+        password: "Example-Passw0rd"
     )
     
     let usersDB = try BlazeDBClient(
         name: "users",
         fileURL: usersURL,
-        password: "password"
+        password: "Example-Passw0rd"
     )
     
     // Insert users

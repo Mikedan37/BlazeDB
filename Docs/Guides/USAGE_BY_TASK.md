@@ -11,7 +11,7 @@ Each question has 1-2 recommended APIs. No new concepts introduced.
 **Answer:** Use `insert()` or `insertBatch()`.
 
 ```swift
-let db = try BlazeDB.openDefault(name: "mydb", password: "secure-password")
+let db = try BlazeDB.openDefault(name: "mydb", password: "Example-Passw0rd")
 
 // Single record
 let id = try db.insert(BlazeDataRecord(["name": .string("Alice")]))
@@ -66,7 +66,7 @@ struct MyAppSchema: BlazeSchema {
 // 2. Open with validation
 let db = try BlazeDB.openWithSchemaValidation(
  name: "mydb",
- password: "secure-password",
+ password: "Example-Passw0rd",
  expectedVersion: MyAppSchema.version
 )
 
@@ -135,12 +135,12 @@ print("WAL size: \(stats.walSize)")
 
 ```swift
 // Simplest (recommended)
-let db = try BlazeDB.openDefault(name: "mydb", password: "secure-password")
+let db = try BlazeDB.openDefault(name: "mydb", password: "Example-Passw0rd")
 
 // Presets for specific use cases
-let cliDB = try BlazeDB.openForCLI(name: "mytool", password: "secure-password")
-let serverDB = try BlazeDB.openForDaemon(name: "myserver", password: "secure-password")
-let testDB = try BlazeDB.openForTesting(name: "testdb", password: "test-password")
+let cliDB = try BlazeDB.openForCLI(name: "mytool", password: "Example-Passw0rd")
+let serverDB = try BlazeDB.openForDaemon(name: "myserver", password: "Example-Passw0rd")
+let testDB = try BlazeDB.openForTesting(name: "testdb", password: "Example-Passw0rd")
 ```
 
 **If you don't know which to use:** Use `openDefault()`.

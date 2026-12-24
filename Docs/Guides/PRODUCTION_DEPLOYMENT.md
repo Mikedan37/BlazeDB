@@ -39,7 +39,7 @@ struct ServerMain {
  static func main() async throws {
  let config = BlazeDBServerConfig(
  databaseName: "ServerMainDB",
- password: "secure-password-123",
+ password: "Example-Passw0rd",
  project: "Production",
  port: 9090,
  authToken: "secret-token-123", // Optional: require auth
@@ -62,7 +62,7 @@ struct ServerMain {
 let serverDB = try BlazeDBClient(
  name: "ServerDB",
  fileURL: serverURL,
- password: "server-password"
+ password: "Example-Passw0rd"
 )
 
 // Create server
@@ -198,7 +198,7 @@ Configure via environment variables:
 For production monitoring:
 
 ```swift
-let db = try BlazeDBClient(name: "ProductionDB", password: "secure-password")
+let db = try BlazeDBClient(name: "ProductionDB", password: "Example-Passw0rd")
 
 // Enable telemetry with 1% sampling (low overhead)
 db.telemetry.enable(samplingRate: 0.01)
@@ -223,7 +223,7 @@ class DatabasePool {
 
  let newConnection = try! BlazeDBClient(
  name: "PooledDB",
- password: "password"
+ password: "Example-Passw0rd"
  )
  connections.append(newConnection)
  return newConnection
@@ -507,7 +507,7 @@ Split large databases:
 let shardID = userID.hashValue % numberOfShards
 let db = try BlazeDBClient(
  name: "shard-\(shardID)",
- password: "password"
+ password: "Example-Passw0rd"
 )
 ```
 

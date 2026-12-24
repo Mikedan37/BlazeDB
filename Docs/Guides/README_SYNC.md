@@ -14,8 +14,8 @@ Two databases automatically share data. Insert in one → appears in the other.
 
 ```swift
 // 1. Create two databases
-let db1 = try BlazeDBClient(name: "DB1", fileURL: url1, password: "pass")
-let db2 = try BlazeDBClient(name: "DB2", fileURL: url2, password: "pass")
+let db1 = try BlazeDBClient(name: "DB1", fileURL: url1, password: "Example-Passw0rd")
+let db2 = try BlazeDBClient(name: "DB2", fileURL: url2, password: "Example-Passw0rd")
 
 // 2. Connect them
 let topology = BlazeTopology()

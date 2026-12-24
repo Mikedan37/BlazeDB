@@ -11,7 +11,7 @@ func dynamicSchemaExample() throws {
     let db = try BlazeDBClient(
         name: "mixed",
         fileURL: fileURL,
-        password: "password"
+        password: "Example-Passw0rd"
     )
     
     // 1. Insert different document types

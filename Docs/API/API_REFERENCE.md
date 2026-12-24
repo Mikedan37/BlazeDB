@@ -36,15 +36,15 @@ This file documents broad repository API surfaces. They are **not all equal in d
 ```swift
 // Super simple - just a name!
 // USAGE: Create/open database in default location (Application Support/BlazeDB/ on Apple platforms)
-let db = try BlazeDBClient(name: "MyApp", password: "secure-password-123")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 
 // With project namespace
 // USAGE: Organize databases by project/namespace for multi-project apps
-let db = try BlazeDBClient(name: "MyApp", password: "secure-password-123", project: "MyProject")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd", project: "MyProject")
 
 // Failable (no try-catch)
 // USAGE: When you want to handle failures without try-catch blocks
-guard let db = BlazeDBClient.create(name: "MyApp", password: "secure-password-123") else {
+guard let db = BlazeDBClient.create(name: "MyApp", password: "Example-Passw0rd") else {
  return
 }
 ```
