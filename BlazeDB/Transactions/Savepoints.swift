@@ -26,10 +26,14 @@ public struct Savepoint {
 public struct TransactionState {
     let pendingOperations: [String: Any]
     let checkpoint: Int
+    /// The transaction's changes up to the savepoint. A copy, not a count: with an older savepoint rolled back
+    /// first, the changes to bring back are no longer in the client's list.
+    let pendingChanges: [DatabaseChange]
     
-    init(pendingOperations: [String: Any] = [:], checkpoint: Int = 0) {
+    init(pendingOperations: [String: Any] = [:], checkpoint: Int = 0, pendingChanges: [DatabaseChange] = []) {
         self.pendingOperations = pendingOperations
         self.checkpoint = checkpoint
+        self.pendingChanges = pendingChanges
     }
 }
 
@@ -111,6 +115,10 @@ extension BlazeDBClient {
     
     /// Create a savepoint in current transaction
     public func savepoint(_ name: String) throws {
+        // The copied files and the copied changes must be from the same moment.
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
         // Check if transaction is active (file-based check)
         let backupURL = transactionBackupURL
         guard FileManager.default.fileExists(atPath: backupURL.path) else {
@@ -174,7 +182,8 @@ extension BlazeDBClient {
         
         let state = TransactionState(
             pendingOperations: [:],
-            checkpoint: 0
+            checkpoint: 0,
+            pendingChanges: pendingChanges
         )
         
         _ = savepointManager.createSavepoint(name: name, state: state)
@@ -183,12 +192,15 @@ extension BlazeDBClient {
     
     /// Rollback to savepoint
     public func rollbackToSavepoint(_ name: String) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
         let backupURL = transactionBackupURL
         guard FileManager.default.fileExists(atPath: backupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot rollback to savepoint: not in a transaction")
         }
         
-        guard savepointManager.getSavepoint(name: name) != nil else {
+        guard let savepoint = savepointManager.getSavepoint(name: name) else {
             throw BlazeDBError.transactionFailed("Savepoint '\(name)' not found")
         }
         
@@ -198,6 +210,10 @@ extension BlazeDBClient {
             throw BlazeDBError.transactionFailed("Savepoint '\(name)' checkpoint file not found")
         }
         
+        // The restored file is not locked until it is open again.
+        let swapLock = try FileSwapLock(for: fileURL, operation: "rollbackToSavepoint")
+        defer { swapLock.release() }
+
         // Store reference to old collection to reset its unsavedChanges
         let oldCollection = self.collection
         
@@ -213,6 +229,10 @@ extension BlazeDBClient {
         // Restore database state from savepoint
         // Note: We can't set collection to nil (it's non-optional), but reloadFromDisk() will replace it
         // The old collection will be deallocated after reloadFromDisk() assigns a new one
+        // If anything below fails, this client writes to a file that is gone. Only the backup of the
+        // whole transaction is good then: refuse everything until the next open restores it.
+        var reloaded = false
+        defer { if !reloaded { transactionRecoveryRequired = true } }
         try FileManager.default.removeItem(at: fileURL)
         try FileManager.default.copyItem(at: savepointURL, to: fileURL)
         // The savepoint was taken with an empty WAL. What is in it now came later, and replaying
@@ -252,6 +272,8 @@ extension BlazeDBClient {
         // Reload collection state from disk (this replaces self.collection with a new instance)
         // The old collection will be deallocated here, closing its PageStore file handle
         try reloadFromDisk()
+        reloaded = true
+        pendingChanges = savepoint.state.pendingChanges
         
         // Small additional delay to ensure old collection is fully deallocated
         // NOTE: Thread.sleep is intentional for file system synchronization in synchronous context.

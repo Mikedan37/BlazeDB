@@ -11,6 +11,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Changed
 
+- **Observers and live queries hear of a transaction's writes only after `commitTransaction()`.** Each change is then delivered once, in write order. Changes that are rolled back, also by a throwing `transaction { }` block, by `close()` or to a savepoint, are not delivered. They used to be announced as soon as the write returned, so observers and live queries could act on writes that were then undone. If your code relied on hearing of a write while its transaction is still open, move that work to after the commit. Also outside transactions, a write that an after-trigger makes through the client is now announced after the write that fired the trigger, not before it.
 - **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. To start over with an empty database, delete all of its files, not only the `.blazedb` file. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. An unsigned catalog, as 1.0 wrote, is accepted once its entries were checked against the encrypted records, and then signed.
 - `restore(from:)` checks the backup first and puts the current database back if anything fails or the process dies.
 - `vacuum() async` uses the crash-safe implementation. Both forms stop when a record cannot be read, instead of dropping it.
@@ -30,6 +31,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Fixed
 
+- Records larger than one page, written by 2.8.2 or older on reused pages, could disappear after the database was reopened: the signed catalog listed their pages in the wrong order. The right order is in the same file, and open now uses it, so these records are back. If an older version already saved the file again after such a reopen, the right order is gone from the catalog. `readAll()` then names the record, and `recoverDatabase` returns it.
 - `.vector` values read back from disk are the numbers that were stored, to about 6 significant digits. They used to come back as unrelated numbers. Vectors stored by earlier versions are read correctly too ([#602](https://github.com/Mikedan37/BlazeDB/issues/602)).
 - `updateMany(ids:set:)` no longer drops every field it does not set; it now goes through `updateFields`.
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
@@ -38,6 +40,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - A write that threw, such as `insertMany` with an existing id, no longer takes effect after a crash.
 - `rollbackToSavepoint` no longer loses records that were deleted or updated after the savepoint.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
+- Opening a database whose write-ahead log cannot be read right now throws and keeps the log, so the writes in it are back at the next open that can read it. It used to take the failed read for the end of the log and empty it, and acknowledged writes were lost. `persist()`, and starting or committing a transaction, also throw while the log cannot be read ([#618](https://github.com/Mikedan37/BlazeDB/issues/618)).
 - `fetch(id:)` throws instead of returning another record when the catalog points at the wrong page.
 - `GROUP BY` no longer merges different values: a missing field, `.null` and `"null"`; `5` and `"5"`; two arrays, two dictionaries or two vectors of one length; dates within one second; or `("a+b", "c")` and `("a", "b+c")` over two fields. Only groups that would share a key get a new, tagged one, such as `string:5` for `"5"` next to an int `5`; every other key stays as it was. See [Group Keys](Docs/GettingStarted/QUERY_PERFORMANCE.md#group-keys).
 - In the opt-in unified WAL mode of `PageStore`, a commit, abort or checkpoint whose `fsync` fails now throws, and recovery does not bring that commit back ([#459](https://github.com/Mikedan37/BlazeDB/issues/459)). `BlazeDBClient` does not use this mode.
@@ -48,7 +51,12 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
 - `fetch`, `fetchAll`, `update` and `delete` that overlap `vacuum()` wait for the compacted file. They could use the old catalog on the new file, and return too few records or report corruption in a healthy database. A query built before `vacuum()` and run after it throws; build it again.
 - `vacuum()` puts the database back when it cannot rename the old files. The client stayed unusable, and the next open could find no data file.
+- Opening a database that is already open, while the first client is in a transaction, `vacuum()` or `restore(from:)`, now throws like at any other time, after waiting up to 5 seconds for files that are being replaced. Two opens at once after a crash can no longer delete the database. It used to restore the backup over the files in use, and the transaction was lost although its commit reported success ([#615](https://github.com/Mikedan37/BlazeDB/issues/615)).
+- A finished transaction, rollback or restore is no longer undone by the next open when its backup could not be removed ([#277](https://github.com/Mikedan37/BlazeDB/issues/277)). Every write made after it was lost too.
+- When `rollbackToSavepoint` fails halfway, the client refuses further work and the next open restores the state from before the transaction. A commit or rollback after such a failure reported success and deleted the only good copy.
 - `beginTransaction()` that throws no longer leaves a backup behind that the next open would restore, dropping every write made since.
+- `health()`, `stats()` and `observe()` no longer hang forever when another thread writes at the same moment.
+- Two threads that call `health()`, `stats()` or the MVCC garbage collection functions for the first time at once no longer race to create the same object.
 - `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
 
 ## [2.8.2] - 2026-08-31

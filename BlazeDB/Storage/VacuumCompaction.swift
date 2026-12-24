@@ -187,8 +187,12 @@ extension BlazeDBClient {
                 .appendingPathExtension("vacuum_in_progress")
             try Data().write(to: vacuumLogURL, options: .atomic)
             
+            // Kept when even the way back fails: the next open then restores the backup.
+            var keepIntentLog = false
             defer {
-                BlazeAuthoritativeFileOps.removeItemIfExists(at: vacuumLogURL, context: "VACUUM(intent log)")
+                if !keepIntentLog {
+                    BlazeAuthoritativeFileOps.removeItemIfExists(at: vacuumLogURL, context: "VACUUM(intent log)")
+                }
             }
             
             // Get current file size
@@ -299,6 +303,18 @@ extension BlazeDBClient {
                 self.collection = reopened
             }
             
+            // Between closing the old file and opening the new one the database has no owner, and the
+            // intent log would tell another open to undo this vacuum.
+            let swapLock: FileSwapLock
+            do {
+                swapLock = try FileSwapLock(for: originalDataURL, operation: "VACUUM")
+            } catch {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: tempURL, context: "VACUUM(gave up)")
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: tempMetaURL, context: "VACUUM(gave up meta)")
+                throw error
+            }
+            defer { swapLock.release() }
+
             // Release the live file handles before swapping files in place.
             collection.store.close()
             collection.releaseAfterDirectStoreClose()
@@ -312,11 +328,19 @@ extension BlazeDBClient {
                     }
                     try FileManager.default.moveItem(at: originalMetaURL, to: metaBackupURL)
                 } catch {
-                    try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
+                    do {
+                        if ProcessInfo.processInfo.environment["BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE"] == "twice" {
+                            throw BlazeDBError.transactionFailed("Simulated VACUUM move back failure")
+                        }
+                        try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
+                    } catch {
+                        keepIntentLog = true
+                    }
                     throw error
                 }
             } catch {
-                try reopen()
+                // Without its data file, reopening would start an empty one. The next open puts it back.
+                if !keepIntentLog { try reopen() }
                 throw BlazeDBError.transactionFailed("VACUUM could not back up the database files", underlyingError: error)
             }
             
@@ -331,6 +355,9 @@ extension BlazeDBClient {
                     throw BlazeDBError.transactionFailed("Simulated VACUUM rename failure")
                 }
 
+                #if DEBUG
+                vacuumSwapHookForTests?()
+                #endif
                 try FileManager.default.moveItem(at: tempURL, to: originalDataURL)
                 try FileManager.default.moveItem(at: tempMetaURL, to: originalMetaURL)
                 
@@ -361,12 +388,14 @@ extension BlazeDBClient {
                 do {
                     try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
                 } catch {
+                    keepIntentLog = true
                     BlazeLogger.error("VACUUM rollback: could not restore data from backup: \(error.localizedDescription)")
                     throw BlazeDBError.transactionFailed("VACUUM rollback failed", underlyingError: error)
                 }
                 do {
                     try FileManager.default.moveItem(at: metaBackupURL, to: originalMetaURL)
                 } catch {
+                    keepIntentLog = true
                     BlazeLogger.error("VACUUM rollback: could not restore meta from backup: \(error.localizedDescription)")
                     throw BlazeDBError.transactionFailed("VACUUM rollback failed", underlyingError: error)
                 }

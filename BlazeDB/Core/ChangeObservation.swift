@@ -213,6 +213,11 @@ extension BlazeDBClient {
     /// Receives notifications when records are inserted, updated, or deleted.
     /// Observer runs on the main thread for safe UI updates.
     ///
+    /// Changes made in a transaction are delivered after it was committed, each once and in the order they
+    /// were written. Changes that the transaction rolls back, also to a savepoint, are not delivered.
+    ///
+    /// `updateMany(where:set:)`, `deleteMany(where:)`, `softDelete(id:)` and `purge()` do not notify observers.
+    ///
     /// - Parameter observer: Closure called when changes occur
     /// - Returns: Token to manage observer lifetime
     ///
@@ -308,30 +313,33 @@ extension BlazeDBClient {
     
     // MARK: - Internal Notification Methods
     
-    /// Notify observers of a single insert
+    /// Queue a single insert for the observers
     internal func notifyInsert(id: UUID) {
-        ChangeNotificationManager.shared.notifyChanges([
-            DatabaseChange(type: .insert(id), collectionName: name)
-        ])
+        notifyBatchChanges([DatabaseChange(type: .insert(id), collectionName: name)])
     }
     
-    /// Notify observers of a single update
+    /// Queue a single update for the observers
     internal func notifyUpdate(id: UUID) {
-        ChangeNotificationManager.shared.notifyChanges([
-            DatabaseChange(type: .update(id), collectionName: name)
-        ])
+        notifyBatchChanges([DatabaseChange(type: .update(id), collectionName: name)])
     }
     
-    /// Notify observers of a single delete
+    /// Queue a single delete for the observers
     internal func notifyDelete(id: UUID) {
-        ChangeNotificationManager.shared.notifyChanges([
-            DatabaseChange(type: .delete(id), collectionName: name)
-        ])
+        notifyBatchChanges([DatabaseChange(type: .delete(id), collectionName: name)])
     }
     
-    /// Notify observers of batch changes
+    /// Queue changes for the observers
+    ///
+    /// Call this and the methods above as the last statement of a `performSafeWrite` block. Its lock decides
+    /// whether the change belongs to a transaction, and a write that throws must notify nobody.
     internal func notifyBatchChanges(_ changes: [DatabaseChange]) {
-        ChangeNotificationManager.shared.notifyChanges(changes)
+        pendingChanges += changes
+    }
+
+    /// Hand the pending changes to the observers. The caller holds `writeLock`.
+    internal func publishPendingChanges() {
+        ChangeNotificationManager.shared.notifyChanges(pendingChanges)
+        pendingChanges = []
     }
 }
 

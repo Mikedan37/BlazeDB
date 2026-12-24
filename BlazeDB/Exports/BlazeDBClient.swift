@@ -428,9 +428,61 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
 
-    private static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
+    private static func interruptedTransactions(fileURL: URL) -> [(backup: URL, meta: URL, state: URL)] {
+        let startupBase = fileURL.deletingPathExtension().lastPathComponent
+        let startupPrefixes: [String] = {
+            let stable = "\(startupBase)-\(Self.stablePathDigestHex(fileURL.path))"
+            var legacyHasher = Hasher()
+            legacyHasher.combine(fileURL.path)
+            let legacy = "\(startupBase)-\(String(abs(legacyHasher.finalize()), radix: 16))"
+            return stable == legacy ? [stable] : [stable, legacy]
+        }()
+        let folder = fileURL.deletingLastPathComponent()
+        return startupPrefixes.map { prefix in
+            (backup: folder.appendingPathComponent("txn_in_progress-\(prefix).blazedb"),
+             meta: folder.appendingPathComponent("txn_in_progress-\(prefix).meta"),
+             state: folder.appendingPathComponent("txn_in_progress-\(prefix).state"))
+        }
+    }
+
+    private static func interruptedOperationFiles(fileURL: URL) -> [URL] {
+        interruptedTransactions(fileURL: fileURL).flatMap { [$0.backup, $0.state] } + [vacuumIntentURL(for: fileURL)]
+    }
+
+    /// Puts back what an interrupted transaction, restore or vacuum left. The caller holds the swap lock.
+    static func recoverInterruptedOperations(fileURL: URL, metaURL: URL) throws {
+        // These files also exist while another client is in a transaction or in vacuum().
+        // Only without a live owner do they mean that something was interrupted.
+        let leftovers = interruptedOperationFiles(fileURL: fileURL)
+        if leftovers.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            try PageStore.withExclusiveAccess(toExisting: fileURL, operation: "open database") {
+                try OpenProfileCollector.measure("open.txn_recovery") {
+                    for transaction in interruptedTransactions(fileURL: fileURL) {
+                        try Self.restoreDurableTransactionBackupIfPresent(
+                            fileURL: fileURL,
+                            metaURL: metaURL,
+                            backupURL: transaction.backup,
+                            metaBackupURL: transaction.meta,
+                            stateURL: transaction.state
+                        )
+                    }
+                }
+
+                // Restore VACUUM backups before PageStore opens files (avoids stale handles).
+                try OpenProfileCollector.measure("open.vacuum_pre_recovery") {
+                    try Self.recoverFromVacuumCrashIfNeeded(fileURL: fileURL, metaURL: metaURL)
+                }
+            }
+        }
+    }
+
+    internal static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
         let saltURL = kdfSaltURL(for: fileURL)
         let fm = FileManager.default
+        // Of two first opens at once, the second must use the salt of the first.
+        let swapLock = fm.fileExists(atPath: saltURL.path)
+            ? nil : try FileSwapLock(locking: fileURL.deletingLastPathComponent(), for: fileURL, operation: "open database")
+        defer { swapLock?.release() }
 
         let saltFileExists = fm.fileExists(atPath: saltURL.path)
         if saltFileExists {
@@ -440,7 +492,9 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
         }
 
+        // After a crash in vacuum() or a restore, the database can consist of its backup only.
         let hasExistingArtifacts = existingDatabaseArtifactsPresent(for: fileURL)
+            || interruptedOperationFiles(fileURL: fileURL).contains { fm.fileExists(atPath: $0.path) }
         if !saltFileExists && hasExistingArtifacts {
             return KeyManager.legacyPasswordSalt
         }
@@ -469,10 +523,16 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionRangeIndexFieldsSnapshot: [String] = []
     var transactionFreePagesSnapshot: [Int] = []
     var transactionNextPageIndexSnapshot: Int = 0
+    /// Changes no observer was told of yet, in write order. Guarded by `writeLock`.
+    var pendingChanges: [DatabaseChange] = []
     
     // BLOCKER #2 FIX: Vacuum state management (internal for extensions)
     internal var isVacuuming: Bool = false
     internal let vacuumLock = NSLock()
+    #if DEBUG
+    /// Runs while vacuum() has moved the old files away and the new ones are not there yet.
+    var vacuumSwapHookForTests: (() -> Void)?
+    #endif
 
     // For reloads
     internal let fileURL: URL
@@ -586,35 +646,6 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
         self.kdfSalt = kdfSalt
 
-        // Crash-safe transaction recovery must happen before PageStore opens the files.
-        let startupBase = fileURL.deletingPathExtension().lastPathComponent
-        let startupPrefixes: [String] = {
-            let stable = "\(startupBase)-\(Self.stablePathDigestHex(fileURL.path))"
-            var legacyHasher = Hasher()
-            legacyHasher.combine(fileURL.path)
-            let legacy = "\(startupBase)-\(String(abs(legacyHasher.finalize()), radix: 16))"
-            return stable == legacy ? [stable] : [stable, legacy]
-        }()
-        try OpenProfileCollector.measure("open.txn_recovery") {
-            for startupPrefix in startupPrefixes {
-                let startupBackupURL = fileURL.deletingLastPathComponent().appendingPathComponent("txn_in_progress-\(startupPrefix).blazedb")
-                let startupMetaBackupURL = fileURL.deletingLastPathComponent().appendingPathComponent("txn_in_progress-\(startupPrefix).meta")
-                let startupStateURL = fileURL.deletingLastPathComponent().appendingPathComponent("txn_in_progress-\(startupPrefix).state")
-                try Self.restoreDurableTransactionBackupIfPresent(
-                    fileURL: fileURL,
-                    metaURL: metaURL,
-                    backupURL: startupBackupURL,
-                    metaBackupURL: startupMetaBackupURL,
-                    stateURL: startupStateURL
-                )
-            }
-        }
-
-        // Restore VACUUM backups before PageStore opens files (avoids stale handles).
-        try OpenProfileCollector.measure("open.vacuum_pre_recovery") {
-            try Self.recoverFromVacuumCrashIfNeeded(fileURL: fileURL, metaURL: metaURL)
-        }
-
         // 🔑 Resolve encryption key: cold open runs PBKDF2; warm reopen reuses process session.
         let dbPath = fileURL.path
         let keyResolution = try Self.resolveEncryptionKey(
@@ -622,6 +653,13 @@ public final class BlazeDBClient: @unchecked Sendable {
             password: password,
             kdfSalt: kdfSalt
         )
+        // Nobody may replace the files between here and the lock that PageStore takes.
+        let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
+        defer { swapLock.release() }
+
+        // Crash-safe recovery must happen before PageStore opens the files.
+        try Self.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
+
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot
         // re-derive from password+salt alone. Adopt the key that verifies it.
@@ -662,6 +700,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             let store = try OpenProfileCollector.measure("open.page_store_init") {
                 try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
+            swapLock.release()
             BlazeLogger.debug("PageStore created")
             
             // Check again after PageStore init
@@ -894,7 +933,31 @@ public final class BlazeDBClient: @unchecked Sendable {
         )
     }
 
+    private static let finishedPhase = "finished"
+
+    /// Nil for a state file that cannot be decoded, which counts as interrupted.
+    private static func durableTransactionState(at url: URL) throws -> DurableTransactionState? {
+        let data = try Data(contentsOf: url)
+        do {
+            return try JSONDecoder().decode(DurableTransactionState.self, from: data)
+        } catch {
+            BlazeLogger.warn("Unreadable transaction state file \(url.path): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Ends a transaction, its rollback or a restore whose result is on disk.
     internal func clearDurableTransactionArtifacts() {
+        // If the cleanup is interrupted or fails, the next open must not take this for unfinished
+        // and restore the backup over the result and every write after it.
+        do {
+            try writeDurableTransactionState(phase: Self.finishedPhase)
+        } catch {
+            BlazeLogger.warn("Could not mark the transaction as finished before cleaning up: \(error)")
+        }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE"] != nil { return }
+        #endif
         // The state file marks the backup as the version to restore, so it goes first.
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionBackupURL, context: "clearDurableTransactionArtifacts(backup)")
@@ -922,16 +985,15 @@ public final class BlazeDBClient: @unchecked Sendable {
             return
         }
 
-        let state: DurableTransactionState? = {
-            guard fm.fileExists(atPath: stateURL.path) else { return nil }
-            do {
-                let data = try Data(contentsOf: stateURL)
-                return try JSONDecoder().decode(DurableTransactionState.self, from: data)
-            } catch {
-                BlazeLogger.warn("restoreDurableTransactionBackupIfPresent: unreadable state file \(stateURL.path): \(error.localizedDescription)")
-                return nil
+        let state = try durableTransactionState(at: stateURL)
+
+        if state?.phase == finishedPhase {
+            BlazeLogger.info("The last transaction or restore was finished; removing its backup")
+            for (artifact, name) in [(stateURL, "state"), (backupURL, "backup"), (metaBackupURL, "metaBackup")] {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: artifact, context: "restoreDurableTransactionBackupIfPresent(finished \(name))")
             }
-        }()
+            return
+        }
 
         if let state {
             BlazeLogger.warn("Detected interrupted transaction state '\(state.phase)'; restoring pre-transaction backup")
@@ -1085,13 +1147,13 @@ public final class BlazeDBClient: @unchecked Sendable {
         do {
             let prepared = try prepareRecordForInsert(data)
 
-            try performSafeWrite { _ = try collection.insert(prepared.record) }
+            try performSafeWrite {
+                _ = try collection.insert(prepared.record)
+                notifyInsert(id: prepared.id)
+            }
             legacyTransactionLogNoOp("insert", payload: prepared.record.storage)
             
             try runAfterInsertTriggers(for: prepared.record)
-            
-            // Notify change observers (for sync)
-            notifyInsert(id: prepared.id)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry (if enabled)
@@ -1113,10 +1175,12 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Insert a record with a specific UUID (for transaction tests and deterministic inserts)
     public func insert(_ data: BlazeDataRecord, id: UUID) throws {
         let prepared = try prepareRecordForInsert(data, explicitID: id)
-        try performSafeWrite { _ = try collection.insert(prepared.record) }
+        try performSafeWrite {
+            _ = try collection.insert(prepared.record)
+            notifyInsert(id: prepared.id)
+        }
         legacyTransactionLogNoOp("insert", payload: prepared.record.storage)
         try runAfterInsertTriggers(for: prepared.record)
-        notifyInsert(id: prepared.id)
     }
     
     /// Insert multiple records in a single batch (much faster than individual inserts)
@@ -1149,16 +1213,13 @@ public final class BlazeDBClient: @unchecked Sendable {
                 for (index, record) in preparedRecords.enumerated() where index < ids.count {
                     legacyTransactionLogNoOp("insert", payload: record.storage)
                 }
+                notifyBatchChanges(ids.map { DatabaseChange(type: .insert($0), collectionName: name) })
             }
             BlazeLogger.info("Inserted \(ids.count) records in optimized batch")
 
             for (index, record) in preparedRecords.enumerated() where index < ids.count {
                 try runAfterInsertTriggers(for: record)
             }
-            
-            // Notify change observers (for sync) - batch notification
-            let changes = ids.map { DatabaseChange(type: .insert($0), collectionName: name) }
-            notifyBatchChanges(changes)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1263,13 +1324,10 @@ public final class BlazeDBClient: @unchecked Sendable {
                 for id in allowedIDs {
                     legacyTransactionLogNoOp("delete", payload: ["id": .uuid(id)])
                 }
+                notifyBatchChanges(allowedIDs.map { DatabaseChange(type: .delete($0), collectionName: name) })
             }
             
             BlazeLogger.info("Deleted \(deletedCount) records in optimized batch")
-            
-            // Notify change observers (for sync) - batch notification
-            let changes = allowedIDs.map { DatabaseChange(type: .delete($0), collectionName: name) }
-            notifyBatchChanges(changes)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1588,7 +1646,10 @@ public final class BlazeDBClient: @unchecked Sendable {
             // Validate against schema (if defined)
             try validateAgainstSchema(recordToUpdate)
             
-            try performSafeWrite { try collection.update(id: id, with: recordToUpdate) }
+            try performSafeWrite {
+                try collection.update(id: id, with: recordToUpdate)
+                notifyUpdate(id: id)
+            }
             legacyTransactionLogNoOp("update", payload: recordToUpdate.storage)
             
             // Execute AFTER UPDATE triggers
@@ -1597,9 +1658,6 @@ public final class BlazeDBClient: @unchecked Sendable {
             // For afterUpdate, record is the old record, modifiedRecord is the new record
             var newRecord: BlazeDataRecord? = recordToUpdate
             try executeEnhancedTriggers(for: .afterUpdate, record: existingRecord, modifiedRecord: &newRecord, collection: collection, collectionName: name)
-            
-            // Notify change observers (for sync)
-            notifyUpdate(id: id)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry (if enabled)
@@ -1684,6 +1742,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             try performSafeWrite { 
                 // Pass the record to avoid re-fetching in _deleteNoSync
                 try collection.delete(id: id, record: existingRecord)
+                notifyDelete(id: id)
             }
             legacyTransactionLogNoOp("delete", payload: ["id": .string(id.uuidString)])
             
@@ -1691,9 +1750,6 @@ public final class BlazeDBClient: @unchecked Sendable {
             try triggerManager.executeTriggers(for: .afterDelete, record: existingRecord, modifiedRecord: &modifiedRecord)
             // Execute enhanced triggers
             try executeEnhancedTriggers(for: .afterDelete, record: existingRecord, modifiedRecord: &modifiedRecord, collection: collection, collectionName: name)
-            
-            // Notify change observers (for sync)
-            notifyDelete(id: id)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -2012,6 +2068,9 @@ public final class BlazeDBClient: @unchecked Sendable {
             #if !BLAZEDB_LINUX_CORE
             collection.invalidateQueryCacheSync()
             #endif
+            // After the invalidation, so an observer cannot get a cached result from before the write.
+            // A trigger of a nested write can have begun a transaction, whose changes must wait.
+            if transactionIndexMapSnapshot == nil { publishPendingChanges() }
         } catch {
             BlazeLogger.error("Rolling back write due to error: \(error)")
             collection.queue.sync(flags: .barrier) {
@@ -2118,7 +2177,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         // A rollback that could not finish leaves its durable backup behind. Starting a new
         // transaction would overwrite that backup with the half-restored file, so fail closed:
         // reopening the database restores the pre-transaction state from the backup.
-        if FileManager.default.fileExists(atPath: transactionStateURL.path) {
+        // What a finished one left behind is not needed any more.
+        if FileManager.default.fileExists(atPath: transactionStateURL.path),
+           try Self.durableTransactionState(at: transactionStateURL)?.phase != Self.finishedPhase {
             throw BlazeDBError.transactionFailed(
                 "A previous transaction rollback did not complete; reopen the database to restore its pre-transaction backup"
             )
@@ -2162,6 +2223,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///
     /// All operations performed since `beginTransaction()` are permanently written to disk.
     /// If any operation failed, the entire transaction can still be rolled back.
+    /// Observers are told of the transaction's changes only after it was committed.
     ///
     /// - Throws: BlazeDBError.transactionFailed if no transaction is active or commit fails
     ///
@@ -2193,9 +2255,12 @@ public final class BlazeDBClient: @unchecked Sendable {
             throw BlazeDBError.transactionFailed("Commit failed before transaction could be finalized", underlyingError: error)
         }
 
+        // Observers hear of the changes only after this: until then, the next open after a crash would undo the commit.
+        clearDurableTransactionArtifacts()
+        publishPendingChanges()
+
         // Discard snapshot — changes are now permanent
         clearInMemoryTransactionState()
-        clearDurableTransactionArtifacts()
 
         metrics.incrementTransactionsCommitted()
         BlazeLogger.info("Transaction committed successfully")
@@ -2204,7 +2269,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Rolls back the current transaction, discarding all changes.
     ///
     /// Restores the database to the state it was in when `beginTransaction()` was called.
-    /// All operations performed during the transaction are undone.
+    /// All operations performed during the transaction are undone, and observers are not told of them.
     ///
     /// - Throws: BlazeDBError.transactionFailed if no transaction is active or rollback fails
     ///
@@ -2327,6 +2392,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         transactionRangeIndexFieldsSnapshot = []
         transactionFreePagesSnapshot = []
         transactionNextPageIndexSnapshot = 0
+        pendingChanges = []
     }
 
     // MARK: - Migration

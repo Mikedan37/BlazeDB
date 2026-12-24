@@ -140,7 +140,7 @@ public struct DatabaseRecoveryReport: Sendable {
     public let recordsWithOlderVersions: [UUID]
     /// Index definitions carried over from the damaged catalog. Create any others again.
     public let restoredIndexes: [String]
-    /// True when the write-ahead log was damaged, so writes that were only there are missing.
+    /// True when the copied write-ahead log was damaged or could not be read, so writes that were only there are missing.
     public let skippedWriteAheadLog: Bool
 }
 
@@ -180,12 +180,15 @@ extension BlazeDBClient {
 
         do {
             // The catalog is written last, so an interrupted recovery leaves a copy that will not open.
+            let swapLock = try FileSwapLock(for: source, operation: "recover database")
+            defer { swapLock.release() }
             try PageStore.withExclusiveAccess(to: source) {
                 try fm.copyItem(at: source, to: destination)
                 for ext in ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
                     try fm.copyItem(at: file(source, ext), to: file(destination, ext))
                 }
             }
+            swapLock.release()
             return try rebuildCatalog(
                 of: destination,
                 metaURL: file(destination, "meta"),
@@ -330,11 +333,62 @@ extension BlazeDBClient {
 extension PageStore {
     /// Runs `body` while holding the database's file lock, without changing any file.
     static func withExclusiveAccess(to fileURL: URL, _ body: () throws -> Void) throws {
-        let handle = try FileHandle(forReadingFrom: fileURL)
+        try withExclusiveAccess(using: FileHandle(forReadingFrom: fileURL), fileURL, operation: "recover database", body)
+    }
+
+    /// The same, for a file that may be missing.
+    static func withExclusiveAccess(toExisting fileURL: URL, operation: String, _ body: () throws -> Void) throws {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return try body() }
+        try withExclusiveAccess(using: FileHandle(forUpdating: fileURL), fileURL, operation: operation, body)
+    }
+
+    private static func withExclusiveAccess(using handle: FileHandle, _ fileURL: URL, operation: String, _ body: () throws -> Void) throws {
         defer { handle.compatClose() }
         guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            throw BlazeDBError.concurrentProcessAccessNotSupported(operation: "recover database", path: fileURL)
+            throw BlazeDBError.concurrentProcessAccessNotSupported(operation: operation, path: fileURL)
         }
         try body()
     }
+}
+
+/// Held while a database's files are opened, restored or replaced.
+///
+/// The lock of an open database belongs to its data file, so it is gone the moment that file is
+/// replaced by another one. The `.salt` file is written once and stays, so this locks that one, only
+/// for that moment. A database from before there was one shares the lock of its folder.
+final class FileSwapLock {
+    nonisolated(unsafe) static var timeout: TimeInterval = 5
+    private var descriptor: Int32
+
+    convenience init(for fileURL: URL, operation: String) throws {
+        let saltURL = fileURL.deletingPathExtension().appendingPathExtension("salt")
+        let hasSalt = FileManager.default.fileExists(atPath: saltURL.path)
+        try self.init(locking: hasSalt ? saltURL : fileURL.deletingLastPathComponent(), for: fileURL, operation: operation)
+    }
+
+    init(locking target: URL, for fileURL: URL, operation: String) throws {
+        descriptor = open(target.path, O_RDONLY | O_CLOEXEC)
+        // No folder: opening the database reports that. File systems without flock work as before.
+        guard descriptor >= 0 else { return }
+        let deadline = Date().addingTimeInterval(Self.timeout)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                BlazeLogger.warn("Cannot lock \(target.path): \(String(cString: strerror(errno)))")
+                return
+            }
+            guard Date() < deadline else {
+                release()
+                throw BlazeDBError.concurrentProcessAccessNotSupported(operation: operation, path: fileURL)
+            }
+            usleep(2_000)
+        }
+    }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        close(descriptor)
+        descriptor = -1
+    }
+
+    deinit { release() }
 }
