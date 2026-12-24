@@ -124,7 +124,7 @@ if (db == NULL) {
 | The salt file of an existing database is empty, or the write-ahead log is damaged in the middle | `CORRUPT` |
 | The write-ahead log holds records that this database's key cannot decrypt, for example because it belongs to another database. A log written by v2.8.2 or earlier is not checked for this | `CORRUPT` |
 | The format version of the database is not supported or cannot be read | `UNSUPPORTED_VERSION` |
-| A file could not be opened, the catalog, the salt or records that open needs could not be read, or a file other than the data file could not be written, for example because of its permissions | `IO_ERROR` |
+| A file could not be opened, the catalog, the salt, the write-ahead log or records that open needs could not be read, or a file other than the data file could not be written, for example because of its permissions | `IO_ERROR` |
 | The database is already open, in this process or another | `IO_ERROR` |
 | `NULL` or empty argument, or a password that fails the strength policy | `INVALID_ARGUMENT` |
 | The parent directory does not exist, or the path contains `..` (see below) | `INVALID_ARGUMENT` |
