@@ -53,7 +53,32 @@ CI compiles and runs exactly this code. To try it yourself, paste it into the `m
 - **Transactions.** Group changes and commit or roll back all of them ([guide](Docs/DEVELOPER_GUIDE.md#transactions)).
 - **A command-line tool.** `blazedb` opens the same files once your app is closed, so you can look at your data and edit it ([CLI](Docs/Tools/BLAZESHELL_DOCUMENTATION.md)).
 
-**In use:** [Seeker for iPhone](https://www.seekerscore.com/iphone) (TestFlight beta, by the author of BlazeDB) keeps résumés and saved jobs on the device with BlazeDB.
+## Where it is used
+
+| Project | What it keeps in BlazeDB | Runs on |
+|---------|--------------------------|---------|
+| [Seeker for iPhone](https://www.seekerscore.com/iphone) (TestFlight beta) | Résumés, the profile and saved jobs | iPhone |
+| [Blaze](https://github.com/Mikedan37/blaze-releases), a coding agent for the terminal | The agent's memory | Mac |
+| [Blaze Radar](https://github.com/Mikedan37/blaze-radar), a shared board for AI coding agents | The board of each repository. One background service owns the file | Mac |
+| [daemon-inspector](https://github.com/Mikedan37/daemon-inspector), which watches background programs | Snapshots over time | Mac |
+| A job runner written in Go, through the [C interface](Docs/Architecture/C_ABI_BYTE_KV.md) ([small public example](Examples/Go/README.md)) | Queued jobs, results and history. After a restart it continues with the jobs that were still queued | Linux server or Raspberry Pi, Mac |
+
+These are all by the author of BlazeDB. More about them: [Real-world usage](Docs/Adoption/REAL_WORLD_USAGE.md). Do you use BlazeDB too? [Open an issue](https://github.com/Mikedan37/BlazeDB/issues/new/choose) and we will add you.
+
+## What you can rely on
+
+- **Committed data survives a crash.** Tests stop the process in the middle of writing, open the database again and check that every committed record is there ([details and limits](Docs/Status/DURABILITY_MODE_SUPPORT.md)).
+- **Your files keep opening.** Tests open database files that earlier versions wrote.
+- **Your code keeps compiling.** The stable part of the API does not change in breaking ways within 2.x ([which part that is](Docs/API_STABILITY.md)).
+- **No surprises about limits.** What BlazeDB cannot do is written down, see [Is it a fit?](#is-it-a-fit)
+
+**How it is tested**
+
+| When | What |
+|------|------|
+| Every change | More than 600 tests on macOS and Linux. Builds for iOS, watchOS, tvOS and Android, and a short open, save and query test in the iOS Simulator and an Android emulator |
+| Every night | About 1,000 more tests, and a run that looks for threading bugs |
+| Every week | Crash, stress and large-data tests |
 
 <a id="try-blazedb-from-this-repo"></a>
 <a id="add-blazedb-to-your-app"></a>
@@ -63,7 +88,7 @@ CI compiles and runs exactly this code. To try it yourself, paste it into the `m
 | | Minimum |
 |---|---|
 | Swift | 6.1 (Xcode 16.3) |
-| iOS, tvOS | 15 |
+| iOS, iPadOS, tvOS | 15, the oldest that the current Xcode can build for |
 | macOS | 15 (12 from the next release) |
 | watchOS | 8 |
 | visionOS | 1, without the SwiftUI part for now |

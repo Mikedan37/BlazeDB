@@ -36,6 +36,16 @@ These are **automated** shapes derived from production debugging, not a copy of 
 
 ---
 
+## Developer tools on the Mac
+
+| Project | Tier | What it uses BlazeDB for |
+|---------|------|--------------------------|
+| [Blaze](https://github.com/Mikedan37/blaze-releases) | Public product claim (the source is private) | The memory of a coding agent for the terminal. A per-user background service owns the file |
+| [Blaze Radar](https://github.com/Mikedan37/blaze-radar) | Public source | `radar.blazedb`, one per repository: the board that parallel coding agents share. One host process owns the file, the agents talk to that process ([BlazeDBAwarenessStore.swift](https://github.com/Mikedan37/blaze-radar/blob/main/Sources/RadarCore/BlazeDBAwarenessStore.swift)) |
+| [daemon-inspector](https://github.com/Mikedan37/daemon-inspector) | Public source | Snapshots of the background programs on a Mac over time, in `~/.daemon-inspector/` |
+
+---
+
 ## Go worker + job queue (C ABI)
 
 | | |
@@ -43,7 +53,7 @@ These are **automated** shapes derived from production debugging, not a copy of 
 | **Tier** | Maintainer-operated + CI-verified **minimal** cgo sample in-tree |
 | **Pattern** | A **Go** process persists queue/job state through **`BlazeDBC`** (`blazedb.h` byte-KV: `job:*` keys, opaque JSON or bytes). Same contract as the C hello sample (`job:42` / `queued`). |
 | **In this repo** | [Examples/C/hello_blazedb.c](../../Examples/C/hello_blazedb.c) (C), [Examples/Go/hello_blazedb.go](../../Examples/Go/hello_blazedb.go) (cgo smoke) |
-| **Outside this repo** | Full worker / queue program the maintainer runs in production is **not** vendored here yet; [ROADMAP.md](../../ROADMAP.md) tracks checked-in Go sources + CI gate ([#264](https://github.com/Mikedan37/BlazeDB/issues/264)) |
+| **Outside this repo** | A self-hosted job runner by the maintainer (private source): it takes jobs over HTTP, runs them in Docker or as local processes, and keeps jobs, results and idempotency keys in BlazeDB. After a restart it queues the waiting jobs again and marks interrupted ones as failed. Built for macOS and arm64 Linux. The program is **not** vendored here yet; [ROADMAP.md](../../ROADMAP.md) tracks checked-in Go sources + CI gate ([#264](https://github.com/Mikedan37/BlazeDB/issues/264)) |
 | **Limits** | One **owner** process per database file; other processes should talk to that owner (queue/RPC), not open the file for write themselves. Same rule for Go worker vs `blazedb` CLI on the same path. |
 
 Build: [Examples/Go/README.md](../../Examples/Go/README.md) · ABI rules: [C_ABI_BYTE_KV.md](../Architecture/C_ABI_BYTE_KV.md).
