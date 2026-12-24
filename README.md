@@ -61,7 +61,7 @@ CI compiles and runs exactly this code. To try it yourself, paste it into the `m
 | [Blaze](https://github.com/Mikedan37/blaze-releases), a coding agent for the terminal | The agent's memory | Mac |
 | [Blaze Radar](https://github.com/Mikedan37/blaze-radar), a shared board for AI coding agents | The board of each repository. One background service owns the file | Mac |
 | [daemon-inspector](https://github.com/Mikedan37/daemon-inspector), which watches background programs | Snapshots over time | Mac |
-| A worker queue written in Go, through the [C interface](Docs/Architecture/C_ABI_BYTE_KV.md) ([small public example](Examples/Go/README.md)) | Jobs and their state | Backend service |
+| A job runner written in Go, through the [C interface](Docs/Architecture/C_ABI_BYTE_KV.md) ([small public example](Examples/Go/README.md)) | Queued jobs, results and history. After a restart it continues with the jobs that were still queued | Linux server or Raspberry Pi, Mac |
 
 These are all by the author of BlazeDB. More about them: [Real-world usage](Docs/Adoption/REAL_WORLD_USAGE.md). Do you use BlazeDB too? [Open an issue](https://github.com/Mikedan37/BlazeDB/issues/new/choose) and we will add you.
 
