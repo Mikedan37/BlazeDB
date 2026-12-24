@@ -509,6 +509,7 @@ final class TransactionChangeNotificationTests: XCTestCase {
     }
 
     func testLiveQueryRefreshedDuringATransactionDropsTheRowsAfterTheRollback() throws {
+        try assertDelivered([])
         let (live, results) = startLiveQuery(on: db)
         defer { live.stop() }
         try db.beginTransaction()
@@ -524,6 +525,7 @@ final class TransactionChangeNotificationTests: XCTestCase {
     }
 
     func testLiveQueryRefreshedDuringATransactionDropsTheRowsAfterARollbackToASavepoint() throws {
+        try assertDelivered([])
         let (live, results) = startLiveQuery(on: db)
         defer { live.stop() }
         try db.beginTransaction()
