@@ -70,6 +70,15 @@ final class UnreadableWALTests: XCTestCase {
         }
     }
 
+    /// The search for page records after the damage must stop at the end of the file too.
+    func testDamagedLastCommitWithStrayBytesIsStillDropped() throws {
+        var log = try makeLog()
+        log[2 * stride + 16] ^= 0xFF
+        for stray in 1...3 {
+            try assertOpenApplies(log + Data(repeating: 0, count: stray), pages: 2, "\(stray) stray bytes")
+        }
+    }
+
     // MARK: - Through the client
 
     func testWritesAreBackOnceTheLogCanBeReadAgain() throws {
@@ -85,7 +94,7 @@ final class UnreadableWALTests: XCTestCase {
 
     // MARK: - Closing
 
-    /// The log may stay unreadable, so the data file gets what is still in memory.
+    /// The log may stay unreadable. A checkpoint that fails keeps the pages in memory, and close saves them.
     func testCloseSavesPagesFromMemoryAndKeepsAnUnreadableLog() throws {
         let key = SymmetricKey(size: .bits256)
         let store = try PageStore(fileURL: url, key: key)
@@ -96,6 +105,8 @@ final class UnreadableWALTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url).count, 0, "the page must be in memory and in the log only")
 
         WriteAheadLog._setReadFailureForTests { _ in (result: -1, errno: EIO) }
+        XCTAssertThrowsError(try store.checkpoint())
+        XCTAssertEqual(try Data(contentsOf: walURL), log, "the failed checkpoint changed the log")
         store.close()
         WriteAheadLog._setReadFailureForTests(nil)
         XCTAssertEqual(try Data(contentsOf: walURL), log)
