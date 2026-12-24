@@ -525,8 +525,9 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionNextPageIndexSnapshot: Int = 0
     /// Changes no observer was told of yet, in write order. Guarded by `writeLock`.
     var pendingChanges: [DatabaseChange] = []
-    /// Whether `savepoint()` ran since the last `endAllSavepoints()`. Guarded by `writeLock`.
-    var savepointsNeedCleanup: Bool = false
+    /// How often `savepoint()` ran since the last `endAllSavepoints()`. The next savepoint's files get the next number.
+    /// Guarded by `writeLock`.
+    var savepointCount: Int = 0
     
     // BLOCKER #2 FIX: Vacuum state management (internal for extensions)
     internal var isVacuuming: Bool = false

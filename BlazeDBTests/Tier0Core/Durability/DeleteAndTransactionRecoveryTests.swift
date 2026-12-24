@@ -155,7 +155,10 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
         try db.beginTransaction()
         try db.savepoint("s")
         _ = try db.insert(record(2))
-        let savepoint = db.transactionBackupURL.appendingPathExtension("s.meta")
+        let prefix = db.transactionBackupURL.lastPathComponent + "."
+        let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        let catalog = try XCTUnwrap(files.first { $0.hasPrefix(prefix) && $0.hasSuffix(".meta") })
+        let savepoint = tempDir.appendingPathComponent(catalog)
         try FileManager.default.removeItem(at: savepoint)
         try FileManager.default.createDirectory(at: savepoint, withIntermediateDirectories: true)
         try Data("x".utf8).write(to: savepoint.appendingPathComponent("x"))
