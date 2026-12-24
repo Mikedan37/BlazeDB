@@ -21,7 +21,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - **Typed reads return only rows of their own type.** `fetchAll(T.self)`, `fetch(T.self, id:)` and `query(T.self)` used to return rows of any other type whose fields happened to match, and saving such a value replaced the original row. Every row stores the name of its Swift type, so **if you renamed a `BlazeStorable` type, list the old name**: `static let previousTypeNames = ["OldName"]`. Without it those rows stay stored but are not returned, and a warning is logged. Rows without a stored type are read as before.
 - Graph queries without date binning return X as the grouped value (`Int`, `Double`, `Bool`, `Date`, `UUID` or `String`), sorted by its own type. X used to be text, so a number, bool, date or UUID X no longer casts to `String`.
 
-- **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, up to 100 of the latest changes can be missing there; open it once with this version first.
+- **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, about 100 of the latest changes can be missing there; open it once with this version first.
 - The write-ahead log is emptied every 100 changes, or when it passes 400 KB.
 
 ### Added
