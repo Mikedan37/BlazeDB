@@ -26,10 +26,14 @@ public struct Savepoint {
 public struct TransactionState {
     let pendingOperations: [String: Any]
     let checkpoint: Int
+    /// The transaction's changes up to the savepoint. A copy, not a count: with an older savepoint rolled back
+    /// first, the changes to bring back are no longer in the client's list.
+    let pendingChanges: [DatabaseChange]
     
-    init(pendingOperations: [String: Any] = [:], checkpoint: Int = 0) {
+    init(pendingOperations: [String: Any] = [:], checkpoint: Int = 0, pendingChanges: [DatabaseChange] = []) {
         self.pendingOperations = pendingOperations
         self.checkpoint = checkpoint
+        self.pendingChanges = pendingChanges
     }
 }
 
@@ -111,6 +115,10 @@ extension BlazeDBClient {
     
     /// Create a savepoint in current transaction
     public func savepoint(_ name: String) throws {
+        // The copied files and the copied changes must be from the same moment.
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
         // Check if transaction is active (file-based check)
         let backupURL = transactionBackupURL
         guard FileManager.default.fileExists(atPath: backupURL.path) else {
@@ -174,7 +182,8 @@ extension BlazeDBClient {
         
         let state = TransactionState(
             pendingOperations: [:],
-            checkpoint: 0
+            checkpoint: 0,
+            pendingChanges: pendingChanges
         )
         
         _ = savepointManager.createSavepoint(name: name, state: state)
@@ -183,12 +192,15 @@ extension BlazeDBClient {
     
     /// Rollback to savepoint
     public func rollbackToSavepoint(_ name: String) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
         let backupURL = transactionBackupURL
         guard FileManager.default.fileExists(atPath: backupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot rollback to savepoint: not in a transaction")
         }
         
-        guard savepointManager.getSavepoint(name: name) != nil else {
+        guard let savepoint = savepointManager.getSavepoint(name: name) else {
             throw BlazeDBError.transactionFailed("Savepoint '\(name)' not found")
         }
         
@@ -261,6 +273,7 @@ extension BlazeDBClient {
         // The old collection will be deallocated here, closing its PageStore file handle
         try reloadFromDisk()
         reloaded = true
+        pendingChanges = savepoint.state.pendingChanges
         
         // Small additional delay to ensure old collection is fully deallocated
         // NOTE: Thread.sleep is intentional for file system synchronization in synchronous context.

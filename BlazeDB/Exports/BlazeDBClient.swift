@@ -520,6 +520,8 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionRangeIndexFieldsSnapshot: [String] = []
     var transactionFreePagesSnapshot: [Int] = []
     var transactionNextPageIndexSnapshot: Int = 0
+    /// Changes no observer was told of yet, in write order. Guarded by `writeLock`.
+    var pendingChanges: [DatabaseChange] = []
     
     // BLOCKER #2 FIX: Vacuum state management (internal for extensions)
     internal var isVacuuming: Bool = false
@@ -1142,13 +1144,13 @@ public final class BlazeDBClient: @unchecked Sendable {
         do {
             let prepared = try prepareRecordForInsert(data)
 
-            try performSafeWrite { _ = try collection.insert(prepared.record) }
+            try performSafeWrite {
+                _ = try collection.insert(prepared.record)
+                notifyInsert(id: prepared.id)
+            }
             legacyTransactionLogNoOp("insert", payload: prepared.record.storage)
             
             try runAfterInsertTriggers(for: prepared.record)
-            
-            // Notify change observers (for sync)
-            notifyInsert(id: prepared.id)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry (if enabled)
@@ -1170,10 +1172,12 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Insert a record with a specific UUID (for transaction tests and deterministic inserts)
     public func insert(_ data: BlazeDataRecord, id: UUID) throws {
         let prepared = try prepareRecordForInsert(data, explicitID: id)
-        try performSafeWrite { _ = try collection.insert(prepared.record) }
+        try performSafeWrite {
+            _ = try collection.insert(prepared.record)
+            notifyInsert(id: prepared.id)
+        }
         legacyTransactionLogNoOp("insert", payload: prepared.record.storage)
         try runAfterInsertTriggers(for: prepared.record)
-        notifyInsert(id: prepared.id)
     }
     
     /// Insert multiple records in a single batch (much faster than individual inserts)
@@ -1206,16 +1210,13 @@ public final class BlazeDBClient: @unchecked Sendable {
                 for (index, record) in preparedRecords.enumerated() where index < ids.count {
                     legacyTransactionLogNoOp("insert", payload: record.storage)
                 }
+                notifyBatchChanges(ids.map { DatabaseChange(type: .insert($0), collectionName: name) })
             }
             BlazeLogger.info("Inserted \(ids.count) records in optimized batch")
 
             for (index, record) in preparedRecords.enumerated() where index < ids.count {
                 try runAfterInsertTriggers(for: record)
             }
-            
-            // Notify change observers (for sync) - batch notification
-            let changes = ids.map { DatabaseChange(type: .insert($0), collectionName: name) }
-            notifyBatchChanges(changes)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1320,13 +1321,10 @@ public final class BlazeDBClient: @unchecked Sendable {
                 for id in allowedIDs {
                     legacyTransactionLogNoOp("delete", payload: ["id": .uuid(id)])
                 }
+                notifyBatchChanges(allowedIDs.map { DatabaseChange(type: .delete($0), collectionName: name) })
             }
             
             BlazeLogger.info("Deleted \(deletedCount) records in optimized batch")
-            
-            // Notify change observers (for sync) - batch notification
-            let changes = allowedIDs.map { DatabaseChange(type: .delete($0), collectionName: name) }
-            notifyBatchChanges(changes)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1645,7 +1643,10 @@ public final class BlazeDBClient: @unchecked Sendable {
             // Validate against schema (if defined)
             try validateAgainstSchema(recordToUpdate)
             
-            try performSafeWrite { try collection.update(id: id, with: recordToUpdate) }
+            try performSafeWrite {
+                try collection.update(id: id, with: recordToUpdate)
+                notifyUpdate(id: id)
+            }
             legacyTransactionLogNoOp("update", payload: recordToUpdate.storage)
             
             // Execute AFTER UPDATE triggers
@@ -1654,9 +1655,6 @@ public final class BlazeDBClient: @unchecked Sendable {
             // For afterUpdate, record is the old record, modifiedRecord is the new record
             var newRecord: BlazeDataRecord? = recordToUpdate
             try executeEnhancedTriggers(for: .afterUpdate, record: existingRecord, modifiedRecord: &newRecord, collection: collection, collectionName: name)
-            
-            // Notify change observers (for sync)
-            notifyUpdate(id: id)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry (if enabled)
@@ -1741,6 +1739,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             try performSafeWrite { 
                 // Pass the record to avoid re-fetching in _deleteNoSync
                 try collection.delete(id: id, record: existingRecord)
+                notifyDelete(id: id)
             }
             legacyTransactionLogNoOp("delete", payload: ["id": .string(id.uuidString)])
             
@@ -1748,9 +1747,6 @@ public final class BlazeDBClient: @unchecked Sendable {
             try triggerManager.executeTriggers(for: .afterDelete, record: existingRecord, modifiedRecord: &modifiedRecord)
             // Execute enhanced triggers
             try executeEnhancedTriggers(for: .afterDelete, record: existingRecord, modifiedRecord: &modifiedRecord, collection: collection, collectionName: name)
-            
-            // Notify change observers (for sync)
-            notifyDelete(id: id)
             
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -2069,6 +2065,9 @@ public final class BlazeDBClient: @unchecked Sendable {
             #if !BLAZEDB_LINUX_CORE
             collection.invalidateQueryCacheSync()
             #endif
+            // After the invalidation, so an observer cannot get a cached result from before the write.
+            // A trigger of a nested write can have begun a transaction, whose changes must wait.
+            if transactionIndexMapSnapshot == nil { publishPendingChanges() }
         } catch {
             BlazeLogger.error("Rolling back write due to error: \(error)")
             collection.queue.sync(flags: .barrier) {
@@ -2221,6 +2220,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///
     /// All operations performed since `beginTransaction()` are permanently written to disk.
     /// If any operation failed, the entire transaction can still be rolled back.
+    /// Observers are told of the transaction's changes only after it was committed.
     ///
     /// - Throws: BlazeDBError.transactionFailed if no transaction is active or commit fails
     ///
@@ -2253,6 +2253,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
 
         // Discard snapshot — changes are now permanent
+        publishPendingChanges()
         clearInMemoryTransactionState()
         clearDurableTransactionArtifacts()
 
@@ -2263,7 +2264,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Rolls back the current transaction, discarding all changes.
     ///
     /// Restores the database to the state it was in when `beginTransaction()` was called.
-    /// All operations performed during the transaction are undone.
+    /// All operations performed during the transaction are undone, and observers are not told of them.
     ///
     /// - Throws: BlazeDBError.transactionFailed if no transaction is active or rollback fails
     ///
@@ -2386,6 +2387,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         transactionRangeIndexFieldsSnapshot = []
         transactionFreePagesSnapshot = []
         transactionNextPageIndexSnapshot = 0
+        pendingChanges = []
     }
 
     // MARK: - Migration
