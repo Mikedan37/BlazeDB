@@ -149,18 +149,8 @@ extension BlazeDBClient {
         }
         
         // Decode vector from Data
-        let count = vectorData.count / MemoryLayout<Float>.size
-        guard count > 0 else { return nil }
-        
-        var vector: [Float] = []
-        vector.reserveCapacity(count)
-        
-        vectorData.withUnsafeBytes { bytes in
-            let floats = bytes.bindMemory(to: Float.self)
-            for i in 0..<count {
-                vector.append(floats[i])
-            }
-        }
+        let vector = vectorData.floats()
+        guard !vector.isEmpty else { return nil }
         
         BlazeLogger.debug("Loaded style embedding (\(vector.count) dimensions)")
         return vector

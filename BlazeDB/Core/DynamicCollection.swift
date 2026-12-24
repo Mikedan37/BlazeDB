@@ -1143,11 +1143,6 @@ public final class DynamicCollection {
 
                 countChange()
                 
-                // Clear fetchAll cache after write
-                #if !BLAZEDB_LINUX_CORE
-                clearFetchAllCache()
-                #endif
-                
                 // NEW: Update search index if enabled
                 #if !BLAZEDB_LINUX_CORE
                 let record = BlazeDataRecord(document)
@@ -1709,11 +1704,6 @@ public final class DynamicCollection {
                 // Invalidate cache (record was deleted)
                 recordCache.remove(id: id)
                 
-                // Clear fetchAll cache to ensure consistency
-                #if !BLAZEDB_LINUX_CORE
-                clearFetchAllCache()
-                #endif
-                
                 countChange()
                 // Only save the catalog periodically: the delete itself is durable in the WAL.
                 cachedDeletedPages = layout.deletedPages
@@ -1931,7 +1921,7 @@ public final class DynamicCollection {
                 }
 
                 store.close(keepingWAL: flushError != nil)
-                RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
+                releaseCaches()
                 password = nil
                 closed = true
                 if let flushError { throw flushError }
@@ -1950,13 +1940,25 @@ public final class DynamicCollection {
         // Synchronous vacuum closes the store while it already owns this queue. Release the
         // entry we own and mark closed, so no later deinit can evict a replacement's entry.
         internal func releaseAfterDirectStoreClose() {
-            RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
+            releaseCaches()
             closed = true
+        }
+
+        /// The caches live outside this object, and would keep its records in memory after it is gone.
+        private func releaseCaches() {
+            RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
+            #if !BLAZEDB_LINUX_CORE
+            clearFetchAllCache()
+            #endif
         }
         
         private func countChange() {
             unsavedChanges += 1
             changesInLog += 1
+            // Here, so that no kind of write can forget it.
+            #if !BLAZEDB_LINUX_CORE
+            clearFetchAllCache()
+            #endif
         }
 
         /// Saves the catalog and empties the WAL after every `metadataFlushThreshold` changes. That
@@ -2040,13 +2042,15 @@ public final class DynamicCollection {
         
         /// Dumps the raw CBOR data for each page index in the collection.
         public func rawDump() throws -> [Int: Data] {
-            var result: [Int: Data] = [:]
-            for (_, pageIndices) in indexMap {
-                guard let firstPageIndex = pageIndices.first else { continue }
-                let data = try store.readPageWithOverflow(index: firstPageIndex)
-                result[firstPageIndex] = data
+            try queue.sync {
+                try requireOpen()
+                var result: [Int: Data] = [:]
+                for (_, pageIndices) in indexMap {
+                    guard let firstPageIndex = pageIndices.first else { continue }
+                    result[firstPageIndex] = try store.readPageWithOverflow(index: firstPageIndex)
+                }
+                return result
             }
-            return result
         }
         
         /// Soft-deletes a record by marking it as deleted.

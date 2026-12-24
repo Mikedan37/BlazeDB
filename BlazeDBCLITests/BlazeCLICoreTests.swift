@@ -695,8 +695,10 @@ final class BlazedbRLSCLITests: XCTestCase {
         return fallback
     }
 
-    private func runCLI(_ args: [String], env: [String: String] = [:]) throws -> CLIResult {
+    private func runCLI(_ args: [String], env: [String: String] = [:], typing lines: [String] = []) throws -> CLIResult {
         let process = Process()
+        let input = Pipe()
+        if !lines.isEmpty { process.standardInput = input }
         process.executableURL = try blazedbExecutableURL()
         process.arguments = args
         process.currentDirectoryURL = projectRootURL()
@@ -712,12 +714,47 @@ final class BlazedbRLSCLITests: XCTestCase {
         process.standardOutput = out
         process.standardError = err
         try process.run()
+        if !lines.isEmpty {
+            input.fileHandleForWriting.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+            try input.fileHandleForWriting.close()
+        }
         process.waitUntilExit()
 
         let outputData = out.fileHandleForReading.readDataToEndOfFile()
             + err.fileHandleForReading.readDataToEndOfFile()
         let output = String(data: outputData, encoding: .utf8) ?? ""
         return CLIResult(status: process.terminationStatus, output: output)
+    }
+
+    /// The shell remembers databases in the home folder. A test must not add its own there.
+    private func shellEnvironment(home: URL, password: String) -> [String: String] {
+        ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "BLAZEDB_PASSWORD": password]
+    }
+
+    func testAFailedCommandDoesNotEndTheShell() throws {
+        let (dbURL, password) = try makeDatabase()
+        let insert = #"insert {"id":"\#(UUID().uuidString)","n":1}"#
+        let result = try runCLI(
+            [dbURL.path],
+            env: shellEnvironment(home: dbURL.deletingLastPathComponent(), password: password),
+            typing: [insert, insert, "status", "exit"]
+        )
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertTrue(result.output.contains("❌ Record already exists"), result.output)
+        XCTAssertTrue(result.output.contains("records: 2"), "the command after it must still run: \(result.output)")
+    }
+
+    func testManagerMountsAndReportsAnUnknownName() throws {
+        let (dbURL, password) = try makeDatabase()
+        let result = try runCLI(
+            ["--manager"],
+            env: shellEnvironment(home: dbURL.deletingLastPathComponent(), password: password),
+            typing: ["use missing", "mount one \(dbURL.path) \(password)", "use one", "current", "exit"]
+        )
+        XCTAssertFalse(result.output.contains("Using missing"), result.output)
+        XCTAssertTrue(result.output.contains("❌ Database not found"), result.output)
+        XCTAssertTrue(result.output.contains("Mounted one"), result.output)
+        XCTAssertTrue(result.output.contains("Currently using: one"), result.output)
     }
 
     func testRLSStatusDisabled() throws {

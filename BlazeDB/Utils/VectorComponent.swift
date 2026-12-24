@@ -21,3 +21,13 @@ enum VectorComponent {
     /// What reading `value` back from disk gives.
     static func stored(_ value: Double) -> Double { decode(encode(value)) }
 }
+
+extension Data {
+    /// The floats stored in this data. It can be a slice of a page, so they need not be aligned.
+    func floats() -> [Float] {
+        let size = MemoryLayout<Float>.size
+        return withUnsafeBytes { bytes in
+            (0..<count / size).map { bytes.loadUnaligned(fromByteOffset: $0 * size, as: Float.self) }
+        }
+    }
+}

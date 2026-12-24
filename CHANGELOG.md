@@ -20,6 +20,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - With MVCC enabled (experimental), `update(id:with:)` now replaces the record, as it always has with MVCC off: fields not in the new record are dropped, and `updatedAt` is set. It used to merge the new fields into the old record. If you do not send them, `createdAt`, `project` and `isDeleted` are now dropped too, the same as with MVCC off. For a partial update use `updateFields(id:fields:)`: if you enabled MVCC and pass partial records to `update` or `upsert`, switch to it.
 - `updateMany(ids:set:)` now skips ids that `fetch` hides (soft-deleted records and records the RLS select policy hides) and leaves them out of the returned count. It used to update them, and with MVCC off a soft-deleted record came back undeleted.
 - **Typed reads return only rows of their own type.** `fetchAll(T.self)`, `fetch(T.self, id:)` and `query(T.self)` used to return rows of any other type whose fields happened to match, and saving such a value replaced the original row. Every row stores the name of its Swift type, so **if you renamed a `BlazeStorable` type, list the old name**: `static let previousTypeNames = ["OldName"]`. Without it those rows stay stored but are not returned, and a warning is logged. Rows without a stored type are read as before.
+- Records that are equal in every `orderBy` field are ordered by id. Their order used to follow the order in memory, which changes between launches, so a page could show a record twice or leave one out ([#352](https://github.com/Mikedan37/BlazeDB/issues/352)).
 - Graph queries without date binning return X as the grouped value (`Int`, `Double`, `Bool`, `Date`, `UUID` or `String`), sorted by its own type. X used to be text, so a number, bool, date or UUID X no longer casts to `String`.
 
 - **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, about 100 of the latest changes can be missing there; open it once with this version first.
@@ -83,6 +84,13 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `health()`, `stats()` and `observe()` no longer hang forever when another thread writes at the same moment.
 - Two threads that call `health()`, `stats()` or the MVCC garbage collection functions for the first time at once no longer race to create the same object.
 - `vacuum()` no longer turns MVCC off ([#456](https://github.com/Mikedan37/BlazeDB/issues/456)).
+- `rawDump()` no longer crashes when another thread writes at the same time ([#299](https://github.com/Mikedan37/BlazeDB/issues/299)).
+- `executeOptimized()` returns the same records as `execute()`. With `offset` it returned too few, and with `orderBy` and `limit` the wrong ones ([#349](https://github.com/Mikedan37/BlazeDB/issues/349)).
+- `page(_:size:)` no longer changes the query for a moment, so several threads can read pages of one query ([#354](https://github.com/Mikedan37/BlazeDB/issues/354)).
+- In live queries and the SwiftUI lists, a `contains` filter with a value that is not text matches nothing. It was ignored, and every row came back ([#366](https://github.com/Mikedan37/BlazeDB/issues/366)).
+- `vacuum()` and `close()` free the copy of the records that `fetchAll()` had kept ([#355](https://github.com/Mikedan37/BlazeDB/issues/355)), and `fetchAll()` right after turning MVCC off sees what was written while it was on ([#280](https://github.com/Mikedan37/BlazeDB/issues/280)).
+- `blazedb`: a command that fails no longer ends the shell ([#372](https://github.com/Mikedan37/BlazeDB/issues/372)), the up and down keys walk through the history ([#371](https://github.com/Mikedan37/BlazeDB/issues/371)), and in the manager `mount` works and `use` reports an unknown name ([#374](https://github.com/Mikedan37/BlazeDB/issues/374)).
+- `install-blazedb.sh` copies the tool instead of linking into `.build`, so it still works after a clean build ([#373](https://github.com/Mikedan37/BlazeDB/issues/373)).
 
 ## [2.8.2] - 2026-08-31
 

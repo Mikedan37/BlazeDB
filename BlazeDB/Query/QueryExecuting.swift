@@ -64,7 +64,7 @@ internal struct LegacyQueryExecutor: QueryExecuting {
 
         if !request.sortOperations.isEmpty {
             BlazeLogger.debug("Sorting by \(request.sortOperations.count) field(s)")
-            records = Self.applySorts(request.sortOperations, to: records)
+            records = request.sortOperations.sorted(records)
         }
 
         if request.offset > 0 {
@@ -84,25 +84,6 @@ internal struct LegacyQueryExecutor: QueryExecuting {
         let duration = Date().timeIntervalSince(startTime)
         BlazeLogger.info("Query complete: \(records.count) results in \(String(format: "%.2f", duration * 1000))ms")
         return .records(records)
-    }
-
-    private static func applySorts(_ sortOperations: [SortOperation], to records: [BlazeDataRecord]) -> [BlazeDataRecord] {
-        records.sorted { (left: BlazeDataRecord, right: BlazeDataRecord) -> Bool in
-            for sortOp in sortOperations {
-                let leftValue = left.storage[sortOp.field]
-                let rightValue = right.storage[sortOp.field]
-
-                if leftValue == nil && rightValue == nil { continue }
-                if leftValue == nil { return false }
-                if rightValue == nil { return true }
-                if leftValue == rightValue { continue }
-
-                guard let lv = leftValue, let rv = rightValue else { continue }
-                let comparison = compareFields(lv, .lessThan, rv)
-                return sortOp.descending ? !comparison : comparison
-            }
-            return false
-        }
     }
 }
 

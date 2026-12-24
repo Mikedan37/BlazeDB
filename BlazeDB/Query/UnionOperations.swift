@@ -121,7 +121,7 @@ public class UnionBuilder {
         // Apply sorting
         var sorted = operationResult
         if !sortOperations.isEmpty {
-            sorted = applySorts(to: sorted)
+            sorted = sortOperations.sorted(sorted)
         }
         
         // Apply offset
@@ -219,48 +219,6 @@ public class UnionBuilder {
             guard let id = record.storage["id"]?.uuidValue else { return false }
             return !excludeSet.contains(id)
         }
-    }
-    
-    private func applySorts(to records: [BlazeDataRecord]) -> [BlazeDataRecord] {
-        return records.sorted { (left: BlazeDataRecord, right: BlazeDataRecord) -> Bool in
-            for sortOp in sortOperations {
-                let leftValue = left.storage[sortOp.field]
-                let rightValue = right.storage[sortOp.field]
-                
-                if leftValue == nil && rightValue == nil { continue }
-                if leftValue == nil { return false }
-                if rightValue == nil { return true }
-                
-                if leftValue == rightValue { continue }
-                
-                guard let left = leftValue, let right = rightValue else {
-                    continue
-                }
-                let comparison = compareFields(left, .lessThan, right)
-                return sortOp.descending ? !comparison : comparison
-            }
-            return false
-        }
-    }
-    
-    private func compareFields(_ lhs: BlazeDocumentField, _ op: ComparisonOp, _ rhs: BlazeDocumentField) -> Bool {
-        switch (lhs, rhs) {
-        case (.int(let l), .int(let r)):
-            return op == .lessThan ? l < r : l > r
-        case (.double(let l), .double(let r)):
-            return op == .lessThan ? l < r : l > r
-        case (.string(let l), .string(let r)):
-            return op == .lessThan ? l < r : l > r
-        case (.date(let l), .date(let r)):
-            return op == .lessThan ? l < r : l > r
-        default:
-            return false
-        }
-    }
-    
-    private enum ComparisonOp {
-        case lessThan
-        case greaterThan
     }
 }
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Builds blazedb and copies it to a folder on your PATH, so it keeps working when .build is cleaned
+# or this clone is deleted. Run it again to update. BLAZEDB_INSTALL_DIR chooses another folder.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,9 +13,9 @@ if ! command -v swift >/dev/null 2>&1; then
 fi
 
 echo "==> Building blazedb"
-swift build --product blazedb
+swift build -c release --product blazedb
 
-BIN_PATH="$(swift build --product blazedb --show-bin-path)/blazedb"
+BIN_PATH="$(swift build -c release --product blazedb --show-bin-path)/blazedb"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: built binary not found at $BIN_PATH"
   exit 1
@@ -34,22 +36,29 @@ choose_install_dir() {
   echo "$HOME/.local/bin"
 }
 
-INSTALL_DIR="$(choose_install_dir)"
+INSTALL_DIR="${BLAZEDB_INSTALL_DIR:-$(choose_install_dir)}"
 TARGET_PATH="$INSTALL_DIR/blazedb"
 ALIAS_PATH="$INSTALL_DIR/blazerepl"
 LOCAL_BIN_DIR="$HOME/.local/bin"
 LOCAL_TARGET_PATH="$LOCAL_BIN_DIR/blazedb"
 LOCAL_ALIAS_PATH="$LOCAL_BIN_DIR/blazerepl"
 
+install_binary() {
+  mkdir -p "$(dirname "$1")"
+  # Earlier versions of this script made a link into .build here. Replace it, do not write through it.
+  rm -f "$1" "$2"
+  install -m 755 "$BIN_PATH" "$1"
+  ln -s blazedb "$2"
+}
+
 echo "==> Installing to $TARGET_PATH"
-ln -sf "$BIN_PATH" "$TARGET_PATH"
-ln -sf "$TARGET_PATH" "$ALIAS_PATH"
+install_binary "$TARGET_PATH" "$ALIAS_PATH"
 
 # Keep ~/.local/bin in sync as a compatibility mirror so older PATH orderings
 # do not run a stale blazedb binary from previous installs.
-mkdir -p "$LOCAL_BIN_DIR"
-ln -sf "$BIN_PATH" "$LOCAL_TARGET_PATH"
-ln -sf "$LOCAL_TARGET_PATH" "$LOCAL_ALIAS_PATH"
+if [[ "$TARGET_PATH" != "$LOCAL_TARGET_PATH" ]]; then
+  install_binary "$LOCAL_TARGET_PATH" "$LOCAL_ALIAS_PATH"
+fi
 
 if ! command -v blazedb >/dev/null 2>&1; then
   case ":$PATH:" in

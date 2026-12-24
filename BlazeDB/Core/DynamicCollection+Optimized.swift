@@ -15,7 +15,7 @@ extension DynamicCollection {
     /// Cache keyed by DynamicCollection.instanceID (UUID) instead of ObjectIdentifier.
     /// ObjectIdentifier uses the memory address which can be reused after deallocation,
     /// causing stale cache hits when a new collection lands at the same address.
-    nonisolated(unsafe) private static var fetchAllCache: [UUID: ([BlazeDataRecord], Date)] = [:]
+    nonisolated(unsafe) private(set) static var fetchAllCache: [UUID: ([BlazeDataRecord], Date)] = [:]
     private static let cacheLock = NSLock()
     private static let cacheMaxAge: TimeInterval = 5.0  // 5 seconds
 

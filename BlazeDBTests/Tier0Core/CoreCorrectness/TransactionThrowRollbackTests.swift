@@ -55,6 +55,38 @@ final class TransactionThrowRollbackTests: XCTestCase {
         XCTAssertEqual(try db.fetchAll().count, 3, file: file, line: line)
     }
 
+    /// What was undone must not stay in the file either, also not after a reopen.
+    func testARollbackLeavesNoReadablePageOfTheRecordsItUndid() throws {
+        for padBytes in [0, 9_000] {
+            var db = try open()
+            for id in try db.fetchAll().compactMap({ $0.storage["id"]?.uuidValue }) { try db.delete(id: id) }
+            _ = try seed(db, padBytes: padBytes)
+            try db.persist()
+            try db.beginTransaction()
+            for n in 0..<20 {
+                try db.insert(BlazeDataRecord(["marker": .string("undone \(n)"), "pad": .string(String(repeating: "y", count: padBytes))]))
+            }
+            try db.rollbackTransaction()
+            for reopened in [false, true] {
+                if reopened {
+                    try db.close()
+                    db = try open()
+                }
+                XCTAssertEqual(try db.count(), 3)
+                let store = db.collection.store
+                let used = Set(db.collection.indexMap.values.joined())
+                let undone = try (0..<store.getTotalPages()).filter { try !used.contains($0) && store.readPage(index: $0) != nil }
+                XCTAssertTrue(undone.isEmpty || padBytes > 0, "pages \(undone), reopened \(reopened)")
+                for page in undone {
+                    // A large record's later pages may stay until they are used again, but never its first one.
+                    let data = try store.readPage(index: page) ?? Data()
+                    XCTAssertNil(try? BlazeBinaryDecoder.decode(data), "page \(page) still holds a record, reopened \(reopened)")
+                }
+            }
+            try db.close()
+        }
+    }
+
     /// The Seeker shape: delete, then insert, then update, then throw.
     func testThrowInsideTransactionRestoresInsertUpdateAndDelete() throws {
         try throwInsideTransactionRestoresInsertUpdateAndDelete(padBytes: 0)
