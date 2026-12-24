@@ -780,7 +780,7 @@ public final class PageStore: @unchecked Sendable {
     // No shared file offset — safe for concurrent readers without any lock.
 
     /// iOS refuses reads of a protected file while the device is locked.
-    private static func readFailure(_ operation: String, _ code: Int32, path: String) -> Error {
+    static func readFailure(_ operation: String, _ code: Int32, path: String) -> Error {
         if code == EPERM || code == EACCES {
             return BlazeDBError.permissionDenied(operation: "read the database", path: path)
         }
