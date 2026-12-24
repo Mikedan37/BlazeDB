@@ -1931,7 +1931,9 @@ public final class DynamicCollection {
             do {
                 try saveLayout()
                 unsavedChanges = 0
-                if (store.walStats()?.logFileSize ?? 0) > 4 << 20 {
+                // The catalog can now list records whose pages are only in the WAL. 2.8.2 applies just the
+                // first commit of such a WAL and then empties it, so what it can lose has to stay small.
+                if (store.walStats()?.logFileSize ?? 0) > metadataFlushThreshold * store.pageSize {
                     try store.checkpoint()
                 }
             } catch {

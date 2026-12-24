@@ -80,7 +80,7 @@ What the tests cover: `CrashRecoveryModelTests` cuts the log at every commit and
 
 ### Opening with an older BlazeDB version
 
-The catalog on disk can be up to 100 changes behind the log. This version catches up on open. Versions up to 2.8.2 do not: they clear the log and keep the older catalog, so those changes are missing.
+The catalog and the data file can be up to about 100 changes behind the log. This version catches up on open. Versions up to 2.8.2 do not: they apply the first commit in the log and then empty it, so the other changes are lost for good.
 
 This only matters when the process died and an older version opens the database next, for example after going back to an earlier app build. `persist()` and `close()` save the complete catalog. If your users may go back, call `persist()` when the app moves to the background, or open the database once with this version first.
 

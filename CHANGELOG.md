@@ -21,7 +21,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Graph queries without date binning return X as the grouped value (`Int`, `Double`, `Bool`, `Date`, `UUID` or `String`), sorted by its own type. X used to be text, so a number, bool, date or UUID X no longer casts to `String`.
 
 - **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, up to 100 of the latest changes can be missing there; open it once with this version first.
-- The write-ahead log is emptied once it passes 4 MB.
+- The write-ahead log is emptied about every 100 changes.
 
 ### Added
 
