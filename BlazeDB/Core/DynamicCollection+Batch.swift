@@ -52,6 +52,17 @@ extension DynamicCollection {
                 )
             }
             
+            // The loop can drop stale entries from both maps, and a throw puts them back. Released at the
+            // commit: while this copy lives, the first id added to an index copies that whole index.
+            var rollback: (indexMap: [UUID: [Int]], secondaryIndexes: [String: [CompoundIndexKey: Set<UUID>]])?
+                = (indexMap, secondaryIndexes)
+            defer {
+                if let rollback {
+                    indexMap = rollback.indexMap
+                    secondaryIndexes = rollback.secondaryIndexes
+                }
+            }
+            
             var insertedIDs: [UUID] = []
             var insertedRecords: [BlazeDataRecord] = []
             var seenIDs = Set<UUID>()
@@ -66,7 +77,7 @@ extension DynamicCollection {
                 layout.deletedPages.removeAll()
             }
             
-            // Phase 1: Write all pages and build indexes (in-memory)
+            // Phase 1: Write all pages
             // Track pages allocated in this batch to prevent conflicts
             var batchAllocatedPages: Set<Int> = []
             
@@ -338,9 +349,49 @@ extension DynamicCollection {
                 pendingIndexMapUpdates[id] = pageIndices
                 BlazeLogger.debug("📝 [INSERT] Batch: Tracked indexMap[\(id.uuidString.prefix(8))] = \(pageIndices) (value: \(value)) - will apply after synchronize()")
                 
-                // Update secondary indexes (in-memory)
-                for (compound, _) in secondaryIndexes {
-                    let fields = compound.components(separatedBy: "+")
+                insertedIDs.append(id)
+                insertedRecords.append(BlazeDataRecord(document))
+            }
+            
+            // Update nextPageIndex from layout (in case it was incremented by allocatePage)
+            BlazeLogger.debug("📦 [INSERT] Batch: After loop - layout.nextPageIndex=\(layout.nextPageIndex), inserted \(insertedIDs.count) records")
+            
+            // Checked before the flush: a batch that is on disk must not be reported as failed.
+            let maxUsedPage = max(
+                indexMap.values.flatMap { $0 }.max() ?? -1,
+                pendingIndexMapUpdates.values.flatMap { $0 }.max() ?? -1
+            )
+            // CRITICAL: Check for integer overflow before calculating nextPageIndex
+            // If maxUsedPage is Int.max, adding 1 would overflow
+            guard maxUsedPage < Int.max else {
+                BlazeLogger.error("❌ [INSERT] Batch: maxUsedPage (\(maxUsedPage)) is at Int.max, cannot increment nextPageIndex")
+                throw NSError(domain: "DynamicCollection", code: 5001, userInfo: [
+                    NSLocalizedDescriptionKey: "Maximum page index reached (Int.max), cannot allocate more pages"
+                ])
+            }
+            
+            // Phase 2: Flush all pages to disk in ONE fsync (HUGE perf win!)
+            BlazeLogger.info("Batch flushing \(insertedIDs.count) pages to disk...")
+            let flushStart = Date()
+            do {
+                try store.synchronize()
+                rollback = nil
+            } catch {
+                BlazeLogger.error("❌ [INSERT] Batch: synchronize() failed, rolling back the indexes: \(error)")
+                if writeProfile { WriteProfileCollector.endOperation() }
+                throw error
+            }
+            
+            // CRITICAL: Only add the new ids to indexMap and secondaryIndexes AFTER synchronize() succeeds
+            // This ensures neither is ever out of sync with actual disk state
+            for (id, pageIndices) in pendingIndexMapUpdates {
+                indexMap[id] = pageIndices
+                BlazeLogger.debug("📝 [INSERT] Batch: Applied indexMap[\(id.uuidString.prefix(8))] = \(pageIndices) after successful synchronize()")
+            }
+            for compound in Array(secondaryIndexes.keys) {
+                let fields = compound.components(separatedBy: "+")
+                for (id, record) in zip(insertedIDs, insertedRecords) {
+                    let document = record.storage
                     guard fields.allSatisfy({ document[$0] != nil }) else {
                         continue
                     }
@@ -361,41 +412,8 @@ extension DynamicCollection {
                         }
                     }
                     let indexKey = CompoundIndexKey(normalizedComponents)
-                    var inner = secondaryIndexes[compound] ?? [:]
-                    var set = inner[indexKey] ?? Set<UUID>()
-                    set.insert(id)
-                    inner[indexKey] = set
-                    secondaryIndexes[compound] = inner
+                    secondaryIndexes[compound, default: [:]][indexKey, default: []].insert(id)
                 }
-                
-                insertedIDs.append(id)
-                insertedRecords.append(BlazeDataRecord(document))
-            }
-            
-            // Update nextPageIndex from layout (in case it was incremented by allocatePage)
-            BlazeLogger.debug("📦 [INSERT] Batch: After loop - layout.nextPageIndex=\(layout.nextPageIndex), inserted \(insertedIDs.count) records")
-            
-            // Phase 2: Flush all pages to disk in ONE fsync (HUGE perf win!)
-            BlazeLogger.info("Batch flushing \(insertedIDs.count) pages to disk...")
-            let flushStart = Date()
-            do {
-                try store.synchronize()
-            } catch {
-                // CRITICAL: If synchronize() fails, indexMap was never updated (updates are in pendingIndexMapUpdates)
-                // So we don't need to rollback indexMap - it was never modified
-                // However, we need to clean up any pages that were written but not synchronized
-                BlazeLogger.error("❌ [INSERT] Batch: synchronize() failed - indexMap was never updated, so no rollback needed: \(error)")
-                // Note: pendingIndexMapUpdates will be discarded, so indexMap remains unchanged
-                if writeProfile { WriteProfileCollector.endOperation() }
-                throw error
-            }
-            
-            // CRITICAL: Only apply indexMap updates AFTER synchronize() succeeds
-            // This ensures indexMap is never out of sync with actual disk state
-            // If synchronize() failed, pendingIndexMapUpdates is discarded and indexMap remains unchanged
-            for (id, pageIndices) in pendingIndexMapUpdates {
-                indexMap[id] = pageIndices
-                BlazeLogger.debug("📝 [INSERT] Batch: Applied indexMap[\(id.uuidString.prefix(8))] = \(pageIndices) after successful synchronize()")
             }
             let flushDuration = Date().timeIntervalSince(flushStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 2 - Flush complete in \(String(format: "%.2f", flushDuration * 1000))ms")
@@ -522,16 +540,7 @@ extension DynamicCollection {
             // - If we're reusing deleted pages, preserve the original nextPageIndex
             // - If we're allocating new pages, update nextPageIndex to maxUsedPage + 1
             // - This prevents nextPageIndex from being inflated OR deflated incorrectly
-            let maxUsedPage = indexMap.values.flatMap { $0 }.max() ?? -1
             let nextPageIndexBefore = layout.nextPageIndex
-            // CRITICAL: Check for integer overflow before calculating nextPageIndex
-            // If maxUsedPage is Int.max, adding 1 would overflow
-            guard maxUsedPage < Int.max else {
-                BlazeLogger.error("❌ [INSERT] Batch: maxUsedPage (\(maxUsedPage)) is at Int.max, cannot increment nextPageIndex")
-                throw NSError(domain: "DynamicCollection", code: 5001, userInfo: [
-                    NSLocalizedDescriptionKey: "Maximum page index reached (Int.max), cannot allocate more pages"
-                ])
-            }
             let calculatedNextPageIndex = maxUsedPage + 1
             // Set nextPageIndex to the maximum of current value and maxUsedPage + 1
             // This preserves nextPageIndex when reusing pages, but updates it when allocating new ones
