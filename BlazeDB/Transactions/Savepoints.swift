@@ -142,8 +142,8 @@ extension BlazeDBClient {
         writeLock.lock()
         defer { writeLock.unlock() }
 
-        // Check if transaction is active (file-based check)
-        guard FileManager.default.fileExists(atPath: transactionBackupURL.path) else {
+        // Not the backup file: a transaction that did not begin, or one that ended, can leave it behind.
+        guard transactionIndexMapSnapshot != nil else {
             throw BlazeDBError.transactionFailed("Cannot create savepoint: not in a transaction")
         }
         // Before the first copy: a call that fails halfway leaves a file too.
@@ -217,7 +217,7 @@ extension BlazeDBClient {
         writeLock.lock()
         defer { writeLock.unlock() }
 
-        guard FileManager.default.fileExists(atPath: transactionBackupURL.path) else {
+        guard transactionIndexMapSnapshot != nil else {
             throw BlazeDBError.transactionFailed("Cannot rollback to savepoint: not in a transaction")
         }
         
@@ -369,7 +369,10 @@ extension BlazeDBClient {
     
     /// Release savepoint
     public func releaseSavepoint(_ name: String) throws {
-        guard FileManager.default.fileExists(atPath: transactionBackupURL.path) else {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        guard transactionIndexMapSnapshot != nil else {
             throw BlazeDBError.transactionFailed("Cannot release savepoint: not in a transaction")
         }
         
