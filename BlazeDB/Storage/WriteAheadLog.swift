@@ -295,7 +295,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// A torn tail, a corrupt commit record, or page records with no commit record
     /// are not recovered. A CRC or magic failure with another page record after it
     /// is mid-log corruption: throw `WALError.midLogCorruption` so the caller does
-    /// not apply a prefix and then `clear()` the unread tail.
+    /// not apply a prefix and then `clear()` the unread tail. A failed read throws
+    /// for the same reason: what could not be read may be acknowledged writes.
     func replay() throws -> [(pageIndex: Int, data: Data)] {
         try replayCommits().flatMap(\.pages)
     }
@@ -311,7 +312,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
         guard fd >= 0 else { return [] }
 
         var st = stat()
-        guard fstat(fd, &st) == 0 else { return [] }
+        guard Self.readCall("wal_fstat", { Int(fstat(fd, &st)) }) == 0 else {
+            throw PageStore.readFailure("wal_fstat", errno, path: logURL.path)
+        }
         let fileSize = Int(st.st_size)
         guard fileSize > 0 else { return [] }
 
@@ -326,9 +329,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         var offset = 0
 
         while offset + 4 <= fileSize {
-            guard let magicBytes = readExact(count: 4, at: off_t(offset), operation: "wal_pread_magic") else {
-                break
-            }
+            let magicBytes = try readExact(count: 4, at: off_t(offset), operation: "wal_pread_magic")
             let magic = magicBytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
 
             if magic == walCommitMagic.littleEndian {
@@ -336,9 +337,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
                     BlazeLogger.warn("WAL replay: torn commit record at offset \(offset), discarding open group")
                     break
                 }
-                guard let record = readExact(count: walCommitRecordSize, at: off_t(offset), operation: "wal_pread_commit") else {
-                    break
-                }
+                let record = try readExact(count: walCommitRecordSize, at: off_t(offset), operation: "wal_pread_commit")
                 let recordCRC = record.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).littleEndian }
                 let computedRecordCRC = crc32Checksum(Data(record.prefix(16)))
                 let nextOffset = offset + walCommitRecordSize
@@ -381,9 +380,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 break
             }
 
-            guard let header = readExact(count: walEntryHeaderSize, at: off_t(offset), operation: "wal_pread_header") else {
+            guard offset + walEntryHeaderSize <= fileSize else {
+                BlazeLogger.warn("WAL replay: torn page header at offset \(offset), discarding open group")
                 break
             }
+            let header = try readExact(count: walEntryHeaderSize, at: off_t(offset), operation: "wal_pread_header")
             let pageIndex = Int(header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian })
             let dataLen = Int(header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian })
             let storedCRC = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian }
@@ -392,9 +393,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 BlazeLogger.warn("WAL replay: entry at offset \(offset) truncated, discarding open group")
                 break
             }
-            guard let entryData = readExact(count: dataLen, at: off_t(offset + walEntryHeaderSize), operation: "wal_pread_data") else {
-                break
-            }
+            let entryData = try readExact(count: dataLen, at: off_t(offset + walEntryHeaderSize), operation: "wal_pread_data")
             guard crc32Checksum(entryData) == storedCRC else {
                 try stopOrThrowMidLog(fileSize: fileSize, after: entryEnd, reason: "CRC mismatch at offset \(offset)")
                 break
@@ -414,19 +413,17 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// A failure is a torn tail when no later page record exists. A later page record
     /// means the failure is in the middle of the log.
     private func stopOrThrowMidLog(fileSize: Int, after offset: Int, reason: String) throws {
-        if containsLaterPageRecord(fileSize: fileSize, from: offset) {
+        if try containsLaterPageRecord(fileSize: fileSize, from: offset) {
             BlazeLogger.error("WAL replay: \(reason) with later page records")
             throw WALError.midLogCorruption
         }
         BlazeLogger.warn("WAL replay: \(reason), stopping")
     }
 
-    private func containsLaterPageRecord(fileSize: Int, from offset: Int) -> Bool {
+    private func containsLaterPageRecord(fileSize: Int, from offset: Int) throws -> Bool {
         var cursor = offset
         while cursor + 4 <= fileSize {
-            guard let magicBytes = readExact(count: 4, at: off_t(cursor), operation: "wal_pread_magic") else {
-                return false
-            }
+            let magicBytes = try readExact(count: 4, at: off_t(cursor), operation: "wal_pread_magic")
             let magic = magicBytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
             if magic == walCommitMagic.littleEndian {
                 guard cursor + walCommitRecordSize <= fileSize else { return false }
@@ -441,21 +438,45 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return false
     }
 
-    private func readExact(count: Int, at offset: off_t, operation: String) -> Data? {
+    /// Callers ask only for bytes inside the file size, so a short read is a failure and not the end of the log.
+    private func readExact(count: Int, at offset: off_t, operation: String) throws -> Data {
         guard count > 0 else { return Data() }
         var buffer = [UInt8](repeating: 0, count: count)
-        let readCount = pread(fd, &buffer, count, offset)
+        let readCount = Self.readCall(operation) { pread(fd, &buffer, count, offset) }
+        let code = readCount < 0 ? errno : EIO
         IOTraceSink.record(
             operation: operation,
             path: logURL.path,
             fd: fd,
             resultCode: Int32(readCount),
-            errnoValue: readCount < 0 ? errno : nil,
+            errnoValue: readCount < 0 ? code : nil,
             context: ["offset": "\(offset)", "count": "\(count)"]
         )
-        guard readCount == count else { return nil }
+        guard readCount == count else { throw PageStore.readFailure(operation, code, path: logURL.path) }
         return Data(buffer)
     }
+
+    /// Runs one system call that replay reads the log with. A test can replace its result.
+    private static func readCall(_ operation: String, _ call: () -> Int) -> Int {
+        #if DEBUG
+        if let failure = readFailureLock.withLock({ readFailure })?(operation) {
+            errno = failure.errno
+            return failure.result
+        }
+        #endif
+        return call()
+    }
+
+    #if DEBUG
+    private static let readFailureLock = NSLock()
+    nonisolated(unsafe) private static var readFailure: ((String) -> (result: Int, errno: Int32)?)?
+
+    /// Test-only: called with the operation of every read during replay. What it returns replaces the
+    /// result of that read; nil lets the read happen.
+    static func _setReadFailureForTests(_ failure: ((String) -> (result: Int, errno: Int32)?)?) {
+        readFailureLock.withLock { readFailure = failure }
+    }
+    #endif
 
     // MARK: - Clear
 

@@ -780,7 +780,7 @@ public final class PageStore: @unchecked Sendable {
     // No shared file offset — safe for concurrent readers without any lock.
 
     /// iOS refuses reads of a protected file while the device is locked.
-    private static func readFailure(_ operation: String, _ code: Int32, path: String) -> Error {
+    static func readFailure(_ operation: String, _ code: Int32, path: String) -> Error {
         if code == EPERM || code == EACCES {
             return BlazeDBError.permissionDenied(operation: "read the database", path: path)
         }
@@ -1482,10 +1482,12 @@ public final class PageStore: @unchecked Sendable {
                 if let wal = wal {
                     var mainSyncSucceeded = false
                     do {
-                        _ = try _applyCommittedLegacyWALLocked()
+                        // The log may stay unreadable, so save what is in memory before reporting that.
+                        let replayed = Result { try _applyCommittedLegacyWALLocked() }
                         try _makeUncheckpointedPagesDurableLocked()
                         try fileHandle.compatSynchronize()
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: 0, context: ["phase": "close"])
+                        _ = try replayed.get()
                         mainSyncSucceeded = true
                     } catch {
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: -1, errnoValue: errno, context: ["phase": "close"])
