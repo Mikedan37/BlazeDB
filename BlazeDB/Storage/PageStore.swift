@@ -928,8 +928,6 @@ public final class PageStore: @unchecked Sendable {
         }
     }
 
-    /// Records in the WAL that these pages no longer hold a record, without changing what
-    /// readers see. The caller commits with `synchronize()`.
     /// Whether the page holds nothing at all, in the log or in the file.
     internal func isEmptyPage(_ index: Int) throws -> Bool {
         try queue.sync {
@@ -939,6 +937,8 @@ public final class PageStore: @unchecked Sendable {
         }
     }
 
+    /// Records in the WAL that these pages no longer hold a record, without changing what
+    /// readers see. The caller commits with `synchronize()`.
     internal func emptyPagesOnRecovery(_ indexes: [Int]) throws {
         try queue.sync(flags: .barrier) {
             try ensureOpenLocked()

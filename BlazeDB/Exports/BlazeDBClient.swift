@@ -2126,9 +2126,11 @@ public final class BlazeDBClient: @unchecked Sendable {
     internal func reloadFromDisk() throws {
         BlazeLogger.info("Reloading database from disk after rollback...")
         let mvccEnabled = collection.mvccEnabled
-        defer {
-            collection.mvccEnabled = mvccEnabled
-            collection.resyncMVCCWithCatalog()
+        // Readers can use the collection as soon as it is assigned, so its versions come first.
+        func use(_ reloaded: DynamicCollection) {
+            reloaded.mvccEnabled = mvccEnabled
+            reloaded.resyncMVCCWithCatalog()
+            collection = reloaded
         }
 
         // Reopen the PageStore from the restored file
@@ -2147,7 +2149,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                     salt: kdfSalt
                 )
                 BlazeLogger.debug("Successfully loaded layout: \(layout.indexMap.count) records in indexMap")
-                self.collection = DynamicCollection(
+                use(DynamicCollection(
                     store: store,
                     layout: layout,
                     metaURL: metaURL,
@@ -2155,7 +2157,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                     encryptionKey: encryptionKey,
                     password: password,
                     kdfSalt: kdfSalt
-                )
+                ))
                 BlazeLogger.info("✅ Successfully reloaded collection from disk")
                 return
             } else {
@@ -2177,7 +2179,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             // If saving fails, continue with in-memory layout
             BlazeLogger.warn("Failed to save rebuilt layout to meta: \(error)")
         }
-        self.collection = DynamicCollection(
+        use(DynamicCollection(
             store: store,
             layout: rebuilt,
             metaURL: metaURL,
@@ -2185,7 +2187,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             encryptionKey: encryptionKey,
             password: password,
             kdfSalt: kdfSalt
-        )
+        ))
     }
 
     // MARK: - Transaction API
