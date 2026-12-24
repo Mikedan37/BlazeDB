@@ -31,18 +31,7 @@ var blazeTargets: [Target] = [
                 "Migration/SQLiteMigrator.swift",
                 "Migration/SQLMigrator.swift",
                 // Legacy umbrella re-export file now lives in BlazeDBShim target.
-                "BlazeDBReexport.swift",
-                // SwiftUI is included conditionally (only on platforms that support it)
-                // Exclude Xcode test plans from SwiftPM source scanning.
-                "BlazeDB_Core.xctestplan",
-                "BlazeDB_Core_Integration.xctestplan",
-                "BlazeDB_Destructive.xctestplan",
-                "BlazeDB_Full.xctestplan",
-                "BlazeDB_Full_CI.xctestplan",
-                "BlazeDB_Integration.xctestplan",
-                "BlazeDB_Nightly.xctestplan",
-                "BlazeDB_Quick.xctestplan",
-                "BlazeDB-Package.xctestplan"
+                "BlazeDBReexport.swift"
             ],
             swiftSettings: [
                 .define("BLAZEDB_LINUX_CORE", .when(platforms: [.linux, .android]))

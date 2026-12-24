@@ -9,7 +9,7 @@ Checkouts use **`fetch-depth: 0`**.
 | Job | Blocking |
 |-----|----------|
 | `macOS 15 — build, CLI, tests` | yes |
-| `Apple platforms — cross-compile BlazeDBCore` | yes (iOS, watchOS, tvOS; visionOS best-effort) |
+| `Apple platforms — cross-compile BlazeDBCore` | yes (iOS, watchOS, tvOS, visionOS) |
 | `Linux (Swift 6.2) — core + Tier 0` | yes |
 | `Android — Cross-Compile` | yes |
 | `KMM Android — x86_64 Emulator Runtime` | yes |

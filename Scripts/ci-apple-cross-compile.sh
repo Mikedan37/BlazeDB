@@ -85,12 +85,6 @@ assert_package_platforms_covered() {
   fi
 }
 
-is_known_visionos_toolchain_skip() {
-  local log_file="$1"
-  # SwiftPM cannot resolve/build for xros triples on some toolchains yet.
-  grep -qE 'unknown os|Cannot create dynamic libraries|Triple\+Basics' "$log_file"
-}
-
 echo ">>> Swift host toolchain"
 xcodebuild -version
 swift --version
@@ -144,7 +138,7 @@ build_required_platform() {
   fi
 
   echo "error: ${label} cross-compile FAILED (unexpected — blocking platform)." >&2
-  echo "       This is not a visionOS-style toolchain skip. Last 40 log lines:" >&2
+  echo "       Last 40 log lines:" >&2
   tail -40 "$log_file" >&2
   record_status "❌ ${label} failed (unexpected)"
   rm -f "$log_file"
@@ -152,7 +146,7 @@ build_required_platform() {
 }
 
 # label:sdk:triple — minimum OS versions match Package.swift platforms.
-# Add new required (non-visionOS) targets here when Package.swift grows.
+# Add new targets here when Package.swift grows.
 APPLE_CROSS_COMPILE_TARGETS=(
   "iOS Simulator:iphonesimulator:arm64-apple-ios15.0-simulator"
   "iOS Device:iphoneos:arm64-apple-ios15.0"
@@ -162,16 +156,27 @@ APPLE_CROSS_COMPILE_TARGETS=(
   "tvOS Device:appletvos:arm64-apple-tvos15.0"
 )
 
-# visionOS is optional until SwiftPM supports xros triples everywhere.
-# Set BLAZEDB_APPLE_REQUIRE_VISIONOS=1 to treat success as mandatory.
-VISIONOS_TARGETS=(
-  "visionOS Simulator:xrsimulator:arm64-apple-xros1.0-simulator"
-  "visionOS Device:xros:arm64-apple-xros1.0"
-)
+# SwiftPM cannot build for the visionOS triples ("unknown os"), Xcode's own
+# build system can. It is also what an app that adds the package uses.
+build_visionos() {
+  local log_file
+  log_file="$(mktemp "${TMPDIR:-/tmp}/blazedb-apple-visionos.XXXXXX")"
 
-visionos_ok=0
-visionos_toolchain_skip=0
-visionos_unexpected_fail=0
+  echo ">>> Build BlazeDB for visionOS (xcodebuild)"
+  if xcodebuild build -scheme BlazeDB -destination "generic/platform=visionOS" \
+    -derivedDataPath "$ROOT/.build/visionos" 2>&1 | tee "$log_file" | tail -5; then
+    record_status "✅ visionOS Device"
+    rm -f "$log_file"
+    return 0
+  fi
+
+  echo "error: visionOS build FAILED. Errors and last log lines:" >&2
+  grep -E "error:" "$log_file" | sort -u | head -20 >&2 || true
+  tail -20 "$log_file" >&2
+  record_status "❌ visionOS Device failed"
+  rm -f "$log_file"
+  fail_with_summary
+}
 
 build_native_macos
 
@@ -180,43 +185,7 @@ for entry in "${APPLE_CROSS_COMPILE_TARGETS[@]}"; do
   build_required_platform "$label" "$sdk" "$triple"
 done
 
-for entry in "${VISIONOS_TARGETS[@]}"; do
-  IFS=: read -r label sdk triple <<< "$entry"
-  log_file="$(mktemp "${TMPDIR:-/tmp}/blazedb-apple-visionos.XXXXXX")"
-
-  if cross_compile_blazedb_core "$label" "$sdk" "$triple" "$log_file"; then
-    record_status "✅ ${label}"
-    visionos_ok=1
-  elif is_known_visionos_toolchain_skip "$log_file"; then
-    echo "note: ${label} skipped — SwiftPM/toolchain does not support xros triples on this runner." >&2
-    visionos_toolchain_skip=1
-  else
-    echo "error: ${label} FAILED (unexpected compile error — not a toolchain skip)." >&2
-    echo "       Last 40 log lines:" >&2
-    tail -40 "$log_file" >&2
-    record_status "❌ ${label} failed (unexpected)"
-    visionos_unexpected_fail=1
-  fi
-
-  rm -f "$log_file"
-done
-
-if [[ "$visionos_unexpected_fail" -eq 1 ]]; then
-  echo "error: visionOS produced unexpected compile failures." >&2
-  fail_with_summary
-fi
-
-if [[ "$visionos_ok" -eq 0 ]]; then
-  if [[ "${BLAZEDB_APPLE_REQUIRE_VISIONOS:-0}" == "1" ]]; then
-    echo "error: visionOS cross-compile required (BLAZEDB_APPLE_REQUIRE_VISIONOS=1) but did not succeed." >&2
-    fail_with_summary
-  fi
-  if [[ "$visionos_toolchain_skip" -eq 1 ]]; then
-    record_status "⚠️ visionOS skipped (SwiftPM/toolchain — not a compile failure)"
-  else
-    record_status "⚠️ visionOS skipped (no targets attempted)"
-  fi
-fi
+build_visionos
 
 print_summary
 echo ">>> Apple cross-compile: ok"
