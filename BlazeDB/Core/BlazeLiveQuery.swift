@@ -84,7 +84,9 @@ private final class BlazeLiveQueryRefreshSink: @unchecked Sendable {
 /// - A ``refresh()`` that runs for another reason while a transaction or a call that writes several
 ///   records is open on the same client reads its uncommitted rows. When such rows are taken back, by a
 ///   rollback, also to a savepoint, or because that call throws, every started live query on that client
-///   refreshes once more, in the same ~50ms batch as change notifications.
+///   refreshes once more, in the same ~50ms batch as change notifications. A slow ``refresh()`` on
+///   another thread that began before can still deliver those rows after it. `close()` with an open
+///   transaction causes no refresh, because the database cannot be read any more.
 /// - There is no guarantee that intermediate query states are delivered when writes arrive
 ///   faster than the batch window; the last refresh reflects storage at query time.
 ///

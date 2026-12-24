@@ -184,7 +184,7 @@ Adapters should not reimplement observe → refresh → decode. They translate d
 | **Lifecycle** | ``start()`` registers one observer + initial ``refresh()``; ``stop()`` / ``deinit`` unregister; ``start()`` is idempotent (replaces token) |
 | **Threading** | ``onResults`` always on main queue; ``runQuery()`` on caller of ``refresh()`` |
 | **Callback ordering** | Initial delivery from ``start()`` first; then batched write notifications (~50ms) in commit order. Writes in a transaction notify after its commit. After a rollback, also to a savepoint, and after a failed batch that took back records it had added, live queries on that client refresh once in the same ~50ms batch; ``observe(_:)`` observers are not called for it |
-| **Open transaction** | A ``refresh()`` that runs for another reason while a transaction is open on the same client reads its uncommitted rows; the ``refresh()`` after a rollback removes them from the last result |
+| **Open transaction** | A ``refresh()`` that runs for another reason while a transaction is open on the same client reads its uncommitted rows; the ``refresh()`` after a rollback reads the restored rows. A slow ``refresh()`` on another thread that began before the rollback can still deliver last. ``close()`` with an open transaction causes no ``refresh()`` |
 | **Coalescing** | Change notifications coalesce within ~50ms → one ``refresh()`` per flush; **no** coalescing of overlapping ``refresh()`` calls |
 | **``stop()``** | No observer-driven refresh after stop; in-flight refresh may still deliver; manual ``refresh()`` still works |
 
