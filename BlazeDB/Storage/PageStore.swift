@@ -1482,10 +1482,12 @@ public final class PageStore: @unchecked Sendable {
                 if let wal = wal {
                     var mainSyncSucceeded = false
                     do {
-                        _ = try _applyCommittedLegacyWALLocked()
+                        // The log may stay unreadable, so save what is in memory before reporting that.
+                        let replayed = Result { try _applyCommittedLegacyWALLocked() }
                         try _makeUncheckpointedPagesDurableLocked()
                         try fileHandle.compatSynchronize()
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: 0, context: ["phase": "close"])
+                        _ = try replayed.get()
                         mainSyncSucceeded = true
                     } catch {
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: -1, errnoValue: errno, context: ["phase": "close"])
