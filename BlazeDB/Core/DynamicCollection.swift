@@ -118,9 +118,18 @@ public final class DynamicCollection {
     // MVCC is OFF by default. Enable only via BlazeDBClient.setMVCCEnabled(_:) (experimental API).
     // When mvccEnabled is false, insert/fetch use the legacy single-version paths below.
     internal var mvccEnabled: Bool = false  // Opt-in; see BlazeDBClient+MVCC.swift
-    internal lazy var gcManager: AutomaticGCManager = {
-        AutomaticGCManager(versionManager: versionManager)
-    }()
+    /// Created on first use, because it starts a timer. The lock is needed: `lazy var` is not safe
+    /// when two threads use it for the first time at once.
+    internal var gcManager: AutomaticGCManager {
+        gcManagerLock.lock()
+        defer { gcManagerLock.unlock() }
+        if let existing = createdGCManager { return existing }
+        let manager = AutomaticGCManager(versionManager: versionManager)
+        createdGCManager = manager
+        return manager
+    }
+    private var createdGCManager: AutomaticGCManager?
+    private let gcManagerLock = NSLock()
     
     // Performance optimization: Batch metadata writes
     internal var unsavedChanges = 0

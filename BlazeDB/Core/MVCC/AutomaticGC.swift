@@ -70,11 +70,11 @@ public class AutomaticGCManager: @unchecked Sendable {
     
     /// Called after each transaction commit
     public func onTransactionCommit() {
-        guard config.enabled else { return }
-        
         lock.lock()
-        transactionsSinceLastGC += 1
+        let enabled = config.enabled
+        if enabled { transactionsSinceLastGC += 1 }
         lock.unlock()
+        guard enabled else { return }
         
         // Check if we should trigger GC
         if shouldTriggerGC() {
@@ -138,6 +138,8 @@ public class AutomaticGCManager: @unchecked Sendable {
         lastGCTime = Date()
         totalGCRuns += 1
         totalVersionsRemoved += removed
+        let config = self.config
+        let totalGCRuns = self.totalGCRuns
         lock.unlock()
         
         // Log results
@@ -185,8 +187,8 @@ public class AutomaticGCManager: @unchecked Sendable {
     /// Update GC configuration
     public func updateConfig(_ newConfig: MVCCGCConfiguration) {
         lock.lock()
+        defer { lock.unlock() }
         config = newConfig
-        lock.unlock()
         
         // Restart timer if interval changed
         if newConfig.enabled && newConfig.timeInterval > 0 {

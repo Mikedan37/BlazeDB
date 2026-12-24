@@ -399,12 +399,12 @@ extension StorageLayout {
 
     /// Before ed458a9d the signed page lists were sorted, and only the unsigned copy had the chain
     /// order. A chain like [5, 2, 3] read from page 2 gives nothing, so take the order from there.
-    /// The pages stay those that were signed. A chain through page 0 was cut when it was written;
-    /// its list stays as it is.
+    /// The pages stay those that were signed. A signed list that is not sorted is newer and has the
+    /// order itself. A chain through page 0 was cut when it was written; its list stays as it is.
     private mutating func takePageOrder(from unsigned: StorageLayout) {
         for (id, signed) in indexMap where signed.count > 1 && !signed.contains(0) {
             guard let pages = unsigned.indexMap[id], pages != signed,
-                  pages.sorted() == signed.sorted(), Set(pages).count == pages.count else { continue }
+                  pages.sorted() == signed, Set(pages).count == pages.count else { continue }
             indexMap[id] = pages
         }
     }
