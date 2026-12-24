@@ -11,7 +11,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Changed
 
-- **The minimum on the Mac is now macOS 14, no longer macOS 15.** Nothing in the package needs the newer system. CI still runs the tests on macOS 15.
+- **The minimum on the Mac is now macOS 12, no longer macOS 15.** Nothing in the package needs the newer system. CI still runs the tests on macOS 15.
 - `export(format: .json)`, `export(to:)` and `JSONEncoder` on a record write binary values as `{"_blazeType":"data","_blazeValue":"<base64>"}`, no longer as a bare base64 string. 2.8.2 reads that as a dictionary.
 - **Observers and live queries hear of a transaction's writes only after `commitTransaction()`.** Each change is then delivered once, in write order. Changes that are rolled back, also by a throwing `transaction { }` block, by `close()` or to a savepoint, are not delivered. They used to be announced as soon as the write returned, so observers and live queries could act on writes that were then undone. If your code relied on hearing of a write while its transaction is still open, move that work to after the commit. Also outside transactions, a write that an after-trigger makes through the client is now announced after the write that fired the trigger, not before it.
 - **Opening refuses a damaged database instead of rebuilding it.** When the catalog (`.meta`) is damaged, or missing next to existing data, or the data file is gone, open throws `BlazeDBError.corruptedData`. When the catalog cannot be read right now, for example on a locked iPhone, open throws `BlazeDBError.permissionDenied`. No file is changed. To start over with an empty database, delete all of its files, not only the `.blazedb` file. Before, open deleted the catalog and rebuilt it from pages, which could bring back deleted records, or started empty. An unsigned catalog, which 2.8.2 could leave behind after a restore or an async vacuum, is accepted once its entries were checked against the encrypted records, and then signed. Databases written by 2.7.0 or older cannot be opened, as before since 2.7.1, but they are no longer replaced by an empty one: open throws and changes no file. See [Compatibility](Docs/COMPATIBILITY.md#databases-of-older-versions).
@@ -33,6 +33,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Fixed
 
+- **Typed queries work on iOS and tvOS 15.0 to 16.3 and on watchOS 8.0 to 9.3.** `where(\.title, equals:)`, `orderBy(\.title)` and the graph axes with key paths found nothing there, without an error, because those systems do not give the name of a key path.
 - **Dumps (`export(to:)`) that hold text like a UUID or a date can be restored, and the text stays the same.** `BlazeDBImporter` refused them with "Header hash mismatch - dump may be tampered", also in 2.8.2, although nothing was wrong with them. This includes dumps that 2.8.2 wrote. In untyped records, text spelled exactly as BlazeDB writes a UUID (`550E8400-E29B-41D4-A716-446655440000`) or a date (`2026-12-24T10:00:00Z`) still comes back as one.
 - Restoring a dump no longer changes numbers in arrays. In 2.8.2, `[1703371234567]` came back as an unrelated number.
 - Values stored with `put(key:value:)` or `blazedb_put` can be read after restoring a dump that 2.8.2 wrote. They used to throw `corruptedData`.

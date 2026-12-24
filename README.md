@@ -64,7 +64,7 @@ CI compiles and runs exactly this code. To try it yourself, paste it into the `m
 |---|---|
 | Swift | 6.1 (Xcode 16.3) |
 | iOS, tvOS | 15 |
-| macOS | 15 (14 from the next release) |
+| macOS | 15 (12 from the next release) |
 | watchOS | 8 |
 | visionOS | 1, without the SwiftUI part for now |
 | Linux | a distribution with a Swift 6.1 toolchain |
