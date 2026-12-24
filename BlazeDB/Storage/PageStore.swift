@@ -1083,7 +1083,7 @@ public final class PageStore: @unchecked Sendable {
         // Flush any staged unified batch before an immediate synchronized write so
         // commit ordering stays one writer timeline.
         try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-        try _flushPendingUnifiedBufferedWritesLocked()
+        try _writeCommittedUnifiedPagesLocked()
 
         let txID = UUID()
         try dm.appendBegin(transactionID: txID)
@@ -1101,7 +1101,7 @@ public final class PageStore: @unchecked Sendable {
             // The WAL holds the page now, so its index is taken even if the write below fails.
             logicalPageCount = max(logicalPageCount, page.index + 1)
         }
-        try _flushPendingUnifiedBufferedWritesLocked(adding: pages)
+        try _writeCommittedUnifiedPagesLocked(adding: pages)
         try fileHandle.compatSynchronize()
     }
 
@@ -1116,7 +1116,7 @@ public final class PageStore: @unchecked Sendable {
 
     /// Writes committed pages to the main file, in commit order. If one fails, all stay listed for the next try.
     /// Must be called under barrier on `queue`.
-    internal func _flushPendingUnifiedBufferedWritesLocked(adding pages: [(index: Int, buffer: Data)] = []) throws {
+    internal func _writeCommittedUnifiedPagesLocked(adding pages: [(index: Int, buffer: Data)] = []) throws {
         committedUnifiedWrites += pages
         guard committedUnifiedWrites.isEmpty == false else { return }
         for entry in committedUnifiedWrites {
@@ -1258,7 +1258,7 @@ public final class PageStore: @unchecked Sendable {
         try queue.sync(flags: .barrier) {
             try ensureOpenLocked()
             try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-            try _flushPendingUnifiedBufferedWritesLocked()
+            try _writeCommittedUnifiedPagesLocked()
             // One flush covers the page records and the commit record.
             try wal?.commitPendingGroup()
             try wal?.sync()
@@ -1469,7 +1469,7 @@ public final class PageStore: @unchecked Sendable {
     public func checkpoint() throws {
         try queue.sync(flags: .barrier) {
             try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-            try _flushPendingUnifiedBufferedWritesLocked()
+            try _writeCommittedUnifiedPagesLocked()
             if walMode == .legacy {
                 _ = try _applyCommittedLegacyWALLocked()
             }
@@ -1566,7 +1566,7 @@ public final class PageStore: @unchecked Sendable {
                     }
                     var mainSyncSucceeded = false
                     do {
-                        try _flushPendingUnifiedBufferedWritesLocked()
+                        try _writeCommittedUnifiedPagesLocked()
                         try fileHandle.compatSynchronize()
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: 0, context: ["phase": "close"])
                         mainSyncSucceeded = true

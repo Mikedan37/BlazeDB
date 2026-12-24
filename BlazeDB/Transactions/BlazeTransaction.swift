@@ -147,7 +147,7 @@ public final class BlazeTransaction {
 
         // Earlier unsynchronized writes go first, or they would overwrite these pages later.
         try store._commitPendingUnifiedAutoTransactionIfNeededLocked()
-        try store._flushPendingUnifiedBufferedWritesLocked()
+        try store._writeCommittedUnifiedPagesLocked()
 
         let stagedPages = context.pagesForUnifiedCommit().sorted { $0.key < $1.key }
 
@@ -179,7 +179,7 @@ public final class BlazeTransaction {
         state = .committed
 
         // Phase 3: Apply pages to the main file (WAL is now durable)
-        try store._flushPendingUnifiedBufferedWritesLocked(adding: pages)
+        try store._writeCommittedUnifiedPagesLocked(adding: pages)
 
         // Phase 4: fsync main file
         try store.fileHandle.compatSynchronize()
