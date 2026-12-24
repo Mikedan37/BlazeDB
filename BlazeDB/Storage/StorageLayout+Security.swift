@@ -397,6 +397,18 @@ extension StorageLayout {
         return layout
     }
 
+    /// Before ed458a9d the signed page lists were sorted, and only the unsigned copy had the chain
+    /// order. A chain like [5, 2, 3] read from page 2 gives nothing, so take the order from there.
+    /// The pages stay those that were signed. A chain through page 0 was cut when it was written;
+    /// its list stays as it is.
+    private mutating func takePageOrder(from unsigned: StorageLayout) {
+        for (id, signed) in indexMap where signed.count > 1 && !signed.contains(0) {
+            guard let pages = unsigned.indexMap[id], pages != signed,
+                  pages.sorted() == signed.sorted(), Set(pages).count == pages.count else { continue }
+            indexMap[id] = pages
+        }
+    }
+
     private static func canonicalLayout(from layout: StorageLayout, sortingPages: Bool = false) -> CanonicalStorageLayout {
         return CanonicalStorageLayout(
             indexMap: layout.indexMap
@@ -640,7 +652,9 @@ extension StorageLayout {
                 }
                 do {
                     let canonical = try decoder.decode(CanonicalStorageLayout.self, from: payload)
-                    return StorageLayout.storageLayout(from: canonical)
+                    var resolved = StorageLayout.storageLayout(from: canonical)
+                    resolved.takePageOrder(from: layout)
+                    return resolved
                 } catch let canonicalError {
                     // Only signed bytes may be trusted; same bytes, looser field extraction for legacy canonical shape
                     BlazeLogger.warn("SecureLayout v2: CanonicalStorageLayout decode failed (\(canonicalError.localizedDescription)); trying signed-payload raw normalization")
