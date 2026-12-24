@@ -1467,7 +1467,7 @@ public final class PageStore: @unchecked Sendable {
     }
     #endif
 
-    /// Closes without saving. A failed open must end here, or `deinit` would replay the log of the store that owns the database.
+    /// Closes without saving. A normal close from `deinit` could replay or clear a log that another store owns, or that recovery just failed on.
     private func closeHandlesLocked() {
         wal?.close()
         try? durabilityManager?.close()
