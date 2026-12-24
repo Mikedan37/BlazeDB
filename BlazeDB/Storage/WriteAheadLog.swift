@@ -63,6 +63,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private var nextTransactionID: UInt32 = 1
     /// End of the last commit that was synced. A failed or abandoned group is cut off here.
     private var durableOffset: off_t = 0
+    /// End of the last complete commit that `replayCommits` found.
+    private var committedEnd: off_t = 0
 
     /// Set in the transaction id of commits written by versions that also log deletes. Older
     /// versions ignore the id, and their commits lack this bit: a WAL of theirs can hold a record
@@ -309,6 +311,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// The same records, one element per commit, in commit order.
     func replayCommits() throws -> [Commit] {
+        committedEnd = 0
         guard fd >= 0 else { return [] }
 
         var st = stat()
@@ -367,6 +370,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 ))
                 pending.removeAll()
                 offset = nextOffset
+                committedEnd = off_t(nextOffset)
                 continue
             }
 
@@ -409,6 +413,20 @@ internal final class WriteAheadLog: @unchecked Sendable {
             BlazeLogger.info("WAL replay: recovered \(committed.count) commits")
         }
         return committed
+    }
+
+    /// Cuts off what a crash left behind the last complete commit. Call it after a replay that did not throw,
+    /// before anything is appended: a commit behind a torn record would make it look like damage in the middle.
+    func cutTornTail() throws {
+        guard fd >= 0, currentOffset > committedEnd else { return }
+        guard ftruncate(fd, committedEnd) == 0, fsync(fd) == 0 else {
+            let err = errno
+            throw NSError(domain: "WriteAheadLog", code: Int(err), userInfo: [
+                NSLocalizedDescriptionKey: "Could not cut the torn end off the WAL: \(String(cString: strerror(err)))"
+            ])
+        }
+        currentOffset = committedEnd
+        durableOffset = committedEnd
     }
 
     /// A failure is a torn tail when no later page record exists. A later page record
@@ -455,7 +473,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 if word(start) == walEntryMagic {
                     let data = start + walEntryHeaderSize
                     let length = Int(word(start + 8))
-                    if length <= bytes.count - data, checksum(data, length) == word(start + 12) { return true }
+                    // The limit only keeps a crafted log from making this slow. Pages have 4096 bytes.
+                    if length <= min(bytes.count - data, 1 << 16), checksum(data, length) == word(start + 12) { return true }
                 } else if word(start) == walCommitMagic {
                     let next = start + walCommitRecordSize
                     if next + 4 <= bytes.count, word(next) == walEntryMagic, checksum(start, 16) == word(start + 16) { return true }

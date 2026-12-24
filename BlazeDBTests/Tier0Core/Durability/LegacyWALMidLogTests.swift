@@ -161,6 +161,40 @@ final class LegacyWALMidLogTests: XCTestCase {
         XCTAssertEqual(try reopened.fetchAll().compactMap { $0.storage["value"]?.intValue }.sorted(), Array(0..<5))
     }
 
+    /// Open keeps the log until the catalog is saved, and can write to it before that. A commit behind a torn
+    /// record would make the next replay refuse the log, or lose that commit.
+    func testCommitsAfterATornTailCanBeReplayed() throws {
+        let storeURL = tempDir.appendingPathComponent("torn.blazedb")
+        let walURL = tempDir.appendingPathComponent("torn.wal")
+        let key = SymmetricKey(size: .bits256)
+        func open() throws -> PageStore { try PageStore(fileURL: storeURL, key: key, catalogOwnsWAL: true) }
+
+        let store = try open()
+        for page in 0..<2 {
+            try store.writePageUnsynchronized(index: page, plaintext: Data("page \(page)".utf8))
+            try store.synchronize()
+        }
+        store.simulateCrashForTests()
+        let log = try Data(contentsOf: walURL)
+        let stride = 16 + 4096 + WriteAheadLog.commitRecordSize
+        XCTAssertEqual(log.count, 2 * stride)
+        let files = try Data(contentsOf: storeURL)
+
+        for torn in [1, 2, 4, 10, 16, 100, 4096, 4120, stride - 1] {
+            try files.write(to: storeURL)
+            try log.prefix(stride + torn).write(to: walURL)
+            let recovered = try open()
+            try recovered.writePageUnsynchronized(index: 5, plaintext: Data("later".utf8))
+            try recovered.synchronize()
+            recovered.simulateCrashForTests()
+
+            let reopened = try open()
+            defer { reopened.simulateCrashForTests() }
+            XCTAssertEqual(try reopened.readPage(index: 0), Data("page 0".utf8), "\(torn) torn bytes")
+            XCTAssertEqual(try reopened.readPage(index: 5), Data("later".utf8), "\(torn) torn bytes")
+        }
+    }
+
     private static func cause(of error: Error) -> Error {
         if case BlazeDBError.transactionFailed(_, let underlying?) = error { return cause(of: underlying) }
         return error
