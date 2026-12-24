@@ -587,7 +587,10 @@ public final class PageStore: @unchecked Sendable {
         recoveredCommits = commits.filter(\.logsDeletes).map(\.pages)
         // A store opened on its own has no catalog to wait for. A collection created on it can still
         // use the commits.
-        if catalogOwnsWAL, !recoveredCommits.isEmpty { return }
+        if catalogOwnsWAL, !recoveredCommits.isEmpty {
+            try wal.cutTornTail()
+            return
+        }
         try wal.clear()
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (legacy)")
     }
