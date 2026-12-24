@@ -342,13 +342,13 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 let computedRecordCRC = crc32Checksum(Data(record.prefix(16)))
                 let nextOffset = offset + walCommitRecordSize
                 guard computedRecordCRC == recordCRC else {
-                    try stopOrThrowMidLog(fileSize: fileSize, after: nextOffset, reason: "commit CRC mismatch at offset \(offset)")
+                    try stopOrThrowMidLog(fileSize: fileSize, failedAt: offset, next: nextOffset, reason: "commit CRC mismatch at offset \(offset)")
                     break
                 }
                 let pageCount = Int(record.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian })
                 let chainCRC = record.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian }
                 guard pageCount > 0, pageCount <= pending.count else {
-                    try stopOrThrowMidLog(fileSize: fileSize, after: nextOffset, reason: "commit page count \(pageCount) does not match \(pending.count) open records")
+                    try stopOrThrowMidLog(fileSize: fileSize, failedAt: offset, next: nextOffset, reason: "commit page count \(pageCount) does not match \(pending.count) open records")
                     break
                 }
                 let group = pending.suffix(pageCount)
@@ -357,7 +357,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
                     chainInput.append(page.raw)
                 }
                 guard crc32Checksum(chainInput) == chainCRC else {
-                    try stopOrThrowMidLog(fileSize: fileSize, after: nextOffset, reason: "commit chain CRC mismatch at offset \(offset)")
+                    try stopOrThrowMidLog(fileSize: fileSize, failedAt: offset, next: nextOffset, reason: "commit chain CRC mismatch at offset \(offset)")
                     break
                 }
                 let txnID = record.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }
@@ -390,12 +390,13 @@ internal final class WriteAheadLog: @unchecked Sendable {
             let storedCRC = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian }
             let entryEnd = offset + walEntryHeaderSize + dataLen
             guard entryEnd <= fileSize else {
-                BlazeLogger.warn("WAL replay: entry at offset \(offset) truncated, discarding open group")
+                // A crash cuts the last record short. A damaged length field looks the same.
+                try stopOrThrowMidLog(fileSize: fileSize, failedAt: offset, next: entryEnd, reason: "entry at offset \(offset) truncated")
                 break
             }
             let entryData = try readExact(count: dataLen, at: off_t(offset + walEntryHeaderSize), operation: "wal_pread_data")
             guard crc32Checksum(entryData) == storedCRC else {
-                try stopOrThrowMidLog(fileSize: fileSize, after: entryEnd, reason: "CRC mismatch at offset \(offset)")
+                try stopOrThrowMidLog(fileSize: fileSize, failedAt: offset, next: entryEnd, reason: "CRC mismatch at offset \(offset)")
                 break
             }
             var raw = header
@@ -411,9 +412,10 @@ internal final class WriteAheadLog: @unchecked Sendable {
     }
 
     /// A failure is a torn tail when no later page record exists. A later page record
-    /// means the failure is in the middle of the log.
-    private func stopOrThrowMidLog(fileSize: Int, after offset: Int, reason: String) throws {
-        if try containsLaterPageRecord(fileSize: fileSize, from: offset) {
+    /// means the failure is in the middle of the log: `offset` is the record that failed,
+    /// `next` is where the following one starts if its length is right.
+    private func stopOrThrowMidLog(fileSize: Int, failedAt offset: Int, next: Int, reason: String) throws {
+        if try containsLaterPageRecord(fileSize: fileSize, from: next) || containsIntactRecord(fileSize: fileSize, from: offset) {
             BlazeLogger.error("WAL replay: \(reason) with later page records")
             throw WALError.midLogCorruption
         }
@@ -436,6 +438,31 @@ internal final class WriteAheadLog: @unchecked Sendable {
             return false
         }
         return false
+    }
+
+    /// Searches every position, because a damaged length field hides where the next record starts.
+    /// Finds a page record whose checksum matches, or a commit record that another page record follows.
+    private func containsIntactRecord(fileSize: Int, from offset: Int) throws -> Bool {
+        let rest = try readExact(count: fileSize - offset, at: off_t(offset), operation: "wal_pread_magic")
+        return rest.withUnsafeBytes { bytes in
+            func word(_ position: Int) -> UInt32 {
+                bytes.loadUnaligned(fromByteOffset: position, as: UInt32.self).littleEndian
+            }
+            func checksum(_ start: Int, _ count: Int) -> UInt32 {
+                crc32Checksum(Data(bytes[start..<(start + count)]))
+            }
+            for start in 0..<max(0, bytes.count - walEntryHeaderSize) {
+                if word(start) == walEntryMagic {
+                    let data = start + walEntryHeaderSize
+                    let length = Int(word(start + 8))
+                    if length <= bytes.count - data, checksum(data, length) == word(start + 12) { return true }
+                } else if word(start) == walCommitMagic {
+                    let next = start + walCommitRecordSize
+                    if next + 4 <= bytes.count, word(next) == walEntryMagic, checksum(start, 16) == word(start + 16) { return true }
+                }
+            }
+            return false
+        }
     }
 
     /// Callers ask only for bytes inside the file size, so a short read is a failure and not the end of the log.
