@@ -1623,6 +1623,19 @@ public final class DynamicCollection {
             }
         }
         
+        /// Removes the id from the entry that `record` has in each secondary index. Call it as a writer.
+        private func removeFromSecondaryIndexes(id: UUID, record: BlazeDataRecord) {
+            // Changed in place, over a copy of the names: a second reference to an index would make
+            // the change copy all of it.
+            for compound in Array(secondaryIndexes.keys) {
+                let key = CompoundIndexKey.fromFields(record.storage, fields: compound.components(separatedBy: "+"))
+                secondaryIndexes[compound]?[key]?.remove(id)
+                if secondaryIndexes[compound]?[key]?.isEmpty == true {
+                    secondaryIndexes[compound]?.removeValue(forKey: key)
+                }
+            }
+        }
+
         internal func _deleteNoSync(id: UUID, record: BlazeDataRecord? = nil) throws {
             // Capture a snapshot of indexMap to avoid concurrent modification issues
             // This prevents crashes when indexMap is being modified by other threads
@@ -1643,27 +1656,9 @@ public final class DynamicCollection {
                 // OPTIMIZATION: Only fetch record if we have indexes to update
                 let recordToUse = record ?? (try? _fetchNoSync(id: id))
                 
-                if !secondaryIndexes.isEmpty, let record = recordToUse {
-                    let oldDoc = record.storage
-                    for (compound, _) in secondaryIndexes {
-                        let fields = compound.components(separatedBy: "+")
-                        let oldKey = CompoundIndexKey.fromFields(oldDoc, fields: fields)
-                        if var inner = secondaryIndexes[compound] {
-                            if var set = inner[oldKey] {
-                                set.remove(id)
-                                if set.isEmpty {
-                                    inner.removeValue(forKey: oldKey)
-                                } else {
-                                    inner[oldKey] = set
-                                }
-                                secondaryIndexes[compound] = inner
-                            }
-                        }
-                    }
-                }
-                
-                // Deindex from B-tree indexes
                 if let record = recordToUse {
+                    removeFromSecondaryIndexes(id: id, record: record)
+                    // Deindex from B-tree indexes
                     btreeIndexManager.deindexRecord(id: id, fields: record.storage)
                 }
                 
@@ -1767,9 +1762,12 @@ public final class DynamicCollection {
                     // Trigger automatic GC (Phase 4)
                     gcManager.onTransactionCommit()
                     
-                    // Deindex from B-tree indexes before removing from indexMap
-                    // Get the record fields if we have them, otherwise fetch
-                    if let recordToDeindex = record ?? (try? _fetchNoSync(id: id)) {
+                    // Remove from the indexes before removing from indexMap, which the fetch needs.
+                    // `record` was read before this write, so the secondary indexes can have the id
+                    // under newer values. With such indexes it is only the fallback for the stored record.
+                    let known = secondaryIndexes.isEmpty ? record : nil
+                    if let recordToDeindex = known ?? (try? _fetchNoSync(id: id)) ?? record {
+                        removeFromSecondaryIndexes(id: id, record: recordToDeindex)
                         btreeIndexManager.deindexRecord(id: id, fields: recordToDeindex.storage)
                     }
                     
