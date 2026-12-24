@@ -37,6 +37,13 @@ final class SavepointLifetimeTests: XCTestCase {
         try FileManager.default.contentsOfDirectory(atPath: tempDir.path).filter { $0.contains("txn_in_progress") }
     }
 
+    /// Leaves a file behind as a crash in a transaction with a savepoint would.
+    private func plantFile(for db: BlazeDBClient) throws -> String {
+        let name = db.transactionBackupURL.lastPathComponent + ".planted"
+        try Data([1]).write(to: tempDir.appendingPathComponent(name))
+        return name
+    }
+
     private func assertNoSavepoint(_ db: BlazeDBClient, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertThrowsError(
             try db.rollbackToSavepoint("s"), "the savepoint belongs to an earlier transaction", file: file, line: line
@@ -129,6 +136,82 @@ final class SavepointLifetimeTests: XCTestCase {
         XCTAssertEqual(try ids(other), [])
     }
 
+    func testCommitCleansTheFolderOnlyAfterASavepoint() throws {
+        try checkFolderIsCleanedOnlyAfterASavepoint { try $0.commitTransaction() }
+    }
+
+    func testRollbackCleansTheFolderOnlyAfterASavepoint() throws {
+        try checkFolderIsCleanedOnlyAfterASavepoint { try $0.rollbackTransaction() }
+    }
+
+    private func checkFolderIsCleanedOnlyAfterASavepoint(after end: (BlazeDBClient) throws -> Void) throws {
+        let db = try open()
+        defer { try? db.close() }
+        let planted = try plantFile(for: db)
+        try db.beginTransaction()
+        try end(db)
+        XCTAssertEqual(try transactionFiles(), [planted], "no savepoint yet")
+
+        try db.beginTransaction()
+        try db.savepoint("s")
+        try end(db)
+        XCTAssertEqual(try transactionFiles(), [])
+
+        _ = try plantFile(for: db)
+        try db.beginTransaction()
+        try end(db)
+        XCTAssertEqual(try transactionFiles(), [planted], "the savepoint was in the transaction before")
+    }
+
+    func testNoFileIsLeftOfASavepointThatFailedHalfway() throws {
+        let db = try open()
+        defer { try? db.close() }
+        // A file name has at most 255 bytes: this one fits the copy of the data, but not the ".meta" copy.
+        let prefix = db.transactionBackupURL.lastPathComponent + "."
+        let name = String(repeating: "s", count: 255 - prefix.utf8.count)
+        try db.beginTransaction()
+        XCTAssertThrowsError(try db.savepoint(name))
+        XCTAssertTrue(try transactionFiles().contains(prefix + name), "the data was copied before the failure")
+        try db.commitTransaction()
+        XCTAssertEqual(try transactionFiles(), [])
+    }
+
+    func testNoFileIsLeftAfterASecondBeginThatThrows() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.beginTransaction()
+        try db.savepoint("s")
+        XCTAssertThrowsError(try db.beginTransaction())
+        try db.commitTransaction()
+        XCTAssertEqual(try transactionFiles(), [])
+    }
+
+    /// Releasing a savepoint removes only the copy of the data, not the ".meta" copy.
+    func testNoFileIsLeftOfAReleasedSavepoint() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.beginTransaction()
+        try db.savepoint("s")
+        try db.releaseSavepoint("s")
+        try db.commitTransaction()
+        XCTAssertEqual(try transactionFiles(), [])
+    }
+
+    /// A leftover backup file is enough for `savepoint()` to run.
+    func testSavepointTakenOutsideATransactionEndsWithTheNextOne() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try Data([1]).write(to: db.transactionBackupURL)
+        try db.savepoint("s")
+        try db.beginTransaction()
+        try db.commitTransaction()
+
+        try db.beginTransaction()
+        assertNoSavepoint(db)
+        try db.commitTransaction()
+        XCTAssertEqual(try transactionFiles(), [])
+    }
+
     // MARK: - A commit or rollback that throws
 
     #if DEBUG
@@ -165,6 +248,19 @@ final class SavepointLifetimeTests: XCTestCase {
         try db.rollbackToSavepoint("s")
         try db.commitTransaction()
         XCTAssertEqual(try ids(db), [first])
+    }
+
+    func testNoFileIsLeftWhenOnlyTheSecondCommitSucceeds() throws {
+        defer { PageStore._setSynchronizeFailureForTests(false) }
+        let db = try open()
+        defer { try? db.close() }
+        try db.beginTransaction()
+        try db.savepoint("s")
+        PageStore._setSynchronizeFailureForTests(true)
+        XCTAssertThrowsError(try db.commitTransaction())
+        PageStore._setSynchronizeFailureForTests(false)
+        try db.commitTransaction()
+        XCTAssertEqual(try transactionFiles(), [])
     }
     #endif
 }
