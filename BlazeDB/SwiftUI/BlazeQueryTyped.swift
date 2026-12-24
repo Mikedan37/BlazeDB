@@ -108,7 +108,7 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
     }
 
     private func subscribeToChanges(db: BlazeDBClient) {
-        changeObserverToken = db.observe { [refreshSink] _ in
+        changeObserverToken = db.observeForRefresh { [refreshSink] in
             refreshSink.notifyChange()
         }
     }

@@ -80,11 +80,11 @@ private final class BlazeLiveQueryRefreshSink: @unchecked Sendable {
 /// - After writes, delivery follows internal change-notification batching (~50ms), then
 ///   ``refresh()`` → ``onResults``. Callback order matches commit order of batched flushes,
 ///   not individual sub-millisecond writes.
-/// - Writes in a transaction trigger a ``refresh()`` only after the commit. Writes that are rolled
-///   back trigger none.
-/// - A ``refresh()`` that runs for another reason while a transaction is open on the same client
-///   reads that transaction's uncommitted rows. If it is then rolled back, they stay in the last
-///   delivered result until the next ``refresh()``.
+/// - Writes in a transaction trigger a ``refresh()`` only after the commit.
+/// - A ``refresh()`` that runs for another reason while a transaction or a call that writes several
+///   records is open on the same client reads its uncommitted rows. When such rows are taken back, by a
+///   rollback, also to a savepoint, or because that call throws, every started live query on that client
+///   refreshes once more, in the same ~50ms batch as change notifications.
 /// - There is no guarantee that intermediate query states are delivered when writes arrive
 ///   faster than the batch window; the last refresh reflects storage at query time.
 ///
@@ -190,7 +190,7 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
     /// then synchronously calls ``refresh()`` for an initial snapshot.
     public func start() {
         stop()
-        observerToken = db.observe { [refreshSink] _ in
+        observerToken = db.observeForRefresh { [refreshSink] in
             refreshSink.notifyChange()
         }
         refresh()

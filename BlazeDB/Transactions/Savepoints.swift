@@ -350,6 +350,7 @@ extension BlazeDBClient {
         // NOTE: Thread.sleep is intentional for file system synchronization in synchronous context.
         Thread.sleep(forTimeInterval: 0.02)
         
+        ChangeNotificationManager.shared.notifyRollback(of: self)
         BlazeLogger.info("Rolled back to savepoint '\(name)' (indexMap.count=\(expectedCount))")
     }
     

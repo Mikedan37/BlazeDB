@@ -204,14 +204,19 @@ public final class DynamicCollection {
     /// Every single step was durable when it returned, so the catalog in memory is right as it is. Records the
     /// write added are deleted again. Updates and deletes it made stay: the old contents are gone, and
     /// listing a deleted record again would hand its pages to the next insert while the catalog names them.
-    internal func undoFailedWrite(backTo backup: [UUID: [Int]]) {
+    ///
+    /// Returns whether it deleted a record.
+    internal func undoFailedWrite(backTo backup: [UUID: [Int]]) -> Bool {
+        var deletedAny = false
         for id in indexMap.keys where backup[id] == nil {
             do {
                 try _deleteNoSync(id: id)
+                deletedAny = true
             } catch {
                 BlazeLogger.error("Could not remove \(id) after the write that added it failed: \(error)")
             }
         }
+        return deletedAny
     }
 
     /// Whether every page the catalog names for this record is empty. That is what 2.8.2 left when it was
@@ -2079,7 +2084,9 @@ public final class DynamicCollection {
 
         /// Permanently removes the specified soft-deleted records. Passing nil
         /// preserves the public API's "purge all" behavior.
-        internal func purge(ids: Set<UUID>?) throws {
+        ///
+        /// `onDelete` is called after each delete, because the deletes stay when this throws at the end.
+        internal func purge(ids: Set<UUID>?, onDelete: (UUID) -> Void = { _ in }) throws {
             try queue.sync(flags: .barrier) {
                 // Use snapshot to avoid concurrent modification issues
                 // Note: We're in a barrier block, but still use snapshot for safety
@@ -2092,6 +2099,7 @@ public final class DynamicCollection {
                         if let record = try _fetchNoSync(id: id),
                            let isDeleted = record.storage["isDeleted"]?.boolValue, isDeleted {
                             try _deleteNoSync(id: id)
+                            onDelete(id)
                         }
                     } catch {
                         // CRITICAL: Collect errors instead of silently suppressing them
