@@ -80,6 +80,11 @@ private final class BlazeLiveQueryRefreshSink: @unchecked Sendable {
 /// - After writes, delivery follows internal change-notification batching (~50ms), then
 ///   ``refresh()`` → ``onResults``. Callback order matches commit order of batched flushes,
 ///   not individual sub-millisecond writes.
+/// - Writes in a transaction trigger a ``refresh()`` only after the commit. Writes that are rolled
+///   back trigger none.
+/// - A ``refresh()`` that runs for another reason while a transaction is open on the same client
+///   reads that transaction's uncommitted rows. If it is then rolled back, they stay in the last
+///   delivered result until the next ``refresh()``.
 /// - There is no guarantee that intermediate query states are delivered when writes arrive
 ///   faster than the batch window; the last refresh reflects storage at query time.
 ///
