@@ -258,10 +258,11 @@ final class FileIntegrityTests: XCTestCase {
             try fileIntegrityDB().persist()
         }
         
-        // Check for leftover temp files (atomic write creates .tmp files)
+        // Check for leftover temp files (atomic write creates .tmp files). Only this database's: the folder is shared,
+        // and a test run that was killed can leave files of other databases in it.
         let dir = metaURL.deletingLastPathComponent()
         let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-        let tempFiles = contents.filter { $0.contains(".meta.") && $0.contains("tmp") }
+        let tempFiles = contents.filter { $0.contains(metaURL.lastPathComponent + ".") && $0.contains("tmp") }
         
         XCTAssertTrue(tempFiles.isEmpty, 
                      "Should not have leftover temp files: \(tempFiles)")
