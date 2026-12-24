@@ -6,7 +6,7 @@ import Foundation
 public class TypeSafeQueryBuilder<T: BlazeStorable> {
     private let db: BlazeDBClient
     private var filters: [(BlazeDataRecord) -> Bool] = []
-    private var sortField: String?
+    private var sortProperty: StoredProperty<T>?
     private var sortDescending: Bool = false
     private var limitValue: Int?
     private var offsetValue: Int?
@@ -20,9 +20,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (String fields)
     @discardableResult
     public func `where`<V: Equatable>(_ keyPath: KeyPath<T, V>, equals value: V) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let fieldValue = record.storage[fieldName] else { return false }
+            guard let fieldValue = Self.value(of: property, in: record) else { return false }
             
             // Convert and compare based on type
             if let v = value as? String, let recordValue = fieldValue.stringValue {
@@ -45,9 +45,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (Comparable fields)
     @discardableResult
     public func `where`<V: Comparable>(_ keyPath: KeyPath<T, V>, greaterThan value: V) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let fieldValue = record.storage[fieldName] else { return false }
+            guard let fieldValue = Self.value(of: property, in: record) else { return false }
             
             if let v = value as? Int, let recordValue = fieldValue.intValue {
                 return recordValue > v
@@ -65,9 +65,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (less than)
     @discardableResult
     public func `where`<V: Comparable>(_ keyPath: KeyPath<T, V>, lessThan value: V) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let fieldValue = record.storage[fieldName] else { return false }
+            guard let fieldValue = Self.value(of: property, in: record) else { return false }
             
             if let v = value as? Int, let recordValue = fieldValue.intValue {
                 return recordValue < v
@@ -91,10 +91,10 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// `where(_:equals:)`, which treats a missing field as a non-match.
     @discardableResult
     public func `where`<V: Equatable>(_ keyPath: KeyPath<T, V>, notEquals value: V) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
             // Match string-based semantics: a missing field counts as "not equal"
-            guard let fieldValue = record.storage[fieldName] else { return true }
+            guard let fieldValue = Self.value(of: property, in: record) else { return true }
 
             if let v = value as? String, let recordValue = fieldValue.stringValue {
                 return recordValue != v
@@ -116,9 +116,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (greater than or equal)
     @discardableResult
     public func `where`<V: Comparable>(_ keyPath: KeyPath<T, V>, greaterThanOrEqual value: V) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let fieldValue = record.storage[fieldName] else { return false }
+            guard let fieldValue = Self.value(of: property, in: record) else { return false }
 
             if let v = value as? Int, let recordValue = fieldValue.intValue {
                 return recordValue >= v
@@ -136,9 +136,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (less than or equal)
     @discardableResult
     public func `where`<V: Comparable>(_ keyPath: KeyPath<T, V>, lessThanOrEqual value: V) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let fieldValue = record.storage[fieldName] else { return false }
+            guard let fieldValue = Self.value(of: property, in: record) else { return false }
 
             if let v = value as? Int, let recordValue = fieldValue.intValue {
                 return recordValue <= v
@@ -156,9 +156,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (string contains)
     @discardableResult
     public func `where`(_ keyPath: KeyPath<T, String>, contains substring: String) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let stringValue = record.storage[fieldName]?.stringValue else { return false }
+            guard let stringValue = Self.value(of: property, in: record)?.stringValue else { return false }
             return stringValue.contains(substring)
         }
         return self
@@ -167,9 +167,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (string optional contains)
     @discardableResult
     public func `where`(_ keyPath: KeyPath<T, String?>, contains substring: String) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let stringValue = record.storage[fieldName]?.stringValue else { return false }
+            guard let stringValue = Self.value(of: property, in: record)?.stringValue else { return false }
             return stringValue.contains(substring)
         }
         return self
@@ -178,9 +178,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter by KeyPath (value in array)
     @discardableResult
     public func `where`<V: Equatable>(_ keyPath: KeyPath<T, V>, in values: [V]) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            guard let fieldValue = record.storage[fieldName] else { return false }
+            guard let fieldValue = Self.value(of: property, in: record) else { return false }
 
             for v in values {
                 if let s = v as? String, fieldValue.stringValue == s { return true }
@@ -197,10 +197,10 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter records where field is nil (key absent from storage)
     @discardableResult
     public func whereNil<V>(_ keyPath: KeyPath<T, V?>) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         // Match string-based semantics: checks key absence, not .null value
         filters.append { record in
-            record.storage[fieldName] == nil
+            Self.value(of: property, in: record) == nil
         }
         return self
     }
@@ -208,9 +208,9 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Filter records where field is not nil (key present in storage)
     @discardableResult
     public func whereNotNil<V>(_ keyPath: KeyPath<T, V?>) -> Self {
-        let fieldName = extractFieldName(from: keyPath)
+        let property = StoredProperty(keyPath)
         filters.append { record in
-            record.storage[fieldName] != nil
+            Self.value(of: property, in: record) != nil
         }
         return self
     }
@@ -230,7 +230,7 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
     /// Sort by KeyPath
     @discardableResult
     public func orderBy<V>(_ keyPath: KeyPath<T, V>, descending: Bool = false) -> Self {
-        sortField = extractFieldName(from: keyPath)
+        sortProperty = StoredProperty(keyPath)
         sortDescending = descending
         return self
     }
@@ -262,7 +262,7 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
         }
         
         // Apply sort
-        if let field = sortField {
+        if let field = sortProperty?.name(example: { try? firstRow() }) {
             query = query.orderBy(field, descending: sortDescending)
         }
         
@@ -287,7 +287,7 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
             query = query.where(filter)
         }
         
-        if let field = sortField {
+        if let field = sortProperty?.name(example: { try? firstRow() }) {
             query = await query.orderBy(field, descending: sortDescending)
         }
         
@@ -338,24 +338,17 @@ public class TypeSafeQueryBuilder<T: BlazeStorable> {
         try await self.all().count
     }
     
-    // MARK: - KeyPath Field Name Extraction
-    
-    private func extractFieldName<V>(from keyPath: KeyPath<T, V>) -> String {
-        // Use Mirror to extract property name from KeyPath
-        _ = Mirror(reflecting: keyPath)  // Mirror introspection (kept for potential future use)
-        
-        // Try to get the field name from the KeyPath
-        // This is a best-effort approach
-        let pathString = "\(keyPath)"
-        
-        // KeyPath format is usually like: \TypeName.fieldName
-        if let dotIndex = pathString.lastIndex(of: ".") {
-            let fieldName = String(pathString[pathString.index(after: dotIndex)...])
-            return fieldName
-        }
-        
-        // Fallback: use the keyPath description
-        return pathString
+    // MARK: - Fields of Key Paths
+
+    private static func value(of property: StoredProperty<T>, in record: BlazeDataRecord) -> BlazeDocumentField? {
+        property.name(example: { try? T.fromBlazeRecord(record) }).flatMap { record.storage[$0] }
+    }
+
+    /// Any stored value of this type. Only needed to sort on older systems, see ``StoredProperty``.
+    private func firstRow() throws -> T? {
+        let rows = TypedRows<T>()
+        let records = try db.query().where(rows.accepts).where { (try? T.fromBlazeRecord($0)) != nil }.limit(1).all()
+        return try records.first.map(T.fromBlazeRecord)
     }
 }
 

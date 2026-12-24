@@ -147,7 +147,7 @@ Know these limits first:
 
 - **In 2.8.2, use it only when the database holds one model type.** Typed reads, and the SwiftUI lists, also return records of another type when all its fields match, for example a `Tag` as a `Folder` when both have only a name. Saving such a value replaces the other record. The default API does not have this problem, and the next release fixes it.
 - **In 2.8.2, comparisons of dates find nothing**, as in `.where(\.due, greaterThan: date)`. The next release fixes this too.
-- **Key paths need iOS and tvOS 16.4, watchOS 9.4 or macOS 13.3.** On older systems such a query finds nothing. Use the default API there.
+- **In 2.8.2, key paths need iOS and tvOS 16.4 or watchOS 9.4.** On older systems such a query finds nothing. Use the default API there. The next release fixes this as well.
 
 ### SwiftUI (default path)
 

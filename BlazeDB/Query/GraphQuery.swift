@@ -585,19 +585,15 @@ public final class GraphQuery<T> {
 
     // MARK: - Internal Helpers
     
+    /// Without a name the graph has no such field, and `toPoints()` returns no points.
     private func extractFieldName<Value>(from keyPath: KeyPath<T, Value>) -> String {
-        // Use Mirror to extract property name from KeyPath
-        // This is a best-effort approach (same as QueryBuilderKeyPath)
-        let pathString = "\(keyPath)"
-        
-        // KeyPath format is usually like: \TypeName.fieldName
-        if let dotIndex = pathString.lastIndex(of: ".") {
-            let fieldName = String(pathString[pathString.index(after: dotIndex)...])
-            return fieldName
-        }
-        
-        // Fallback: use the keyPath description
-        return pathString
+        StoredProperty(keyPath).name(example: { [collection] in
+            for record in (try? collection.fetchAll()) ?? [] {
+                if let model = T.self as? any BlazeStorable.Type, let row = try? model.fromBlazeRecord(record) as? T { return row }
+                if let model = T.self as? any BlazeDocument.Type, let row = try? model.init(from: record) as? T { return row }
+            }
+            return nil
+        }) ?? ""
     }
     
     /// The single grouped value as its Swift type, or nil if it is missing or not a scalar

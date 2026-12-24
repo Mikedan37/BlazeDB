@@ -63,9 +63,9 @@ Use these words consistently:
 The root README summarizes this table. This document remains the detailed matrix.
 
 ### macOS
-- **Minimum:** macOS 14.0 (2.8.2 and older: macOS 15.0)
+- **Minimum:** macOS 12.0 (2.8.2 and older: macOS 15.0)
 - **Status:** Fully supported
-- **Notes:** All features available. CI runs the tests on macOS 15. macOS 14 is compile-tested: the compiler refuses any system API that is newer than the minimum.
+- **Notes:** All features available. CI runs the tests on macOS 15. macOS 12 to 14 are compile-tested: the compiler refuses any system API that is newer than the minimum.
 
 ### iOS
 - **Minimum:** iOS 15.0

@@ -206,7 +206,7 @@ Additional example files in `Examples/` (`.swift` files) are standalone referenc
 
 | Platform | Status | CI | Notes |
 | -------- | ------ | -- | ----- |
-| macOS 14+ | Stable | Primary blocking lane on macOS 15 (`ci.yml`) | Xcode Swift |
+| macOS 12+ | Stable | Primary blocking lane on macOS 15 (`ci.yml`) | Xcode Swift |
 | iOS 15+ | Stable | Xcode builds | |
 | watchOS 8+ | Stable | Declared in Package.swift | Limited CI |
 | tvOS 15+ | Stable | Declared in Package.swift | Limited CI |
