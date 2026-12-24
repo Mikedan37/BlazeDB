@@ -8,7 +8,7 @@ Verified against `Package.swift`, `.github/workflows/ci.yml`, and [COMPATIBILITY
 
 | Platform | Declared in Package.swift | Runtime engine tests in PR CI | Notes |
 |----------|---------------------------|-------------------------------|--------|
-| macOS 15+ | Yes | Yes (Tier0, Tier1, CLI) | Primary contributor path |
+| macOS 14+ (2.8.2: macOS 15+) | Yes | Yes, on macOS 15 (Tier0, Tier1, CLI) | Primary contributor path. macOS 14 is compile-tested |
 | Linux (incl. aarch64) | Yes | Yes (Tier0 on PR; Tier1 on nightly) | `BLAZEDB_LINUX_CORE` disables some advanced surfaces |
 | iOS, watchOS, tvOS | Yes | Compile + KMM iOS simulator smoke | Not full host Tier0 on device in PR gate |
 | visionOS | Yes | No, the build step is skipped | The SwiftUI property wrappers are not available there yet |

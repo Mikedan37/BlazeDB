@@ -320,7 +320,7 @@ blazeTargets += [
 let package = Package(
     name: "BlazeDB",
     platforms: [
-        .macOS(.v15),
+        .macOS(.v14),
         .iOS(.v15),
         .watchOS(.v8),
         .tvOS(.v15),
