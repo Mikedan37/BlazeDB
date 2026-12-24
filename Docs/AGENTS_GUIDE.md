@@ -148,7 +148,7 @@ let db = AppDatabase.shared.db
 ```
 
 **Important Notes:**
-- Password must be 8+ characters
+- Password must have 12 or more characters, with an uppercase letter, a lowercase letter and a number
 - Database is encrypted by default (AES-256-GCM)
 - Database is created if it doesn't exist
 - Database is opened if it already exists

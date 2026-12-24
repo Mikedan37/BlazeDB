@@ -202,6 +202,39 @@ final class DamagedCatalogTests: XCTestCase {
         XCTAssertEqual(report.recoveredRecords, 5)
     }
 
+    /// An app asks for the password again after this error, and offers a recovery after `corruptedData`.
+    func testWrongPasswordIsPasswordMismatchOnEveryOpen() throws {
+        let other = "Another-Password-2026!"
+        func assertMismatch(_ cause: String, line: UInt = #line, _ open: () throws -> BlazeDBClient) {
+            XCTAssertThrowsError(try open().close(), cause, line: line) { error in
+                guard case BlazeDBError.passwordMismatch = error else {
+                    return XCTFail("\(cause): \(error)", line: line)
+                }
+                for part in ["password", ".meta", ".salt"] {
+                    XCTAssertTrue(error.localizedDescription.contains(part), error.localizedDescription, line: line)
+                }
+            }
+        }
+        try seed()
+        let before = try files()
+        assertMismatch("the first open in a process") { try open(url, password: other) }
+        XCTAssertEqual(try files(), before)
+
+        try open(url).close()
+        assertMismatch("an open after a successful one") { try BlazeDBClient(name: "app", fileURL: url, password: other) }
+
+        // The password is checked with these two files, so a change to them looks the same.
+        let catalog = try Data(contentsOf: meta)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: catalog) as? [String: Any])
+        object["signature"] = Data(count: 32).base64EncodedString()
+        try JSONSerialization.data(withJSONObject: object).write(to: meta)
+        assertMismatch("a changed catalog") { try open(url) }
+        try catalog.write(to: meta)
+
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("app.salt"))
+        assertMismatch("a lost salt") { try open(url) }
+    }
+
     func testRecoveryWithWrongPasswordLeavesNothingBehind() throws {
         try seed()
         try FileManager.default.removeItem(at: meta)

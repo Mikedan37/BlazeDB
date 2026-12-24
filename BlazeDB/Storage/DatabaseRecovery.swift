@@ -22,13 +22,14 @@ import Crypto
 
 extension StorageLayout {
     /// The error an open reports when the catalog could not be loaded.
+    /// `passwordMismatch` when no key made from the password fits its signature.
     /// A damaged catalog is `corruptedData`. One that cannot be read right now is
     /// `permissionDenied`: on iOS that is a locked device, and opening again later works.
     static func openFailure(for error: Error, metaURL: URL) -> Error {
         let nsError = error as NSError
         if nsError.domain == "StorageLayout" {
-            // 1: signature mismatch, usually a wrong password. 9001: forensics fail-fast.
-            guard nsError.code != 1, nsError.code != 9001 else { return error }
+            // 1: signature mismatch. 9001: the same, found by the forensics mode.
+            guard nsError.code != 1, nsError.code != 9001 else { return BlazeDBError.passwordMismatch }
             return BlazeDBError.corruptedData(
                 location: metaURL.path,
                 reason: "the catalog cannot be decoded (\(nsError.localizedDescription)); no file was changed"
