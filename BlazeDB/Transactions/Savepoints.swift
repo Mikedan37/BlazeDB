@@ -198,6 +198,10 @@ extension BlazeDBClient {
             throw BlazeDBError.transactionFailed("Savepoint '\(name)' checkpoint file not found")
         }
         
+        // The restored file is not locked until it is open again.
+        let swapLock = try FileSwapLock(for: fileURL, operation: "rollbackToSavepoint")
+        defer { swapLock.release() }
+
         // Store reference to old collection to reset its unsavedChanges
         let oldCollection = self.collection
         
@@ -213,6 +217,10 @@ extension BlazeDBClient {
         // Restore database state from savepoint
         // Note: We can't set collection to nil (it's non-optional), but reloadFromDisk() will replace it
         // The old collection will be deallocated after reloadFromDisk() assigns a new one
+        // If anything below fails, this client writes to a file that is gone. Only the backup of the
+        // whole transaction is good then: refuse everything until the next open restores it.
+        var reloaded = false
+        defer { if !reloaded { transactionRecoveryRequired = true } }
         try FileManager.default.removeItem(at: fileURL)
         try FileManager.default.copyItem(at: savepointURL, to: fileURL)
         // The savepoint was taken with an empty WAL. What is in it now came later, and replaying
@@ -252,6 +260,7 @@ extension BlazeDBClient {
         // Reload collection state from disk (this replaces self.collection with a new instance)
         // The old collection will be deallocated here, closing its PageStore file handle
         try reloadFromDisk()
+        reloaded = true
         
         // Small additional delay to ensure old collection is fully deallocated
         // NOTE: Thread.sleep is intentional for file system synchronization in synchronous context.

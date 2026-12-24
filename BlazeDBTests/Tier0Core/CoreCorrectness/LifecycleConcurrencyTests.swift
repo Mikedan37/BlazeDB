@@ -169,6 +169,25 @@ final class LifecycleConcurrencyTests: XCTestCase {
         XCTAssertEqual(try db.fetchAll().count, ids.count)
     }
 
+    /// They used to enter the collection's queue twice, which hangs once a writer waits in between.
+    func testHealthDuringWritesDoesNotDeadlock() throws {
+        _ = try db.insertMany((0..<20).map { BlazeDataRecord(["n": .int($0)]) })
+        let client = db!
+        let group = DispatchGroup()
+        for i in 0..<4 {
+            group.enter()
+            Thread.detachNewThread { [group] in
+                for n in 0..<60 {
+                    if i == 0 { _ = try? client.insert(BlazeDataRecord(["n": .int(n)])) } else { _ = try? client.health() }
+                }
+                group.leave()
+            }
+        }
+        guard group.wait(timeout: .now() + 60) == .success else {
+            fatalError("deadlock: health() and a writer wait for each other")
+        }
+    }
+
     /// #296: close concurrent with writers must not trap; post-close ops fail cleanly.
     func testClose_WithConcurrentInserts_DoesNotCrash() throws {
         for i in 0..<10 {

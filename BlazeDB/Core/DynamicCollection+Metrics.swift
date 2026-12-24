@@ -21,28 +21,18 @@ extension DynamicCollection {
         }
     }
     
+    // These read through fetchAll(), which enters the queue itself. Entering it here as well
+    // deadlocks when a writer queues up in between.
+
     public var largestRecordSize: Int {
-        queue.sync {
-            (try? fetchAll().map { record in
-                (try? BlazeBinaryEncoder.encode(record).count) ?? 0
-            }.max() ?? 0) ?? 0
-        }
+        encodedRecordSizes().max() ?? 0
     }
     
     public var pageWarningCount: Int {
-        queue.sync {
-            do {
-                let all = try fetchAll()
-                return all.filter {
-                    guard let encodedSize = try? BlazeBinaryEncoder.encode($0).count else {
-                        return false
-                    }
-                    return encodedSize >= 3900
-                }.count
-            } catch {
-                return 0
-            }
-        }
+        encodedRecordSizes().filter { $0 >= 3900 }.count
+    }
+
+    private func encodedRecordSizes() -> [Int] {
+        ((try? fetchAll()) ?? []).compactMap { try? BlazeBinaryEncoder.encode($0).count }
     }
 }
-

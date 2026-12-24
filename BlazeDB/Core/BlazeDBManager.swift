@@ -104,11 +104,15 @@ public final class BlazeDBManager {
             ])
         }
         
-        let kdfSalt = try Self.loadOrCreateKDFSalt(for: fileURL)
+        let kdfSalt = try BlazeDBClient.loadOrCreateKDFSalt(for: fileURL)
         let key = try Self.keyFromPassword(password, salt: kdfSalt)
         let metaURL = fileURL.deletingPathExtension().appendingPathExtension("meta")
+        let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
+        defer { swapLock.release() }
+        try BlazeDBClient.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
         try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
         let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
+        swapLock.release()
         try Self.rejectUnauthenticatedTransactionLogIfPresent(fileURL: fileURL)
         
         // CRITICAL: Pass password to DynamicCollection so migration can access password-protected layouts
@@ -176,57 +180,6 @@ public final class BlazeDBManager {
         try KeyManager.getKey(from: password, salt: salt)
     }
 
-    private static func kdfSaltURL(for fileURL: URL) -> URL {
-        fileURL.deletingPathExtension().appendingPathExtension("salt")
-    }
-
-    private static func existingDatabaseArtifactsPresent(for fileURL: URL) -> Bool {
-        let sidecarBase = fileURL.deletingPathExtension()
-        let candidates = [
-            fileURL,
-            sidecarBase.appendingPathExtension("meta"),
-            sidecarBase.appendingPathExtension("wal")
-        ]
-
-        return candidates.contains { url in
-            guard FileManager.default.fileExists(atPath: url.path),
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = attrs[.size] as? NSNumber else {
-                return false
-            }
-            return size.uint64Value > 0
-        }
-    }
-
-    private static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
-        let saltURL = kdfSaltURL(for: fileURL)
-        let fm = FileManager.default
-
-        let saltFileExists = fm.fileExists(atPath: saltURL.path)
-        if saltFileExists {
-            let existing = try Data(contentsOf: saltURL)
-            if !existing.isEmpty {
-                return existing
-            }
-        }
-
-        let hasExistingArtifacts = existingDatabaseArtifactsPresent(for: fileURL)
-        if !saltFileExists && hasExistingArtifacts {
-            return KeyManager.legacyPasswordSalt
-        }
-
-        guard !hasExistingArtifacts else {
-            throw BlazeDBError.corruptedData(
-                location: saltURL.path,
-                reason: "Missing or empty KDF salt sidecar for an existing encrypted database. Restore the original .salt file from backup."
-            )
-        }
-
-        let salt = try SecureRandom.bytesStrict(count: 16)
-        try SecureFileAttributes.writeOwnerOnly(salt, to: saltURL)
-        return salt
-    }
-
     @discardableResult
     public func useDatabase(named name: String) throws -> DynamicCollection {
         stateLock.lock()
@@ -269,10 +222,14 @@ public final class BlazeDBManager {
         // CRITICAL: Retrieve stored password for password-protected databases
         // Without password, migration will fail when trying to access encrypted layouts
         let password = dbPasswords[name]
-        let kdfSalt = try Self.loadOrCreateKDFSalt(for: fileURL)
+        let kdfSalt = try BlazeDBClient.loadOrCreateKDFSalt(for: fileURL)
         let key = try Self.keyFromPassword(password ?? "", salt: kdfSalt)
+        let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
+        defer { swapLock.release() }
+        try BlazeDBClient.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
         try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
         let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
+        swapLock.release()
         try Self.rejectUnauthenticatedTransactionLogIfPresent(fileURL: fileURL)
         
         // CRITICAL: Pass password to DynamicCollection so migration can access password-protected layouts

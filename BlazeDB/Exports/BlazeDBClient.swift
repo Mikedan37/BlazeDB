@@ -425,9 +425,61 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
 
-    private static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
+    private static func interruptedTransactions(fileURL: URL) -> [(backup: URL, meta: URL, state: URL)] {
+        let startupBase = fileURL.deletingPathExtension().lastPathComponent
+        let startupPrefixes: [String] = {
+            let stable = "\(startupBase)-\(Self.stablePathDigestHex(fileURL.path))"
+            var legacyHasher = Hasher()
+            legacyHasher.combine(fileURL.path)
+            let legacy = "\(startupBase)-\(String(abs(legacyHasher.finalize()), radix: 16))"
+            return stable == legacy ? [stable] : [stable, legacy]
+        }()
+        let folder = fileURL.deletingLastPathComponent()
+        return startupPrefixes.map { prefix in
+            (backup: folder.appendingPathComponent("txn_in_progress-\(prefix).blazedb"),
+             meta: folder.appendingPathComponent("txn_in_progress-\(prefix).meta"),
+             state: folder.appendingPathComponent("txn_in_progress-\(prefix).state"))
+        }
+    }
+
+    private static func interruptedOperationFiles(fileURL: URL) -> [URL] {
+        interruptedTransactions(fileURL: fileURL).flatMap { [$0.backup, $0.state] } + [vacuumIntentURL(for: fileURL)]
+    }
+
+    /// Puts back what an interrupted transaction, restore or vacuum left. The caller holds the swap lock.
+    static func recoverInterruptedOperations(fileURL: URL, metaURL: URL) throws {
+        // These files also exist while another client is in a transaction or in vacuum().
+        // Only without a live owner do they mean that something was interrupted.
+        let leftovers = interruptedOperationFiles(fileURL: fileURL)
+        if leftovers.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            try PageStore.withExclusiveAccess(toExisting: fileURL, operation: "open database") {
+                try OpenProfileCollector.measure("open.txn_recovery") {
+                    for transaction in interruptedTransactions(fileURL: fileURL) {
+                        try Self.restoreDurableTransactionBackupIfPresent(
+                            fileURL: fileURL,
+                            metaURL: metaURL,
+                            backupURL: transaction.backup,
+                            metaBackupURL: transaction.meta,
+                            stateURL: transaction.state
+                        )
+                    }
+                }
+
+                // Restore VACUUM backups before PageStore opens files (avoids stale handles).
+                try OpenProfileCollector.measure("open.vacuum_pre_recovery") {
+                    try Self.recoverFromVacuumCrashIfNeeded(fileURL: fileURL, metaURL: metaURL)
+                }
+            }
+        }
+    }
+
+    internal static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
         let saltURL = kdfSaltURL(for: fileURL)
         let fm = FileManager.default
+        // Of two first opens at once, the second must use the salt of the first.
+        let swapLock = fm.fileExists(atPath: saltURL.path)
+            ? nil : try FileSwapLock(locking: fileURL.deletingLastPathComponent(), for: fileURL, operation: "open database")
+        defer { swapLock?.release() }
 
         let saltFileExists = fm.fileExists(atPath: saltURL.path)
         if saltFileExists {
@@ -437,7 +489,9 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
         }
 
+        // After a crash in vacuum() or a restore, the database can consist of its backup only.
         let hasExistingArtifacts = existingDatabaseArtifactsPresent(for: fileURL)
+            || interruptedOperationFiles(fileURL: fileURL).contains { fm.fileExists(atPath: $0.path) }
         if !saltFileExists && hasExistingArtifacts {
             return KeyManager.legacyPasswordSalt
         }
@@ -470,6 +524,10 @@ public final class BlazeDBClient: @unchecked Sendable {
     // BLOCKER #2 FIX: Vacuum state management (internal for extensions)
     internal var isVacuuming: Bool = false
     internal let vacuumLock = NSLock()
+    #if DEBUG
+    /// Runs while vacuum() has moved the old files away and the new ones are not there yet.
+    var vacuumSwapHookForTests: (() -> Void)?
+    #endif
 
     // For reloads
     internal let fileURL: URL
@@ -583,35 +641,6 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
         self.kdfSalt = kdfSalt
 
-        // Crash-safe transaction recovery must happen before PageStore opens the files.
-        let startupBase = fileURL.deletingPathExtension().lastPathComponent
-        let startupPrefixes: [String] = {
-            let stable = "\(startupBase)-\(Self.stablePathDigestHex(fileURL.path))"
-            var legacyHasher = Hasher()
-            legacyHasher.combine(fileURL.path)
-            let legacy = "\(startupBase)-\(String(abs(legacyHasher.finalize()), radix: 16))"
-            return stable == legacy ? [stable] : [stable, legacy]
-        }()
-        try OpenProfileCollector.measure("open.txn_recovery") {
-            for startupPrefix in startupPrefixes {
-                let startupBackupURL = fileURL.deletingLastPathComponent().appendingPathComponent("txn_in_progress-\(startupPrefix).blazedb")
-                let startupMetaBackupURL = fileURL.deletingLastPathComponent().appendingPathComponent("txn_in_progress-\(startupPrefix).meta")
-                let startupStateURL = fileURL.deletingLastPathComponent().appendingPathComponent("txn_in_progress-\(startupPrefix).state")
-                try Self.restoreDurableTransactionBackupIfPresent(
-                    fileURL: fileURL,
-                    metaURL: metaURL,
-                    backupURL: startupBackupURL,
-                    metaBackupURL: startupMetaBackupURL,
-                    stateURL: startupStateURL
-                )
-            }
-        }
-
-        // Restore VACUUM backups before PageStore opens files (avoids stale handles).
-        try OpenProfileCollector.measure("open.vacuum_pre_recovery") {
-            try Self.recoverFromVacuumCrashIfNeeded(fileURL: fileURL, metaURL: metaURL)
-        }
-
         // 🔑 Resolve encryption key: cold open runs PBKDF2; warm reopen reuses process session.
         let dbPath = fileURL.path
         let keyResolution = try Self.resolveEncryptionKey(
@@ -619,6 +648,13 @@ public final class BlazeDBClient: @unchecked Sendable {
             password: password,
             kdfSalt: kdfSalt
         )
+        // Nobody may replace the files between here and the lock that PageStore takes.
+        let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
+        defer { swapLock.release() }
+
+        // Crash-safe recovery must happen before PageStore opens the files.
+        try Self.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
+
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot
         // re-derive from password+salt alone. Adopt the key that verifies it.
@@ -659,6 +695,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             let store = try OpenProfileCollector.measure("open.page_store_init") {
                 try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
+            swapLock.release()
             BlazeLogger.debug("PageStore created")
             
             // Check again after PageStore init
@@ -891,7 +928,31 @@ public final class BlazeDBClient: @unchecked Sendable {
         )
     }
 
+    private static let finishedPhase = "finished"
+
+    /// Nil for a state file that cannot be decoded, which counts as interrupted.
+    private static func durableTransactionState(at url: URL) throws -> DurableTransactionState? {
+        let data = try Data(contentsOf: url)
+        do {
+            return try JSONDecoder().decode(DurableTransactionState.self, from: data)
+        } catch {
+            BlazeLogger.warn("Unreadable transaction state file \(url.path): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Ends a transaction, its rollback or a restore whose result is on disk.
     internal func clearDurableTransactionArtifacts() {
+        // If the cleanup is interrupted or fails, the next open must not take this for unfinished
+        // and restore the backup over the result and every write after it.
+        do {
+            try writeDurableTransactionState(phase: Self.finishedPhase)
+        } catch {
+            BlazeLogger.warn("Could not mark the transaction as finished before cleaning up: \(error)")
+        }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["BLAZEDB_SIMULATE_TXN_CLEANUP_FAILURE"] != nil { return }
+        #endif
         // The state file marks the backup as the version to restore, so it goes first.
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "clearDurableTransactionArtifacts(state)")
         BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionBackupURL, context: "clearDurableTransactionArtifacts(backup)")
@@ -919,16 +980,15 @@ public final class BlazeDBClient: @unchecked Sendable {
             return
         }
 
-        let state: DurableTransactionState? = {
-            guard fm.fileExists(atPath: stateURL.path) else { return nil }
-            do {
-                let data = try Data(contentsOf: stateURL)
-                return try JSONDecoder().decode(DurableTransactionState.self, from: data)
-            } catch {
-                BlazeLogger.warn("restoreDurableTransactionBackupIfPresent: unreadable state file \(stateURL.path): \(error.localizedDescription)")
-                return nil
+        let state = try durableTransactionState(at: stateURL)
+
+        if state?.phase == finishedPhase {
+            BlazeLogger.info("The last transaction or restore was finished; removing its backup")
+            for (artifact, name) in [(stateURL, "state"), (backupURL, "backup"), (metaBackupURL, "metaBackup")] {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: artifact, context: "restoreDurableTransactionBackupIfPresent(finished \(name))")
             }
-        }()
+            return
+        }
 
         if let state {
             BlazeLogger.warn("Detected interrupted transaction state '\(state.phase)'; restoring pre-transaction backup")
@@ -2115,7 +2175,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         // A rollback that could not finish leaves its durable backup behind. Starting a new
         // transaction would overwrite that backup with the half-restored file, so fail closed:
         // reopening the database restores the pre-transaction state from the backup.
-        if FileManager.default.fileExists(atPath: transactionStateURL.path) {
+        // What a finished one left behind is not needed any more.
+        if FileManager.default.fileExists(atPath: transactionStateURL.path),
+           try Self.durableTransactionState(at: transactionStateURL)?.phase != Self.finishedPhase {
             throw BlazeDBError.transactionFailed(
                 "A previous transaction rollback did not complete; reopen the database to restore its pre-transaction backup"
             )
