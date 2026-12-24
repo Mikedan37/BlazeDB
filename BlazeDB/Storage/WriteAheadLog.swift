@@ -311,7 +311,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         guard fd >= 0 else { return [] }
 
         var st = stat()
-        guard fstat(fd, &st) == 0 else { return [] }
+        guard Self.readCall("wal_fstat", { Int(fstat(fd, &st)) }) == 0 else { return [] }
         let fileSize = Int(st.st_size)
         guard fileSize > 0 else { return [] }
 
@@ -444,7 +444,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private func readExact(count: Int, at offset: off_t, operation: String) -> Data? {
         guard count > 0 else { return Data() }
         var buffer = [UInt8](repeating: 0, count: count)
-        let readCount = pread(fd, &buffer, count, offset)
+        let readCount = Self.readCall(operation) { pread(fd, &buffer, count, offset) }
         IOTraceSink.record(
             operation: operation,
             path: logURL.path,
@@ -456,6 +456,28 @@ internal final class WriteAheadLog: @unchecked Sendable {
         guard readCount == count else { return nil }
         return Data(buffer)
     }
+
+    /// Runs one system call that replay reads the log with. A test can replace its result.
+    private static func readCall(_ operation: String, _ call: () -> Int) -> Int {
+        #if DEBUG
+        if let failure = readFailureLock.withLock({ readFailure })?(operation) {
+            errno = failure.errno
+            return failure.result
+        }
+        #endif
+        return call()
+    }
+
+    #if DEBUG
+    private static let readFailureLock = NSLock()
+    nonisolated(unsafe) private static var readFailure: ((String) -> (result: Int, errno: Int32)?)?
+
+    /// Test-only: called with the operation of every read during replay. What it returns replaces the
+    /// result of that read; nil lets the read happen.
+    static func _setReadFailureForTests(_ failure: ((String) -> (result: Int, errno: Int32)?)?) {
+        readFailureLock.withLock { readFailure = failure }
+    }
+    #endif
 
     // MARK: - Clear
 
