@@ -525,6 +525,8 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionNextPageIndexSnapshot: Int = 0
     /// Changes no observer was told of yet, in write order. Guarded by `writeLock`.
     var pendingChanges: [DatabaseChange] = []
+    /// Whether `savepoint()` ran since the last `endAllSavepoints()`. Guarded by `writeLock`.
+    var savepointsNeedCleanup: Bool = false
     
     // BLOCKER #2 FIX: Vacuum state management (internal for extensions)
     internal var isVacuuming: Bool = false
@@ -2432,6 +2434,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     }
 
     private func clearInMemoryTransactionState() {
+        endAllSavepoints()
         transactionIndexMapSnapshot = nil
         transactionRecordSnapshot = nil
         transactionSecondaryIndexesSnapshot = nil

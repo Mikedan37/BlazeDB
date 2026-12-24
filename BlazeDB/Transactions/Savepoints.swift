@@ -82,6 +82,14 @@ public class SavepointManager {
         BlazeLogger.debug("Released savepoints after '\(name)'")
     }
     
+    /// Release every savepoint
+    internal func releaseAllSavepoints() {
+        lock.lock()
+        defer { lock.unlock() }
+        savepoints.removeAll()
+        BlazeLogger.debug("Released all savepoints")
+    }
+    
     /// Get all savepoint names
     public func getAllSavepointNames() -> [String] {
         lock.lock()
@@ -113,7 +121,7 @@ extension BlazeDBClient {
         #endif
     }
     
-    /// Create a savepoint in current transaction
+    /// Create a savepoint in current transaction. It lasts until that transaction is committed or rolled back.
     public func savepoint(_ name: String) throws {
         // The copied files and the copied changes must be from the same moment.
         writeLock.lock()
@@ -124,6 +132,8 @@ extension BlazeDBClient {
         guard FileManager.default.fileExists(atPath: backupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot create savepoint: not in a transaction")
         }
+        // Before the first copy: a call that fails halfway leaves a file too.
+        savepointsNeedCleanup = true
         
         // Ensure all changes are persisted before creating savepoint
         try persist()
@@ -190,7 +200,7 @@ extension BlazeDBClient {
         BlazeLogger.info("Created savepoint '\(name)' (indexMap.count=\(currentRecordCount))")
     }
     
-    /// Rollback to savepoint
+    /// Rollback to a savepoint of the current transaction. One of an earlier transaction is not found.
     public func rollbackToSavepoint(_ name: String) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
@@ -358,6 +368,26 @@ extension BlazeDBClient {
         
         savepointManager.releaseSavepoint(name: name)
         BlazeLogger.info("Released savepoint '\(name)'")
+    }
+    
+    /// Forgets every savepoint and removes their files, at the end of a transaction. Without a `savepoint()` call
+    /// since the last time it does nothing, because listing the folder takes longer the more files are in it.
+    internal func endAllSavepoints() {
+        guard savepointsNeedCleanup else { return }
+        savepointsNeedCleanup = false
+        savepointManager.releaseAllSavepoints()
+        
+        // By name, because released savepoints leave files that the manager no longer knows.
+        let backupURL = transactionBackupURL
+        let folder = backupURL.deletingLastPathComponent()
+        let prefix = backupURL.lastPathComponent + "."
+        do {
+            for file in try FileManager.default.contentsOfDirectory(atPath: folder.path) where file.hasPrefix(prefix) {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: folder.appendingPathComponent(file), context: "endAllSavepoints")
+            }
+        } catch {
+            BlazeLogger.warn("endAllSavepoints: could not list \(folder.path): \(error.localizedDescription)")
+        }
     }
 }
 
