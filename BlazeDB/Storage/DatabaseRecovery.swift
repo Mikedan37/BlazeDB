@@ -127,7 +127,7 @@ public struct DatabaseRecoveryReport: Sendable {
     public let recordsWithOlderVersions: [UUID]
     /// Index definitions carried over from the damaged catalog. Create any others again.
     public let restoredIndexes: [String]
-    /// True when the write-ahead log was damaged, so writes that were only there are missing.
+    /// True when the write-ahead log was damaged or could not be read, so writes that were only there are missing.
     public let skippedWriteAheadLog: Bool
 }
 
