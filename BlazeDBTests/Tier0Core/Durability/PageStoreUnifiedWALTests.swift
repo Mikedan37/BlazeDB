@@ -326,6 +326,40 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         XCTAssertEqual(try reopened.readPage(index: refusedPage), second, "close() must not drop a committed page")
     }
 
+    func testCloseKeepsPageItCommittedButCouldNotWrite() throws {
+        let store = try openStore()
+        try store.writePageUnsynchronized(index: 0, plaintext: first)
+        try store.writePageUnsynchronized(index: refusedPage, plaintext: second)
+        try withFileSizeLimit(allowedPages * store.pageSize) { store.close() }
+
+        let reopened = try openStore()
+        defer { reopened.close() }
+        XCTAssertEqual(try reopened.readPage(index: 0), first)
+        XCTAssertEqual(try reopened.readPage(index: refusedPage), second)
+    }
+
+    func testCommittedPageThatCannotBeWrittenHoldsUpLaterWrites() throws {
+        let store = try openStore()
+        try store.writePageUnsynchronized(index: refusedPage, plaintext: first)
+
+        try withFileSizeLimit(allowedPages * store.pageSize) {
+            XCTAssertThrowsError(try store.synchronize())
+            let log = try Data(contentsOf: walURL)
+            XCTAssertThrowsError(try store.writePage(index: 0, plaintext: old))
+            XCTAssertEqual(try Data(contentsOf: walURL), log, "writePage must throw before it commits its own page")
+
+            try store.writePageUnsynchronized(index: 1, plaintext: second)
+            XCTAssertThrowsError(try store.synchronize(), "The second batch must not replace the first one")
+            store.close()
+        }
+
+        let reopened = try openStore()
+        defer { reopened.close() }
+        XCTAssertNil(try reopened.readPage(index: 0))
+        XCTAssertEqual(try reopened.readPage(index: 1), second)
+        XCTAssertEqual(try reopened.readPage(index: refusedPage), first)
+    }
+
     func testCheckpointRetriesPageThatWritePageCouldNotWrite() throws {
         let store = try openStore()
         defer { store.close() }
