@@ -525,7 +525,8 @@ extension BlazeDBClient {
     ///
     /// - Parameters:
     ///   - url: Destination URL
-    ///   - date: Only export records modified after this date
+    ///   - date: Only export records created or updated after this date. If a record has a `created_at`
+    ///     field of the app, that counts as its creation date.
     /// - Returns: Backup statistics
     ///
     /// ## Example
@@ -544,10 +545,10 @@ extension BlazeDBClient {
                     // Fetch all records and filter by modification date
                     let allRecords = try self.recordsForExport()
                     let changedRecords = allRecords.filter { record in
-                        // BlazeDB sets createdAt and updatedAt itself. The other spelling is for apps with their own fields.
-                        ["updatedAt", "createdAt", "updated_at", "created_at"].contains { name in
-                            record.storage[name]?.dateValue.map { $0 > date } ?? false
-                        }
+                        // BlazeDB sets createdAt and updatedAt itself. An app's own created_at counts instead of createdAt.
+                        func time(_ field: String) -> Date? { record.storage[field]?.dateValue }
+                        return [time("updatedAt"), time("updated_at"), time("created_at") ?? time("createdAt")]
+                            .contains { $0.map { $0 > date } ?? false }
                     }
                     
                     // Export as JSON

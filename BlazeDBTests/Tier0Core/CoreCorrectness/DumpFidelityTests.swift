@@ -204,11 +204,12 @@ final class DumpFidelityTests: XCTestCase {
             let db = try open("incremental-\(mvcc)")
             db.setMVCCEnabled(mvcc)
             let old = Date(timeIntervalSince1970: 1_600_000_000)
-            let ids = try Self.insertAll(db, (0..<3).map { BlazeDataRecord(["n": .int($0), "createdAt": .date(old)]) })
-            try Self.setNumber(db, ids[1], 10)
+            // Two unchanged and two changed records, with the field that BlazeDB sets and with an app's own one.
+            let ids = try Self.insertAll(db, ["createdAt", "createdAt", "created_at", "created_at"].map { BlazeDataRecord([$0: .date(old)]) })
+            for index in [1, 3] { try Self.setNumber(db, ids[index], 10) }
             _ = try Self.insertAll(db, [BlazeDataRecord(["n": .int(3)])])
             let stats = try await db.incrementalBackup(to: dump, since: Date(timeIntervalSince1970: 1_700_000_000))
-            XCTAssertEqual(stats.recordCount, 2, "mvcc=\(mvcc)")
+            XCTAssertEqual(stats.recordCount, 3, "mvcc=\(mvcc)")
             try await db.close()
         }
     }
