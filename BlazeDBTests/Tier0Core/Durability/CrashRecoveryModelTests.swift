@@ -72,7 +72,7 @@ final class CrashRecoveryModelTests: XCTestCase {
         try db.collection.createIndex(on: "group")
         try db.persist()
         XCTAssertEqual(read("wal").count, 0, "persist must leave an empty WAL")
-        let baseData = read("blazedb"), baseCatalog = read("meta")
+        var baseData = read("blazedb"), baseCatalog = read("meta")
 
         var random = seed
         func next(_ bound: Int) -> Int {
@@ -100,8 +100,14 @@ final class CrashRecoveryModelTests: XCTestCase {
                 let values = (0..<3).map { value * 10 + $0 }
                 for (id, value) in zip(try db.insertMany(values.map { record($0, large: $0 % 3 == 0) }), values) { model[id] = value }
             }
-            steps.append(Step(model: model, walSize: read("wal").count, catalog: read("meta")))
+            let walSize = read("wal").count
+            if walSize < steps[steps.count - 1].walSize {
+                // The log was emptied. The files from before that are never on the drive with this log.
+                (baseData, baseCatalog, steps) = (read("blazedb"), read("meta"), [])
+            }
+            steps.append(Step(model: model, walSize: walSize, catalog: read("meta")))
         }
+        if writes > 1 { XCTAssertGreaterThan(steps.count, 8, "too few writes since the log was emptied") }
         return Run(db: db, baseData: baseData, baseCatalog: baseCatalog, steps: steps)
     }
 
@@ -252,7 +258,7 @@ final class CrashRecoveryModelTests: XCTestCase {
             _ = try db.insert(record(value, large: false))
             if value % 50 == 0 { largest = max(largest, read("wal").count) }
         }
-        XCTAssertLessThan(largest, 5 << 20)
+        XCTAssertLessThan(largest, 1 << 20)
         db.collection.store.simulateCrashForTests()
         try withExtendedLifetime(db) {
             let again = try open()

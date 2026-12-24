@@ -133,6 +133,8 @@ public final class DynamicCollection {
     
     // Performance optimization: Batch metadata writes
     internal var unsavedChanges = 0
+    /// Counts on when a batch saves the catalog, because the changes are still in the log then.
+    private var changesInLog = 0
     private let metadataFlushThreshold = 100  // Save every 100 operations (balance between performance and safety)
     
     // Cached search index to avoid reloading from disk on every save
@@ -966,7 +968,7 @@ public final class DynamicCollection {
                     updateVectorIndexOnInsert(record)
                     #endif
                     
-                    unsavedChanges += 1
+                    countChange()
                     BlazeLogger.trace("💾 [FLUSH] MVCC: unsavedChanges=\(unsavedChanges) (threshold: \(metadataFlushThreshold))")
                     flushCatalogIfDue()
                     
@@ -1138,7 +1140,7 @@ public final class DynamicCollection {
                     indexUpdateMs += Self.monotonicNowMs() - tMetadata
                 }
 
-                unsavedChanges += 1
+                countChange()
                 
                 // Clear fetchAll cache after write
                 #if !BLAZEDB_LINUX_CORE
@@ -1529,7 +1531,7 @@ public final class DynamicCollection {
                     updateVectorIndexOnUpdate(updatedRecord)
                     #endif
                     
-                    unsavedChanges += 1
+                    countChange()
                     flushCatalogIfDue()
                 }
                 return
@@ -1711,7 +1713,7 @@ public final class DynamicCollection {
                 clearFetchAllCache()
                 #endif
                 
-                unsavedChanges += 1
+                countChange()
                 // Only save the catalog periodically: the delete itself is durable in the WAL.
                 cachedDeletedPages = layout.deletedPages
                 flushCatalogIfDue()
@@ -1793,7 +1795,7 @@ public final class DynamicCollection {
                     }
 
                     // The WAL already makes the delete durable, so the catalog can wait.
-                    unsavedChanges += 1
+                    countChange()
                     
                     // Invalidate cache (record was deleted)
                     recordCache.remove(id: id)
@@ -1910,6 +1912,7 @@ public final class DynamicCollection {
                 try saveLayout()
                 unsavedChanges = 0
                 try store.checkpoint()
+                changesInLog = 0
             }
         }
 
@@ -1950,22 +1953,32 @@ public final class DynamicCollection {
             closed = true
         }
         
-        /// Saves the catalog after every `metadataFlushThreshold` changes, and then empties a WAL that
-        /// has grown large. That bounds the memory its pages take and the work of the next recovery.
+        private func countChange() {
+            unsavedChanges += 1
+            changesInLog += 1
+        }
+
+        /// Saves the catalog and empties the WAL after every `metadataFlushThreshold` changes. That
+        /// bounds the memory its pages take, the work of the next recovery, and what 2.8.2 can lose.
         private func flushCatalogIfDue() {
             // Without this WAL there is nothing to bring an older catalog up to date from.
-            guard unsavedChanges >= metadataFlushThreshold || store.wal == nil else { return }
+            guard max(unsavedChanges, changesInLog) >= metadataFlushThreshold || store.wal == nil else { return }
             saveCatalogAfterDurableWrite()
         }
 
         /// For writes that are already committed to the WAL. They took effect whether or not the
         /// catalog can be saved now, so a failure here must not be reported as theirs.
-        internal func saveCatalogAfterDurableWrite() {
+        /// - Parameter batch: changes of a batch that did not count them one by one.
+        internal func saveCatalogAfterDurableWrite(batch: Int = 0) {
+            changesInLog += batch
             do {
                 try saveLayout()
                 unsavedChanges = 0
-                if (store.walStats()?.logFileSize ?? 0) > 4 << 20 {
+                // The catalog can now list records whose pages are only in the WAL. 2.8.2 applies just the
+                // first commit of such a WAL and then empties it, so what it can lose has to stay small.
+                if changesInLog >= metadataFlushThreshold || (store.walStats()?.logFileSize ?? 0) > metadataFlushThreshold * store.pageSize {
                     try store.checkpoint()
+                    changesInLog = 0
                 }
             } catch {
                 // On iOS the catalog cannot be written while the device is locked. The next change tries again.
@@ -2278,7 +2291,7 @@ public final class DynamicCollection {
                 
                 // Last, so that the saved search index includes this change. After a crash, open takes
                 // the new pages and the next free page from the WAL.
-                unsavedChanges += 1
+                countChange()
                 flushCatalogIfDue()
             } catch {
                 // 🔒 Restore index state on failure

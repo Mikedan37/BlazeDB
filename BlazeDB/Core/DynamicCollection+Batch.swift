@@ -557,7 +557,7 @@ extension DynamicCollection {
             // Use secure save if password is available
             nextPageIndex = layout.nextPageIndex
             cachedDeletedPages = layout.deletedPages
-            saveCatalogAfterDurableWrite()
+            saveCatalogAfterDurableWrite(batch: insertedIDs.count)
             let saveDuration = Date().timeIntervalSince(saveStart)
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Layout save complete in \(String(format: "%.2f", saveDuration * 1000))ms")
             // Update in-memory nextPageIndex to match layout
@@ -704,7 +704,7 @@ extension DynamicCollection {
             }
             
             // Save metadata once (instead of N times)
-            saveCatalogAfterDurableWrite()
+            saveCatalogAfterDurableWrite(batch: idsToDelete.count)
             
             // CRITICAL: Clear caches AFTER saveLayout() succeeds
             // This ensures caches are only cleared if the operation is fully persisted
