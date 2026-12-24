@@ -27,7 +27,7 @@ class ProgressMonitorExamples {
             try SQLiteMigrator.importFromSQLite(
                 source: URL(fileURLWithPath: "/path/to/app.sqlite"),
                 destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-                password: "password",
+                password: "Example-Passw0rd",
                 progressMonitor: monitor
             )
         }
@@ -94,7 +94,7 @@ class ProgressMonitorExamples {
             try SQLiteMigrator.importFromSQLite(
                 source: URL(fileURLWithPath: "/path/to/app.sqlite"),
                 destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-                password: "password",
+                password: "Example-Passw0rd",
                 progressMonitor: monitor
             )
         }
@@ -119,7 +119,7 @@ class SQLMigrationExamples {
         try SQLMigrator.importFromSQL(
             sqlCommands: sqlCommands,
             destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         print("✅ SQL migration complete!")
@@ -132,7 +132,7 @@ class SQLMigrationExamples {
         try SQLMigrator.importFromSQLFile(
             sqlFileURL: sqlFile,
             destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
     }
     
@@ -154,7 +154,7 @@ class SQLMigrationExamples {
         try SQLMigrator.importFromSQL(
             sqlCommands: sqlCommands,
             destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password",
+            password: "Example-Passw0rd",
             progressHandler: { current, total in
                 print("Progress: \(current)/\(total) tables")
             }
@@ -174,7 +174,7 @@ class SQLiteMigrationExamples {
         try SQLiteMigrator.importFromSQLite(
             source: sqliteURL,
             destination: blazeDBURL,
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         print("✅ Migration complete!")
@@ -188,7 +188,7 @@ class SQLiteMigrationExamples {
         try SQLiteMigrator.importFromSQLite(
             source: sqliteURL,
             destination: blazeDBURL,
-            password: "secure-password",
+            password: "Example-Passw0rd",
             progressHandler: { current, total in
                 let percent = Double(current) / Double(total) * 100
                 print("Progress: \(String(format: "%.1f", percent))% (\(current)/\(total) tables)")
@@ -205,7 +205,7 @@ class SQLiteMigrationExamples {
         try SQLiteMigrator.importFromSQLite(
             source: sqliteURL,
             destination: blazeDBURL,
-            password: "secure-password",
+            password: "Example-Passw0rd",
             tables: ["users", "posts", "comments"]
         )
     }
@@ -223,7 +223,7 @@ class SQLiteMigrationExamples {
         try SQLiteMigrator.importFromSQLite(
             source: sourceURL,
             destination: destURL,
-            password: "secure-password",
+            password: "Example-Passw0rd",
             progressHandler: { current, total in
                 print("Migrating table \(current)/\(total)...")
             }
@@ -234,7 +234,7 @@ class SQLiteMigrationExamples {
         let db = try BlazeDBClient(
             name: "MigratedDB",
             fileURL: destURL,
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         let count = try db.count()
         print("✅ Verification: \(count) records migrated")
@@ -267,7 +267,7 @@ class CoreDataMigrationExamples {
         try CoreDataMigrator.importFromCoreData(
             container: container,
             destination: blazeDBURL,
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         print("✅ Migration complete!")
@@ -289,7 +289,7 @@ class CoreDataMigrationExamples {
         try CoreDataMigrator.importFromCoreData(
             container: container,
             destination: blazeDBURL,
-            password: "secure-password",
+            password: "Example-Passw0rd",
             progressHandler: { current, total in
                 let percent = Double(current) / Double(total) * 100
                 print("Progress: \(String(format: "%.1f", percent))% (\(current)/\(total) entities)")
@@ -314,7 +314,7 @@ class CoreDataMigrationExamples {
         try CoreDataMigrator.importFromCoreData(
             container: container,
             destination: blazeDBURL,
-            password: "secure-password",
+            password: "Example-Passw0rd",
             entities: ["User", "Post", "Comment"]
         )
     }
@@ -334,7 +334,7 @@ class ManualMigrationExamples {
         let db = try BlazeDBClient(
             name: "MigratedDB",
             fileURL: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         // Step 3: Import
@@ -354,7 +354,7 @@ class ManualMigrationExamples {
         let db = try BlazeDBClient(
             name: "MigratedDB",
             fileURL: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         // Process in batches of 1000
@@ -399,7 +399,7 @@ class PostMigrationExamples {
         let db = try BlazeDBClient(
             name: "MigratedDB",
             fileURL: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         // Check record count
@@ -421,7 +421,7 @@ class PostMigrationExamples {
         let db = try BlazeDBClient(
             name: "MigratedDB",
             fileURL: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         // Create indexes for commonly queried fields
@@ -438,7 +438,7 @@ class PostMigrationExamples {
         let db = try BlazeDBClient(
             name: "MigratedDB",
             fileURL: URL(fileURLWithPath: "/path/to/app.blazedb"),
-            password: "secure-password"
+            password: "Example-Passw0rd"
         )
         
         // Check for required fields
@@ -475,7 +475,7 @@ class MigrationErrorHandling {
             try SQLiteMigrator.importFromSQLite(
                 source: sqliteURL,
                 destination: blazeDBURL,
-                password: "secure-password"
+                password: "Example-Passw0rd"
             )
             
             print("✅ Migration successful")

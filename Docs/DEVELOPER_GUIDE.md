@@ -181,13 +181,13 @@ Creates the database under the platform default directory automatically: **macOS
 // Simple - just name and password
 let db = try BlazeDBClient(
  name: "MyApp",
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 )
 
 // With project namespace
 let db = try BlazeDBClient(
  name: "MyApp",
- password: "secure-password-123",
+ password: "Example-Passw0rd",
  project: "Production"
 )
 ```
@@ -202,7 +202,7 @@ let url = FileManager.default
 let db = try BlazeDBClient(
  name: "MyApp",
  fileURL: url,
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 )
 ```
 
@@ -212,7 +212,7 @@ let db = try BlazeDBClient(
 guard let db = BlazeDBClient(
  name: "MyApp",
  at: url,
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 ) else {
  print("Failed to initialize database")
  return
@@ -225,7 +225,7 @@ guard let db = BlazeDBClient(
 // Create (failable)
 guard let db = BlazeDBClient.create(
  name: "MyApp",
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 ) else {
  return
 }
@@ -233,7 +233,7 @@ guard let db = BlazeDBClient.create(
 // Open (creates if absent)
 let db = try BlazeDBClient.open(
  named: "MyApp",
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 )
 
 // Temporary database (for testing)
@@ -243,7 +243,7 @@ let db = try BlazeDBClient.openForTesting()
 ### Pattern 5: Singleton (App-wide Access)
 
 ```swift
-class AppDatabase {
+final class AppDatabase: Sendable {
  static let shared = AppDatabase()
  let db: BlazeDBClient
 
@@ -251,7 +251,7 @@ class AppDatabase {
  do {
  db = try BlazeDBClient(
  name: "App",
- password: "secure-password-123"
+ password: "Example-Passw0rd"
  )
  } catch {
  fatalError("Failed to initialize database: \(error)")
@@ -1110,7 +1110,7 @@ let all = try db.fetchAll() // May be slow for large datasets
 
 ```swift
 // Good: Singleton
-class AppDatabase {
+final class AppDatabase: Sendable {
  static let shared = AppDatabase()
  let db: BlazeDBClient
  //...
@@ -1223,13 +1223,13 @@ struct Bug: BlazeDocument {
 }
 
 // Database
-class AppDatabase {
+final class AppDatabase: Sendable {
  static let shared = AppDatabase()
  let db: BlazeDBClient
 
  private init() {
  do {
- db = try BlazeDBClient.open(named: "Bugs", password: "secure-password-123")
+ db = try BlazeDBClient.open(named: "Bugs", password: "Example-Passw0rd")
  try db.createIndex(on: "status")
  try db.createIndex(on: "priority")
  } catch {
@@ -1279,7 +1279,7 @@ struct BugListView: View {
 
 ```swift
 // Initialize
-let db = try BlazeDBClient.open(named: "App", password: "pass")
+let db = try BlazeDBClient.open(named: "App", password: "Example-Passw0rd")
 
 // Insert
 let id = try db.insert(record)

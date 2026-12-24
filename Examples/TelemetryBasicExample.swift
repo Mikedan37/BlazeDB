@@ -18,7 +18,7 @@ func verifyTelemetryWorks() async throws {
     let dbURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("test_app.blazedb")
     
-    let db = try BlazeDBClient.open(at: dbURL, password: "test123456")
+    let db = try BlazeDBClient.open(at: dbURL, password: "Example-Passw0rd")
     
     // Step 2: Enable telemetry
     db.telemetry.enable()

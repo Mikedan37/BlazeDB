@@ -59,7 +59,7 @@ Task {
  try SQLiteMigrator.importFromSQLite(
  source: sqliteURL,
  destination: blazeDBURL,
- password: "password",
+ password: "Example-Passw0rd",
  progressMonitor: monitor
  )
 }
@@ -134,6 +134,7 @@ monitor.removeObserver(observerID)
 If you have SQL commands (CREATE TABLE, INSERT, etc.), use `SQLMigrator`:
 
 ```swift
+import Foundation
 import BlazeDB
 
 let sqlCommands = [
@@ -145,7 +146,7 @@ let sqlCommands = [
 try SQLMigrator.importFromSQL(
  sqlCommands: sqlCommands,
  destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
- password: "secure-password"
+ password: "Example-Passw0rd"
 )
 
 print(" Migration complete!")
@@ -160,7 +161,7 @@ let sqlFile = URL(fileURLWithPath: "/path/to/schema.sql")
 try SQLMigrator.importFromSQLFile(
  sqlFileURL: sqlFile,
  destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
- password: "secure-password"
+ password: "Example-Passw0rd"
 )
 ```
 
@@ -178,6 +179,7 @@ try SQLMigrator.importFromSQLFile(
 ### Basic Migration
 
 ```swift
+import Foundation
 import BlazeDB
 
 // Step 1: Locate your SQLite database
@@ -190,7 +192,7 @@ let blazeDBURL = URL(fileURLWithPath: "/path/to/app.blazedb")
 try SQLiteMigrator.importFromSQLite(
  source: sqliteURL,
  destination: blazeDBURL,
- password: "your-secure-password"
+ password: "Example-Passw0rd"
 )
 
 print(" Migration complete!")
@@ -204,7 +206,7 @@ Migrate only specific tables:
 try SQLiteMigrator.importFromSQLite(
  source: sqliteURL,
  destination: blazeDBURL,
- password: "your-password",
+ password: "Example-Passw0rd",
  tables: ["users", "posts", "comments"] // Only these tables
 )
 ```
@@ -215,7 +217,7 @@ try SQLiteMigrator.importFromSQLite(
 try SQLiteMigrator.importFromSQLite(
  source: sqliteURL,
  destination: blazeDBURL,
- password: "your-password",
+ password: "Example-Passw0rd",
  progressHandler: { current, total in
  let percent = Double(current) / Double(total) * 100
  print("Progress: \(String(format: "%.1f", percent))%")
@@ -240,6 +242,7 @@ SQLite types are automatically converted to BlazeDB types:
 ### Basic Migration
 
 ```swift
+import Foundation
 import BlazeDB
 import CoreData
 
@@ -258,7 +261,7 @@ let blazeDBURL = URL(fileURLWithPath: "/path/to/app.blazedb")
 try CoreDataMigrator.importFromCoreData(
  container: container,
  destination: blazeDBURL,
- password: "your-secure-password"
+ password: "Example-Passw0rd"
 )
 
 print(" Migration complete!")
@@ -272,7 +275,7 @@ Migrate only specific entities:
 try CoreDataMigrator.importFromCoreData(
  container: container,
  destination: blazeDBURL,
- password: "your-password",
+ password: "Example-Passw0rd",
  entities: ["User", "Post", "Comment"] // Only these entities
 )
 ```
@@ -283,7 +286,7 @@ try CoreDataMigrator.importFromCoreData(
 try CoreDataMigrator.importFromCoreData(
  container: container,
  destination: blazeDBURL,
- password: "your-password",
+ password: "Example-Passw0rd",
  progressHandler: { current, total in
  let percent = Double(current) / Double(total) * 100
  print("Progress: \(String(format: "%.1f", percent))%")
@@ -330,7 +333,7 @@ let jsonData = try JSONEncoder().encode(records)
 let db = try BlazeDBClient(
  name: "MigratedDB",
  fileURL: destinationURL,
- password: "your-password"
+ password: "Example-Passw0rd"
 )
 
 // Import data
@@ -392,7 +395,7 @@ See [Null Handling Guide](./NULL_HANDLING.md) for complete details.
 let db = try BlazeDBClient(
  name: "MigratedDB",
  fileURL: migratedURL,
- password: "your-password"
+ password: "Example-Passw0rd"
 )
 
 // Check record count
@@ -506,6 +509,7 @@ For a typical migration:
 ## Example: Complete Migration Workflow
 
 ```swift
+import Foundation
 import BlazeDB
 
 func migrateFromSQLite() throws {
@@ -519,7 +523,7 @@ func migrateFromSQLite() throws {
  try SQLiteMigrator.importFromSQLite(
  source: sourceURL,
  destination: destURL,
- password: "secure-password",
+ password: "Example-Passw0rd",
  progressHandler: { current, total in
  print("Migrating table \(current)/\(total)...")
  }
@@ -529,7 +533,7 @@ func migrateFromSQLite() throws {
  let db = try BlazeDBClient(
  name: "MigratedDB",
  fileURL: destURL,
- password: "secure-password"
+ password: "Example-Passw0rd"
  )
  let count = try db.count()
  print(" Migration complete: \(count) records")

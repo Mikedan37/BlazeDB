@@ -148,10 +148,10 @@ func setupDatabase() throws {
 ```swift
 // WRONG: Sharing database file between processes
 // Process 1:
-let db1 = try BlazeDB.openDefault(name: "shared", password: "pass")
+let db1 = try BlazeDB.openDefault(name: "shared", password: "Example-Passw0rd")
 
 // Process 2 (different process):
-let db2 = try BlazeDB.openDefault(name: "shared", password: "pass")
+let db2 = try BlazeDB.openDefault(name: "shared", password: "Example-Passw0rd")
 // Both processes writing to same file = corruption risk
 ```
 
@@ -159,10 +159,10 @@ let db2 = try BlazeDB.openDefault(name: "shared", password: "pass")
 ```swift
 // CORRECT: One database per process
 // Process 1:
-let db1 = try BlazeDB.openDefault(name: "process1", password: "pass")
+let db1 = try BlazeDB.openDefault(name: "process1", password: "Example-Passw0rd")
 
 // Process 2:
-let db2 = try BlazeDB.openDefault(name: "process2", password: "pass")
+let db2 = try BlazeDB.openDefault(name: "process2", password: "Example-Passw0rd")
 ```
 
 **Why:** BlazeDB enforces exclusive process-level locking. Multi-process access will fail or corrupt data.
@@ -184,7 +184,7 @@ try db.insert(record) // May fail silently or corrupt data
 // CORRECT: Explicit schema validation
 let db = try BlazeDB.openWithSchemaValidation(
  name: "mydb",
- password: "pass",
+ password: "Example-Passw0rd",
  expectedVersion: MyAppSchema.version
 )
 ```

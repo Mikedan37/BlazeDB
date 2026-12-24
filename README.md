@@ -1,40 +1,95 @@
 # BlazeDB
 
-BlazeDB keeps your app’s data in an encrypted file on the device and lets you read and write it with Swift types—no separate database server to install or host.
-
-The library runs **inside your app process**. You open a database with a password, save `Codable` models, and load or filter them with Swift code. Data is stored in a `.blazedb` file (and related sidecar files) at a path you choose or at the platform default location.
+**An encrypted database that runs inside your Swift app.** Save `Codable` structs to a local file, query them in plain Swift, and let your SwiftUI lists update themselves. There is no server to run and no SQL to write.
 
 [![CI](https://github.com/Mikedan37/BlazeDB/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mikedan37/BlazeDB/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v2.8.2-green.svg)](RELEASE.md)
+[![Release](https://img.shields.io/github/v/release/Mikedan37/BlazeDB?color=green)](RELEASE.md)
+[![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20macOS%20%7C%20watchOS%20%7C%20tvOS%20%7C%20Linux-blue.svg)](Docs/COMPATIBILITY.md)
+[![Swift](https://img.shields.io/badge/Swift-6.1+-orange.svg)](https://swift.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Swift](https://img.shields.io/badge/Swift-6.0+-orange.svg)](https://swift.org)
-
-**Release:** [v2.8.2](RELEASE.md) · [Changelog](CHANGELOG.md) · [License](LICENSE) (MIT)
-
----
-
-## What you can use it for
-
-These are **example shapes** of apps BlazeDB can back—not a list of shipped products:
-
-- **Notes or journals** — save many text entries, list them, filter by title or tag fields you store on the model.
-- **Task or checklist apps** — persist items with done/open state and query the open ones.
-- **Offline catalogs** — hold product or inventory records locally when the network is unreliable.
-
-BlazeDB helps when you want **searchable, structured storage** in Swift without hand-rolling JSON files, plist bookkeeping, or your own encryption layer. It is **not** SQL, and it does not replace a server-side database if you need multi-user cloud storage out of the box.
-
----
 
 <a id="start-here-new-users"></a>
+
+```swift
+import Foundation
+import BlazeDB
+
+struct Note: BlazeStorable {
+    var id = UUID()
+    var title: String
+    var body: String
+}
+
+// Creates the encrypted file on first use. A password needs 12 or more characters
+// with upper and lower case letters and a number.
+let db = try BlazeDB.open(name: "demo", password: "Example-Passw0rd")
+
+var note = Note(title: "Groceries", body: "Milk")
+try db.put(note)                                  // save
+
+note.body = "Milk and eggs"
+try db.put(note)                                  // update: same id, new content
+
+let groceries: [Note] = try db.query("note")      // find: the type name in lower case
+    .where("title", equals: "Groceries")
+    .all()
+print(groceries.map(\.body))
+
+let same: Note? = try db.get("note:\(note.id)")   // load one by id
+print(same?.body ?? "not found")
+
+try db.delete(note)                               // remove
+try db.close()
+```
+
+CI compiles and runs exactly this code. To try it yourself, paste it into the `main.swift` of a command-line tool.
+
+## Why BlazeDB
+
+- **Encryption is the default.** Records are stored in AES-256-GCM encrypted pages, and every database needs a password.
+- **Plain Swift.** Your structs are the schema. No SQL, no code generation, no separate model file.
+- **Live SwiftUI lists.** A property wrapper keeps a view in step with the data.
+- **Built for crashes.** Committed changes go through a write-ahead log and are recovered at the next open ([what is guaranteed](Docs/Status/DURABILITY_MODE_SUPPORT.md)).
+- **Transactions.** Group changes and commit or roll back all of them ([guide](Docs/DEVELOPER_GUIDE.md#transactions)).
+- **A command-line tool.** `blazedb` opens the same files once your app is closed, so you can look at your data and edit it ([CLI](Docs/Tools/BLAZESHELL_DOCUMENTATION.md)).
+
+**In use:** [Seeker for iPhone](https://www.seekerscore.com/iphone) (TestFlight beta, by the author of BlazeDB) keeps résumés and saved jobs on the device with BlazeDB.
+
 <a id="try-blazedb-from-this-repo"></a>
+<a id="add-blazedb-to-your-app"></a>
 
-## Try it
+## Install
 
-Pick **one** path: run the sample from a clone, or add the package to an app you already have.
+| | Minimum |
+|---|---|
+| Swift | 6.1 (Xcode 16.3) |
+| iOS, tvOS | 15 |
+| macOS | 15 (14 from the next release) |
+| watchOS | 8 |
+| visionOS | 1, without the SwiftUI part for now |
+| Linux | a distribution with a Swift 6.1 toolchain |
 
-### A. From a clone (fastest smoke test)
+**Xcode:** choose **File → Add Package Dependencies** and paste `https://github.com/Mikedan37/BlazeDB.git`. When Xcode lists the products, add only **BlazeDB** to your app.
 
-Requires [Swift 6.0+](https://www.swift.org/install/) (matches `swift-tools-version:6.0` in `Package.swift`).
+**Swift package:** the `platforms` line is needed. Without it the build stops with "requires minimum platform version".
+
+```swift
+// swift-tools-version:6.0
+import PackageDescription
+
+let package = Package(
+    name: "MyApp",
+    platforms: [.macOS(.v15), .iOS(.v15)],
+    dependencies: [
+        .package(url: "https://github.com/Mikedan37/BlazeDB.git", from: "2.8.2")
+    ],
+    targets: [
+        .executableTarget(name: "MyApp", dependencies: ["BlazeDB"])
+    ]
+)
+```
+
+**Just looking?** Run the demo from a clone. It saves a few notes, closes the file, opens it again and prints `Success (persisted across reopen)`.
 
 ```bash
 git clone https://github.com/Mikedan37/BlazeDB.git
@@ -42,53 +97,63 @@ cd BlazeDB
 swift run HelloBlazeDB
 ```
 
-You should see **`Success (persisted across reopen)`** when inserts survive closing and reopening the database file.
+## SwiftUI
 
-### B. Add BlazeDB to your Swift package or Xcode app
-
-In `Package.swift`:
+Put the `Note` struct from above in a file of its own. This list updates by itself when a note is added, changed or deleted:
 
 ```swift
-dependencies: [
-    .package(url: "https://github.com/Mikedan37/BlazeDB.git", from: "2.8.2")
-],
-targets: [
-    .target(name: "YourApp", dependencies: ["BlazeDB"])
-]
-```
-
-In Xcode: **File → Add Package Dependencies** and paste the same URL. Import **`BlazeDB`** in source files.
-
-### Minimal Swift example (default API)
-
-This uses the recommended entry point: `BlazeDB.open`, then `put`, `get`, and `query`. Each model type gets a short **namespace** derived from its struct name (`Note` → `"note"`). Use that string in `query("note")` and in keys like `"note:<uuid>"`.
-
-```swift
+import SwiftUI
 import BlazeDB
 
-struct Note: BlazeStorable {
-    var id: UUID = UUID()
-    var title: String
-    var body: String
+struct NotesView: View {
+    @Environment(\.blazeDBClient) private var db
+    @BlazeStorableQuery(kind: Note.self) private var notes: [Note]
+
+    var body: some View {
+        List {
+            Button("Add a note") {
+                _ = try? db?.put(Note(title: "New note", body: ""))
+            }
+            ForEach(notes) { note in
+                Text(note.title)
+            }
+        }
+    }
 }
-
-let db = try BlazeDB.open(name: "demo", password: "Choose-a-strong-password")
-let note = Note(title: "Groceries", body: "Milk and eggs")
-try db.put(note)
-
-let loaded: Note? = try db.get("note:\(note.id.uuidString)")
-let matches: [Note] = try db.query("note")
-    .where("title", equals: "Groceries")
-    .all()
 ```
 
-Opening with `name:` creates or opens `demo.blazedb` under the [platform default folder](Docs/GettingStarted/DEFAULT_STORAGE_PATHS.md). A password is **required**; it is used to derive encryption keys for the file ([key handling](Docs/Status/KEY_MANAGEMENT_AND_COMPATIBILITY.md)).
+Open the database once, in the app, and hand it to your views:
 
-CI checks this pattern with `swift run ReadmeSamples --only start-here` after you build once from a clone.
+```swift
+import SwiftUI
+import BlazeDB
 
-For update, delete, reopen, and file locations, continue in **[Getting Started](Docs/GettingStarted/README.md)**.
+@main
+struct NotesApp: App {
+    private let database = Result {
+        try BlazeDB.open(name: "notes", password: DatabasePassword.loadOrCreate())
+    }
 
----
+    var body: some Scene {
+        WindowGroup {
+            switch database {
+            case .success(let db):
+                NotesView().blazeDBEnvironment(db)
+            case .failure(let error):
+                Text("Could not open your notes: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+```
+
+`DatabasePassword` is the [Keychain helper](Docs/GettingStarted/README.md#where-to-keep-the-password) from the next section. Handle a failed open in a real app, as above. It happens, for example, when a backup is restored to a new phone, because the password stays on the old one.
+
+Several model types in one database? Read [this note about 2.8.2](Docs/GettingStarted/README.md#typed-api) first. More: [SwiftUI database patterns](Docs/GettingStarted/SWIFTUI_DATABASE_PATTERNS.md).
+
+## Where to keep the password
+
+Do not put the real password in your source code. In an app, create a random one on first launch and store it in the Keychain: [ready-made code](Docs/GettingStarted/README.md#where-to-keep-the-password). If the password is lost, the data cannot be read again, not even by you. [How keys are derived](Docs/Status/KEY_MANAGEMENT_AND_COMPATIBILITY.md).
 
 <a id="is-it-a-fit"></a>
 <a id="do-not-use-blazedb-when-you-need"></a>
@@ -96,59 +161,36 @@ For update, delete, reopen, and file locations, continue in **[Getting Started](
 
 ## Is it a fit?
 
-| Good fit | Often better elsewhere |
+| Good fit | Better with something else |
 |----------|-------------------------|
-| Swift app, local encrypted storage, document-style records | SQL, spreadsheets, or heavy ad hoc reporting → SQLite or GRDB |
-| One app (or one **owning** process) writes the database file | Many uncoordinated writers on the same file path |
-| In-app filtering via BlazeDB’s query builders | A built-in network database or multi-device sync in the default OSS package |
+| Notes, tasks, journals, offline catalogs and other structured data on the device | SQL, reporting or heavy analytics: SQLite or GRDB |
+| Data that should be encrypted without extra setup | The fastest possible inserts with no encryption: SQLite |
+| One app or one service that owns the file | Several processes writing to the same file |
+| Data that stays on one device | Built-in sync between devices, or a hosted database |
 
-**Process ownership:** One running process should **own** writes to a given `.blazedb` path (exclusive file lock). Other clients can talk to **your** macOS/Linux service or worker that holds the file open and serializes writes; on iOS, keep the database in the app. Details: [Why single writer](Docs/Guarantees/WHY_SINGLE_WRITER.md).
+Side by side with the alternatives: [Why not SQLite?](Docs/GettingStarted/WHY_NOT_SQLITE.md) and [Compare embedded storage for Swift](Docs/GettingStarted/COMPARE_EMBEDDED_SWIFT_STORAGE.md).
 
-**Not in the default package:** Device sync / distributed transport ([deferred](Docs/Status/DISTRIBUTED_TRANSPORT_DEFERRED.md)), SQL, a hosted BlazeDB cloud product, or official Go/Rust/Python SDKs (a [C ABI](Docs/Architecture/C_ABI_BYTE_KV.md) exists for embedders who accept that contract).
+**Good to know before you commit**
 
-**Platforms:** macOS and Linux are **runtime-tested** in CI; iOS, watchOS, tvOS, and visionOS are declared and compile-tested; Android/KMM is **experimental** ([Android status](Docs/android-status.md)). See [Compatibility](Docs/COMPATIBILITY.md).
+- One process owns a database file at a time. A second one is refused ([why](Docs/Guarantees/WHY_SINGLE_WRITER.md)).
+- The database engine is tested on macOS and Linux for every change. iOS, watchOS and tvOS are compiled for every change, but the full test suite does not run on them. visionOS is declared but not built in CI yet, and Android is [experimental](Docs/android-status.md). Details: [Compatibility](Docs/COMPATIBILITY.md).
+- BlazeDB is young, and there has been no independent security audit yet. See [Support and limitations](Docs/Support/SUPPORT_AND_LIMITATIONS.md).
 
-**Maturity:** Open source with active development; see [support matrix](Docs/Support/SUPPORT_AND_LIMITATIONS.md) for scope and security wording (encryption protects **data at rest** in the file—it does not by itself secure your whole app).
+## Learn more
 
-Factual comparison with SQLite-style stores: [Why not SQLite?](Docs/GettingStarted/WHY_NOT_SQLITE.md) · [Compare embedded options](Docs/GettingStarted/COMPARE_EMBEDDED_SWIFT_STORAGE.md).
-
----
-
-## What it provides
-
-- **Embedded** — No separate database daemon; your app links the library.
-- **Typed records** — Save and load Swift structs that conform to `BlazeStorable` (`Codable` + `id`).
-- **Encrypted files** — Page encryption by default; password required at open ([details and limits](Docs/Status/KEY_MANAGEMENT_AND_COMPATIBILITY.md)).
-- **Grouped writes** — Transaction APIs to commit or roll back related changes ([developer guide](Docs/DEVELOPER_GUIDE.md#transactions)).
-- **Live lists in SwiftUI** — Query wrappers can refresh when stored data changes; you wire the client into the environment ([SwiftUI patterns](Docs/GettingStarted/SWIFTUI_DATABASE_PATTERNS.md)).
-- **Crash recovery** — Committed work is designed to survive app crashes via a on-disk recovery log ([durability behavior](Docs/Status/DURABILITY_MODE_SUPPORT.md)).
-- **CLI** — The `blazedb` tool inspects and edits `.blazedb` files locally ([CLI docs](Docs/Tools/BLAZESHELL_DOCUMENTATION.md)); not a network server.
-
-Alternative APIs (direct `insert`/`fetch`, raw records, manual mapping) remain available for advanced use; they are documented outside the beginner path.
-
----
-
-## Next steps
-
-| If you want to… | Start here |
+| If you want to… | Go to |
 |-----------------|------------|
-| Complete the first-run tutorial | [Getting Started](Docs/GettingStarted/README.md) |
-| Use BlazeDB in SwiftUI | [SwiftUI database patterns](Docs/GettingStarted/SWIFTUI_DATABASE_PATTERNS.md) |
-| Look up types and methods | [API reference](Docs/API/API_REFERENCE.md) |
-| Check platforms and CI depth | [Compatibility](Docs/COMPATIBILITY.md) · [Support & limitations](Docs/Support/SUPPORT_AND_LIMITATIONS.md) |
-| Understand storage, encryption, guarantees | [Architecture](Docs/Architecture/README.md) · [Guarantees](Docs/Guarantees/WHY_SINGLE_WRITER.md) |
-| Contribute (start small) | [Starter tasks](Docs/Contributing/STARTER_TASKS.md) · [Contributing](CONTRIBUTING.md) |
-| Check measured performance | [Honest performance](Docs/Benchmarks/HONEST_PERFORMANCE.md) · run `./bench` (or `./dev bench`) |
+| Learn the basics step by step | [Getting Started](Docs/GettingStarted/README.md) |
+| Build a SwiftUI app | [SwiftUI database patterns](Docs/GettingStarted/SWIFTUI_DATABASE_PATTERNS.md) |
+| Look up a method | [API reference](Docs/API/API_REFERENCE.md) |
+| Run more examples | [Examples](Examples/README.md) |
+| Use it from C or Go | [C interface](Docs/Architecture/C_ABI_BYTE_KV.md) |
+| Understand how it works | [Architecture](Docs/Architecture/README.md) |
+| See measured performance | [Honest performance](Docs/Benchmarks/HONEST_PERFORMANCE.md), or run `./bench` (or `./dev bench`) |
+| Find anything else | [Documentation index](Docs/README.md) |
 
-Documentation index: [Docs/README.md](Docs/README.md). CLI, Android/KMM, C ABI, benchmarks, and contributor CI details live there—not on this page.
+## Project
 
----
+[Release notes](RELEASE.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Report a security problem](SECURITY.md) · [MIT license](LICENSE)
 
-## Project status
-
-| | |
-|--|--|
-| Release | [v2.8.2](RELEASE.md) · [Changelog](CHANGELOG.md) |
-| Roadmap | [ROADMAP.md](ROADMAP.md) (directional) |
-| Security reports | [SECURITY.md](SECURITY.md) |
-| Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
+Contributions are welcome, and small ones too. Start with the [starter tasks](Docs/Contributing/STARTER_TASKS.md) and [CONTRIBUTING.md](CONTRIBUTING.md). Found a bug or got stuck? [Open an issue](https://github.com/Mikedan37/BlazeDB/issues/new/choose).

@@ -12,7 +12,7 @@ public enum BlazeDB {
     /// Use this for most app code. The returned handle is where you call `put`, `get`, and `query(_:)`.
     ///
     /// ```swift
-    /// let db = try BlazeDB.open(name: "demo", password: "pass-123")
+    /// let db = try BlazeDB.open(name: "demo", password: "Example-Passw0rd")
     /// ```
     public static func open(name: String, password: String) throws -> BlazeDBClient {
         try BlazeDBClient.open(named: name, password: password)
@@ -24,7 +24,7 @@ public enum BlazeDB {
     ///
     /// ```swift
     /// let dbURL = URL(fileURLWithPath: "/tmp/demo.blazedb")
-    /// let db = try BlazeDB.open(at: dbURL, password: "pass-123")
+    /// let db = try BlazeDB.open(at: dbURL, password: "Example-Passw0rd")
     /// ```
     public static func open(at url: URL, password: String) throws -> BlazeDBClient {
         try BlazeDBClient.open(at: url, password: password)

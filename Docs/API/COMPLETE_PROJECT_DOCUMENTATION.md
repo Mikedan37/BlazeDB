@@ -50,14 +50,14 @@ The primary interface for all database operations.
 let db = try BlazeDBClient(
  name: "MyApp",
  fileURL: url,
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 )
 
 // Failable initialization (no try-catch needed)
 guard let db = BlazeDBClient(
  name: "MyApp",
  at: url,
- password: "secure-password-123"
+ password: "Example-Passw0rd"
 ) else {
  print("Failed to initialize")
  return
@@ -544,7 +544,7 @@ Comprehensive database monitoring and management tool.
 
 3. **Create Database:**
  ```swift
- let db = try BlazeDBClient(name: "MyApp", fileURL: url, password: "password")
+ let db = try BlazeDBClient(name: "MyApp", fileURL: url, password: "Example-Passw0rd")
  ```
 
 4. **Use It:**

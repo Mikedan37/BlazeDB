@@ -17,7 +17,7 @@ All RLS filtering is **additive** and **non-invasive** - it wraps the existing q
 ### 1. Enable RLS
 
 ```swift
-let db = try BlazeDBClient(name: "myapp", fileURL: url, password: "secret")
+let db = try BlazeDBClient(name: "myapp", fileURL: url, password: "Example-Passw0rd")
 db.rls.enable()
 ```
 

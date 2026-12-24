@@ -20,12 +20,12 @@ extension BlazeDBClient {
     /// BlazeDB always encrypts data. You must provide a password.
     ///
     /// ```swift
-    /// let db = try BlazeDBClient.open(named: "myapp", password: "my-secure-password-123")
+    /// let db = try BlazeDBClient.open(named: "myapp", password: "Example-Passw0rd")
     /// ```
     ///
     /// - Parameters:
     ///   - name: Database name (becomes the filename)
-    ///   - password: Encryption password (required, minimum 8 characters)
+    ///   - password: Encryption password: 12 or more characters with upper and lower case letters and a number
     /// - Returns: Ready-to-use database client
     ///
     /// Database is stored in the platform default location:
@@ -50,12 +50,12 @@ extension BlazeDBClient {
     ///
     /// ```swift
     /// let url = URL(fileURLWithPath: "/path/to/my.blazedb")
-    /// let db = try BlazeDBClient.open(at: url, password: "my-secure-password-123")
+    /// let db = try BlazeDBClient.open(at: url, password: "Example-Passw0rd")
     /// ```
     ///
     /// - Parameters:
     ///   - url: File URL for the database
-    ///   - password: Encryption password (required, minimum 8 characters)
+    ///   - password: Encryption password: 12 or more characters with upper and lower case letters and a number
     /// - Returns: Ready-to-use database client
     public static func open(
         at url: URL,
@@ -96,7 +96,7 @@ extension BlazeDBClient {
     /// ## Example
     /// ```swift
     /// // Custom path
-    /// let db = try BlazeDB.open(name: "mydb", path: "./data/mydb.blazedb", password: "secure-password")
+    /// let db = try BlazeDB.open(name: "mydb", path: "./data/mydb.blazedb", password: "Example-Passw0rd")
     /// ```
     @available(*, deprecated, message: "Use open(at:password:) for custom paths.")
     public static func open(
@@ -134,7 +134,7 @@ extension BlazeDBClient {
     /// ## Example
     /// ```swift
     /// // CLI tool
-    /// let db = try BlazeDB.openForCLI(name: "mytool", password: "secure-password")
+    /// let db = try BlazeDB.openForCLI(name: "mytool", password: "Example-Passw0rd")
     /// ```
     @available(*, deprecated, message: "Use open(named:password:) for production, openForTesting() for tests.")
     public static func openForCLI(
@@ -166,7 +166,7 @@ extension BlazeDBClient {
     /// ## Example
     /// ```swift
     /// // Server application
-    /// let db = try BlazeDB.openForDaemon(name: "myserver", password: "secure-password")
+    /// let db = try BlazeDB.openForDaemon(name: "myserver", password: "Example-Passw0rd")
     /// ```
     @available(*, deprecated, message: "Use open(named:password:) for production, openForTesting() for tests.")
     public static func openForDaemon(

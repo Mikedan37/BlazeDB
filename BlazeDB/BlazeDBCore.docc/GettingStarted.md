@@ -17,6 +17,7 @@ Depend on the **BlazeDB** product (it re-exports ``BlazeDBCore``).
 Conform your type to ``BlazeStorable``. It must be `Codable`, `Identifiable`, and use `UUID` as the id type.
 
 ```swift
+import Foundation
 import BlazeDB
 
 struct Job: BlazeStorable {
@@ -34,7 +35,7 @@ BlazeDB stores each model under a namespace derived from the type name (for exam
 **SwiftUI apps:** use one app-owned holder (see <doc:SwiftUIIntegration>). Example:
 
 ```swift
-public final class SeekerDatabase {
+public final class SeekerDatabase: Sendable {
     public static let shared: SeekerDatabase = {
         do {
             return try SeekerDatabase()
@@ -71,7 +72,7 @@ The ``BlazeDB`` facade mirrors the same calls:
 let db = try BlazeDB.open(name: "seeker", password: "YourSecurePassword123!")
 ```
 
-Passwords must meet the library minimum length (8 characters). Store production passwords in Keychain, not source.
+A password needs 12 or more characters with upper and lower case letters and a number. Store production passwords in Keychain, not source.
 
 ## 4. Create, read, update
 

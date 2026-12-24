@@ -36,6 +36,12 @@ swift run blazedb
 - **`--scan-home`** starts the home scan immediately when the picker opens.
 - Rows show **size and last-modified** plus chips **`[recent]`**, **`[bookmarked]`**, **`[locked]`** (password still required).
 
+### **Opening the database of your own app**
+
+- Close the app first. Only one process can have a database open.
+- Print `db.fileURL.path` in the app to find the file. A sandboxed Mac app keeps it in its container, which the picker does not list.
+- If the app creates a random password, use a fixed one in debug builds (`#if DEBUG`), so that you know what to enter.
+
 ### **Direct open (path + password)**
 
 ```bash

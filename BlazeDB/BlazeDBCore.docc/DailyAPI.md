@@ -29,7 +29,7 @@ See <doc:SwiftUIIntegration>.
 **Apps:** hold one client on a type you own (for example `SeekerDatabase.shared.db`):
 
 ```swift
-public final class SeekerDatabase {
+public final class SeekerDatabase: Sendable {
     public static let shared: SeekerDatabase = {
         do {
             return try SeekerDatabase()

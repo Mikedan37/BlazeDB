@@ -34,9 +34,9 @@ Use **`import BlazeDB`** only. The **`BlazeDB`** package product re-exports the 
 import SwiftUI
 import BlazeDB
 
-final class AppDatabase {
+final class AppDatabase: Sendable {
     static let shared = AppDatabase()
-    let db = try! BlazeDB.open(name: "myapp", password: "Password123!")
+    let db = try! BlazeDB.open(name: "myapp", password: DatabasePassword.loadOrCreate())
 }
 
 @main
@@ -49,6 +49,8 @@ struct MyApp: App {
     }
 }
 ```
+
+**`DatabasePassword`** is the [Keychain helper from Getting Started](README.md#where-to-keep-the-password). **`try!`** keeps the sample short. A real app should handle a failed open, as the [README sample](../../README.md#swiftui) does.
 
 **Model** (shared):
 
@@ -177,13 +179,13 @@ struct ListWithStoreView: View {
 
 For **one** shared app database, keep the same **`AppDatabase`** + **`.blazeDBEnvironment`** at the root as Level 1. Add tabs, navigation stacks, or feature modules as ordinary SwiftUI; each screen uses **`@BlazeStorableQuery`** (or **`@BlazeQuery`** if you use **`BlazeDocument`**) and, when needed, its own store. Avoid opening **extra** clients ad hoc in leaf views — if you have **separate** databases (e.g. personal vs. work), inject each at the **root of its subtree** (see **Multiple databases** under Level 1).
 
-Below, **`Item`** includes a **`isCompleted`** field so one tab can filter on it (same pattern as Level 1, one extra property).
+Below, **`Item`** includes a **`isCompleted`** field so one tab can filter on it (same pattern as Level 1, one extra property). It is optional, because the items saved in Level 1 do not have it: with **`var isCompleted: Bool = false`** they would no longer show up ([why](README.md#common-questions)).
 
 ```swift
 struct Item: BlazeStorable {
     var id: UUID = UUID()
     var title: String
-    var isCompleted: Bool = false
+    var isCompleted: Bool?
 }
 
 struct MainTabView: View {

@@ -15,7 +15,7 @@
 let bugsDB = try BlazeDBClient(
  name: "Bugs",
  at: bugsURL,
- password: "pass"
+ password: "Example-Passw0rd"
 )
 
 // Enable cross-app sync
@@ -47,7 +47,7 @@ let bugs = try await bugTrackerDB.fetchAll()
 let bugsDB = try BlazeDBClient(
  name: "Bugs",
  at: bugsURL,
- password: "pass"
+ password: "Example-Passw0rd"
 )
 
 // Enable sync with server
@@ -70,8 +70,8 @@ try await bugsDB.enableSync(
 ### **3. Local DB-to-DB (Same Device, Same App):**
 
 ```swift
-let bugsDB = try BlazeDBClient(name: "Bugs", at: bugsURL, password: "pass")
-let usersDB = try BlazeDBClient(name: "Users", at: usersURL, password: "pass")
+let bugsDB = try BlazeDBClient(name: "Bugs", at: bugsURL, password: "Example-Passw0rd")
+let usersDB = try BlazeDBClient(name: "Users", at: usersURL, password: "Example-Passw0rd")
 
 let topology = BlazeTopology()
 

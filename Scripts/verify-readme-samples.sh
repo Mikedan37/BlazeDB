@@ -40,9 +40,23 @@ done < <(
   } | sort -u
 )
 
-echo "Running ReadmeSamples (README code patterns)"
+echo "Running StartHere (the README's own code)"
 START_TS="$(date +%s)"
-if readme_verify_run_product ReadmeSamples "$TMP_DIR"; then
+mkdir -p "$TMP_DIR/sample-home"
+if ! START_HERE_OUTPUT="$(readme_verify_run_product StartHere "$TMP_DIR" "$TMP_DIR/sample-home")"; then
+  echo "$START_HERE_OUTPUT"
+  echo "FAILED: the first sample in README.md does not run"
+  exit 1
+fi
+if [ "$(echo "$START_HERE_OUTPUT" | grep -c "Milk and eggs")" -ne 2 ]; then
+  echo "$START_HERE_OUTPUT"
+  echo "FAILED: the first sample in README.md should find the note twice, by query and by id"
+  exit 1
+fi
+echo "PASS: README sample"
+
+echo "Running ReadmeSamples (more documented patterns)"
+if readme_verify_run_product ReadmeSamples "$TMP_DIR" "$TMP_DIR/sample-home"; then
   END_TS="$(date +%s)"
   ELAPSED="$((END_TS - START_TS))"
   echo "Sample verification runtime: ${ELAPSED}s"

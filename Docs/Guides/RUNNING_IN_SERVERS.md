@@ -87,7 +87,7 @@ If you attempt to open a database that is already open in another process, you w
 
 ```swift
 // 1. Open database
-let db = try BlazeDB.openForDaemon(name: "server", password: "secure-password")
+let db = try BlazeDB.openForDaemon(name: "server", password: "Example-Passw0rd")
 
 // 2. Validate schema (if using schema versioning)
 struct ServerSchema: BlazeSchema {
@@ -165,7 +165,7 @@ class Server {
  let db: BlazeDBClient
 
  init() throws {
- self.db = try BlazeDB.openForDaemon(name: "server", password: "pass")
+ self.db = try BlazeDB.openForDaemon(name: "server", password: "Example-Passw0rd")
  }
 }
 ```

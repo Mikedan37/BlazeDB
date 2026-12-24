@@ -11,7 +11,7 @@ func ashPileExample() throws {
     let db = try BlazeDBClient(
         name: "ashpile",
         fileURL: fileURL,
-        password: "ashpile-password"
+        password: "Example-Passw0rd"
     )
     
     // MARK: - Setup Teams

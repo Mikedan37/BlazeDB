@@ -16,7 +16,7 @@ Write      →  @Environment(\.blazeDBClient) + try db.put(model)
 ```swift
 import BlazeDB
 
-public final class SeekerDatabase {
+public final class SeekerDatabase: Sendable {
     public static let shared: SeekerDatabase = {
         do {
             return try SeekerDatabase()

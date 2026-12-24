@@ -10,13 +10,13 @@
 ```swift
 let url = FileManager.default.urls(for:.documentDirectory, in:.userDomainMask)[0]
 .appendingPathComponent("myapp.blazedb")
-let db = try BlazeDBClient(name: "MyApp", fileURL: url, password: "password")
+let db = try BlazeDBClient(name: "MyApp", fileURL: url, password: "Example-Passw0rd")
 ```
 
 ### **After (Simple):**
 ```swift
 // Just a name - that's it!
-let db = try BlazeDBClient(name: "MyApp", password: "password")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 ```
 
 **Database is automatically stored in:**
@@ -30,13 +30,13 @@ let db = try BlazeDBClient(name: "MyApp", password: "password")
 
 ```swift
 // Standard initialization
-let db = try BlazeDBClient(name: "MyApp", password: "secure-password-123")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 
 // With project namespace
-let db = try BlazeDBClient(name: "MyApp", password: "secure-password-123", project: "MyProject")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd", project: "MyProject")
 
 // Failable (no try-catch needed)
-guard let db = BlazeDBClient.create(name: "MyApp", password: "secure-password-123") else {
+guard let db = BlazeDBClient.create(name: "MyApp", password: "Example-Passw0rd") else {
  print("Failed to create database")
  return
 }
@@ -80,7 +80,7 @@ if BlazeDBClient.databaseExists(named: "MyApp") {
 
 ```swift
 // Register database for easy lookup
-let db = try BlazeDBClient(name: "MyApp", password: "password")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 BlazeDBClient.registerDatabase(name: "MyApp", client: db)
 
 // Get registered database
@@ -106,7 +106,7 @@ BlazeDBClient.unregisterDatabase(named: "MyApp")
 import BlazeDB
 
 // Create database
-let db = try BlazeDBClient(name: "MyApp", password: "secure-password-123")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 
 // Use it!
 let id = try db.insert(BlazeDataRecord(["title":.string("Hello")]))
@@ -117,9 +117,9 @@ let record = try db.fetch(id: id)
 
 ```swift
 // Create multiple databases easily
-let userDB = try BlazeDBClient(name: "UserData", password: "password1")
-let cacheDB = try BlazeDBClient(name: "Cache", password: "password2")
-let settingsDB = try BlazeDBClient(name: "Settings", password: "password3")
+let userDB = try BlazeDBClient(name: "UserData", password: "Example-Passw0rd-1")
+let cacheDB = try BlazeDBClient(name: "Cache", password: "Example-Passw0rd-2")
+let settingsDB = try BlazeDBClient(name: "Settings", password: "Example-Passw0rd-3")
 
 // Each is stored separately in Application Support
 ```
@@ -138,7 +138,7 @@ for dbInfo in databases {
 
  // Open database (requires password)
  // In production, you'd get password from secure storage
- let db = try BlazeDBClient(name: dbInfo.name, password: "password")
+ let db = try BlazeDBClient(name: dbInfo.name, password: "Example-Passw0rd")
  // Use db...
 }
 ```
@@ -147,8 +147,8 @@ for dbInfo in databases {
 
 ```swift
 // Register databases at app startup
-let userDB = try BlazeDBClient(name: "UserData", password: "password")
-let cacheDB = try BlazeDBClient(name: "Cache", password: "password")
+let userDB = try BlazeDBClient(name: "UserData", password: "Example-Passw0rd")
+let cacheDB = try BlazeDBClient(name: "Cache", password: "Example-Passw0rd")
 
 BlazeDBClient.registerDatabase(name: "UserData", client: userDB)
 BlazeDBClient.registerDatabase(name: "Cache", client: cacheDB)
@@ -203,12 +203,12 @@ if let db = BlazeDBClient.getRegisteredDatabase(named: "UserData") {
 ```swift
 let url = FileManager.default.urls(for:.documentDirectory, in:.userDomainMask)[0]
 .appendingPathComponent("myapp.blazedb")
-let db = try BlazeDBClient(name: "MyApp", fileURL: url, password: "password")
+let db = try BlazeDBClient(name: "MyApp", fileURL: url, password: "Example-Passw0rd")
 ```
 
 ### **New Way:**
 ```swift
-let db = try BlazeDBClient(name: "MyApp", password: "password")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 ```
 
 **That's it!** The old API still works, but the new one is much easier.
@@ -220,18 +220,18 @@ let db = try BlazeDBClient(name: "MyApp", password: "password")
 ### **1. Use Descriptive Names:**
 ```swift
 // Good
-let db = try BlazeDBClient(name: "UserData", password: "password")
-let db = try BlazeDBClient(name: "AppCache", password: "password")
+let db = try BlazeDBClient(name: "UserData", password: "Example-Passw0rd")
+let db = try BlazeDBClient(name: "AppCache", password: "Example-Passw0rd")
 
 // Bad
-let db = try BlazeDBClient(name: "db1", password: "password")
-let db = try BlazeDBClient(name: "data", password: "password")
+let db = try BlazeDBClient(name: "db1", password: "Example-Passw0rd")
+let db = try BlazeDBClient(name: "data", password: "Example-Passw0rd")
 ```
 
 ### **2. Register Important Databases:**
 ```swift
 // Register at app startup
-let db = try BlazeDBClient(name: "MyApp", password: "password")
+let db = try BlazeDBClient(name: "MyApp", password: "Example-Passw0rd")
 BlazeDBClient.registerDatabase(name: "MyApp", client: db)
 
 // Use throughout app

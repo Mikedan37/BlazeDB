@@ -85,7 +85,7 @@ struct MigrationProgressView: View {
                 try SQLiteMigrator.importFromSQLite(
                     source: URL(fileURLWithPath: "/path/to/app.sqlite"),
                     destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-                    password: "password",
+                    password: "Example-Passw0rd",
                     progressMonitor: monitor
                 )
             } catch {
@@ -124,7 +124,7 @@ class MigrationManager: ObservableObject {
             try SQLiteMigrator.importFromSQLite(
                 source: URL(fileURLWithPath: "/path/to/app.sqlite"),
                 destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-                password: "password",
+                password: "Example-Passw0rd",
                 progressMonitor: monitor
             )
         }
@@ -143,7 +143,7 @@ class MigrationProgressPoller {
             try SQLiteMigrator.importFromSQLite(
                 source: URL(fileURLWithPath: "/path/to/app.sqlite"),
                 destination: URL(fileURLWithPath: "/path/to/app.blazedb"),
-                password: "password",
+                password: "Example-Passw0rd",
                 progressMonitor: monitor
             )
         }

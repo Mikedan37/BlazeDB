@@ -33,7 +33,7 @@ class AshPileDB {
         db = try BlazeDBClient(
             name: "AshPile",
             fileURL: dbURL,
-            password: "your-secure-password-here"  // ← AES-256 encryption!
+            password: "Example-Passw0rd"  // ← AES-256 encryption!
         )
         
         // Enable RLS

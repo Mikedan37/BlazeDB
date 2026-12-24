@@ -122,6 +122,12 @@ var blazeTargets: [Target] = [
             path: "Examples/HelloBlazeDB"
         ),
         .executableTarget(
+            // The samples in README.md, word for word.
+            name: "StartHere",
+            dependencies: ["BlazeDB"],
+            path: "Examples/StartHere"
+        ),
+        .executableTarget(
             name: "ReadmeSamples",
             dependencies: ["BlazeDB"],
             path: "Examples/ReadmeSamples",
