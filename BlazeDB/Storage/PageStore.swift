@@ -1097,10 +1097,6 @@ public final class PageStore: @unchecked Sendable {
         }
         try dm.appendCommit(transactionID: txID)
 
-        for page in pages {
-            // The WAL holds the page now, so its index is taken even if the write below fails.
-            logicalPageCount = max(logicalPageCount, page.index + 1)
-        }
         try _writeCommittedUnifiedPagesLocked(adding: pages)
         try fileHandle.compatSynchronize()
     }
@@ -1119,6 +1115,10 @@ public final class PageStore: @unchecked Sendable {
     internal func _writeCommittedUnifiedPagesLocked(adding pages: [(index: Int, buffer: Data)] = []) throws {
         committedUnifiedWrites += pages
         guard committedUnifiedWrites.isEmpty == false else { return }
+        // The WAL holds these pages, so their indexes are taken even if a write below fails.
+        for entry in committedUnifiedWrites {
+            logicalPageCount = max(logicalPageCount, entry.index + 1)
+        }
         for entry in committedUnifiedWrites {
             try _writeEncryptedBuffer(index: entry.index, buffer: entry.buffer)
         }

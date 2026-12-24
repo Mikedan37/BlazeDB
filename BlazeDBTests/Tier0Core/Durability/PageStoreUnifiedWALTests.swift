@@ -316,6 +316,7 @@ final class PageStoreUnifiedWALTests: XCTestCase {
             XCTAssertThrowsError(try store.synchronize())
             let committed = try RecoveryManager.recover(walURL: walURL).committedWrites
             XCTAssertEqual(committed.map { Int($0.pageIndex) }, [0, refusedPage], "The log must hold the whole batch")
+            XCTAssertEqual(try store.nextAvailablePageIndex(), refusedPage + 1, "The index of a committed page is taken")
             store.close()
         }
 
@@ -352,6 +353,7 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         try withFileSizeLimit(allowedPages * store.pageSize) {
             XCTAssertThrowsError(try tx.commit())
             XCTAssertEqual(tx.debugState, .committed)
+            XCTAssertEqual(try store.nextAvailablePageIndex(), refusedPage + 2, "The indexes of committed pages are taken")
             store.close()
         }
 
