@@ -2,8 +2,10 @@
 # Human PRs and explicit agent PRs (when you ask for one) are unaffected.
 name: Reject unsolicited Cursor bot PRs
 
+# GitHub refuses `pull_request_target` on public repositories by default. Cursor pushes its branches
+# to this repository, so `pull_request` has the token it needs. Pull requests from forks are left alone.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, ready_for_review]
 
 permissions:
@@ -12,9 +14,10 @@ permissions:
 jobs:
   close-cursor-bot-pr:
     if: >-
-      github.event.pull_request.user.login == 'cursor[bot]' ||
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == 'cursor[bot]' ||
       github.event.pull_request.user.login == 'app/cursor' ||
-      startsWith(github.event.pull_request.head.ref, 'cursor/')
+      startsWith(github.event.pull_request.head.ref, 'cursor/'))
     runs-on: ubuntu-latest
     steps:
       - name: Close PR
