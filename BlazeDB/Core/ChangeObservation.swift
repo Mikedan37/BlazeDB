@@ -245,9 +245,10 @@ extension BlazeDBClient {
     /// Changes made in a transaction are delivered after it was committed, each once and in the order they
     /// were written. Changes that the transaction rolls back, also to a savepoint, are not delivered.
     ///
-    /// The changes of a call that writes several records are delivered after its last write. If it throws half
-    /// way, the changes that stay in the database are delivered. Records that it had added are removed again
-    /// outside a transaction, and are not delivered then.
+    /// The changes of `upsertMany`, `updateMany(ids:set:)`, `updateMany(where:set:)`, `deleteMany(where:)` and
+    /// `purge()` are delivered after the last write of the call. If it throws half way, the changes that stay in
+    /// the database are delivered. Records that a failed `upsertMany` had added are removed again outside a
+    /// transaction, and are not delivered then.
     ///
     /// - Parameter observer: Closure called when changes occur
     /// - Returns: Token to manage observer lifetime
