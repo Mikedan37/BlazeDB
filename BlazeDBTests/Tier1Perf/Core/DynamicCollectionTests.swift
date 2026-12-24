@@ -217,15 +217,50 @@ extension DynamicCollectionTests {
         try? FileManager.default.removeItem(at: metaURL)
     }
 
+    /// A damaged catalog is refused, never rebuilt: a page scan could bring deleted records back.
+    /// Refusing changes no file, so putting the catalog back brings every record back.
     func testCorruptedMetaFileRecovery() throws {
         let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
         let metaURL = tmpURL.deletingPathExtension().appendingPathExtension("meta")
-        let store = try PageStore(fileURL: tmpURL, key: key)
-        _ = FileManager.default.createFile(atPath: metaURL.path, contents: Data("corrupted".utf8))
+        defer {
+            for ext in ["db", "meta", "wal"] {
+                try? FileManager.default.removeItem(at: tmpURL.deletingPathExtension().appendingPathExtension(ext))
+            }
+        }
+        func open() throws -> DynamicCollection {
+            try DynamicCollection(
+                store: PageStore(fileURL: tmpURL, key: key), metaURL: metaURL, project: "TestProject", encryptionKey: key
+            )
+        }
 
-        XCTAssertNoThrow(try DynamicCollection(store: store, metaURL: metaURL, project: "TestProject", encryptionKey: key))
-        try? FileManager.default.removeItem(at: tmpURL)
-        try? FileManager.default.removeItem(at: metaURL)
+        let collection = try open()
+        let kept = try collection.insert(BlazeDataRecord(["title": .string("kept")]))
+        let deleted = try collection.insert(BlazeDataRecord(["title": .string("deleted")]))
+        try collection.delete(id: deleted)
+        try collection.persist()
+        try collection.close()
+        let catalog = try Data(contentsOf: metaURL)
+        let pages = try Data(contentsOf: tmpURL)
+        XCTAssertFalse(pages.isEmpty)
+
+        for damaged in [Data("corrupted".utf8), Data(), Data(catalog.dropLast(catalog.count / 2))] {
+            try damaged.write(to: metaURL)
+            XCTAssertThrowsError(try open(), "\(damaged.count) bytes of catalog") { error in
+                guard case BlazeDBError.corruptedData(let location, _) = error else {
+                    return XCTFail("unexpected error: \(error)")
+                }
+                XCTAssertEqual(location, metaURL.path)
+            }
+            XCTAssertEqual(try Data(contentsOf: metaURL), damaged, "a refused open changed the catalog")
+            XCTAssertEqual(try Data(contentsOf: tmpURL), pages, "a refused open changed the data file")
+        }
+
+        try catalog.write(to: metaURL)
+        let reopened = try open()
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.fetch(id: kept)?.storage["title"], .string("kept"))
+        XCTAssertNil(try reopened.fetch(id: deleted))
+        XCTAssertEqual(try reopened.fetchAll().count, 1)
     }
 
     func testFetchByInvalidCompoundIndexThrows() throws {
