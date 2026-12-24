@@ -490,7 +490,8 @@ public final class PageStore: @unchecked Sendable {
     private func _makeUncheckpointedPagesDurableLocked() throws {
         let hadStagedPages = !uncheckpointedPageImages.isEmpty
         try _applyUncheckpointedPagesLocked()
-        if hadStagedPages || mainFileNeedsSync {
+        // Unified writers need not set mainFileNeedsSync: the log makes their commits durable until it is emptied.
+        if walMode == .unified || hadStagedPages || mainFileNeedsSync {
             #if DEBUG
             if Self.checkpointFsyncFailureEnabledForTests() {
                 throw NSError(
