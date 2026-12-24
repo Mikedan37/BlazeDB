@@ -523,9 +523,11 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionRangeIndexFieldsSnapshot: [String] = []
     var transactionFreePagesSnapshot: [Int] = []
     var transactionNextPageIndexSnapshot: Int = 0
-    /// Changes that a rollback of the open transaction drops, in write order. Guarded by `writeLock`.
+    /// Changes of the open transaction or, without one, of the running write, in write order. A rollback drops
+    /// them. Guarded by `writeLock`.
     var pendingChanges: [DatabaseChange] = []
-    /// Changes before those, which wait only for the outermost `performSafeWrite` to end. Guarded by `writeLock`.
+    /// Changes before those, which no rollback drops. They wait only for the outermost `performSafeWrite` to end.
+    /// Guarded by `writeLock`.
     var settledChanges: [DatabaseChange] = []
     /// How many `performSafeWrite` calls are running inside each other. Guarded by `writeLock`.
     var safeWriteDepth = 0
@@ -2114,8 +2116,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             return
         }
 
-        // What the enclosing batch queued before this write stays queued when this write fails.
-        settlePendingChanges()
+        // The earlier writes of an enclosing batch have settled their changes. Those stay when this write fails.
         let settledBefore = settledChanges.count
 
         // Snapshot indexMap on the collection queue so rollback does not race with fetch().
@@ -2286,8 +2287,6 @@ public final class BlazeDBClient: @unchecked Sendable {
         try createDurableTransactionBackups()
         try writeDurableTransactionState(phase: Self.openPhase)
 
-        // In a trigger of a batch: the batch's changes so far are not part of the transaction.
-        settlePendingChanges()
         transactionIndexMapSnapshot = snapshot.0
         transactionSecondaryIndexesSnapshot = snapshot.1
         transactionRecordSnapshot = snapshot.2
