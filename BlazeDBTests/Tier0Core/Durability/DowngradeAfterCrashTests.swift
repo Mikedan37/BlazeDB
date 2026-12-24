@@ -43,28 +43,47 @@ final class DowngradeAfterCrashTests: XCTestCase {
         try Data().write(to: walURL)
     }
 
-    private func readableAfterDowngrade(mvcc: Bool, _ write: (BlazeDBClient) throws -> Void) throws -> Int {
+    /// How many rows are missing, outdated or back after 2.8.2 opened what a crash left.
+    private func changesLost(mvcc: Bool, _ write: (BlazeDBClient) throws -> Void) throws -> Int {
         let db = try open()
         db.setMVCCEnabled(mvcc)
         try write(db)
+        let expected = Set(try db.fetchAll().compactMap { $0.storage["n"]?.intValue })
         db.collection.store.simulateCrashForTests()
         return try withExtendedLifetime(db) {
             try applyFirstCommitAndEmptyTheLog()
             let reopened = try open()
             defer { try? reopened.close() }
-            return try reopened.readAll().records.count
+            let kept = Set(try reopened.readAll().records.compactMap { $0.storage["n"]?.intValue })
+            return max(expected.subtracting(kept).count, kept.subtracting(expected).count)
         }
     }
 
     func testAtMostAboutOneHundredChangesAreLost() throws {
-        let writes: [(name: String, count: Int, write: (BlazeDBClient) throws -> Void)] = [
-            ("single inserts", 950, { db in for n in 0..<950 { try db.insert(self.row(n)) } }),
-            ("small batches", 940, { db in for start in stride(from: 0, to: 940, by: 20) { try db.insertMany((start..<(start + 20)).map(self.row)) } })
+        func rows(_ range: Range<Int>) -> [BlazeDataRecord] { range.map(row) }
+        let writes: [(name: String, write: (BlazeDBClient) throws -> Void)] = [
+            ("single inserts", { db in for n in 0..<950 { try db.insert(self.row(n)) } }),
+            ("small batches", { db in for start in stride(from: 0, to: 940, by: 20) { try db.insertMany(rows(start..<(start + 20))) } }),
+            // A batch saves the catalog, which must not restart the count while the log is kept.
+            ("a batch between single inserts", { db in
+                for n in 0..<90 { try db.insert(self.row(n)) }
+                try db.insertMany(rows(90..<91))
+                for n in 91..<190 { try db.insert(self.row(n)) }
+            }),
+            ("a batch between updates", { db in
+                let ids = try db.insertMany(rows(0..<300))
+                for n in 0..<90 { try db.updateFields(id: ids[n], fields: ["n": .int(1_000 + n)]) }
+                try db.insertMany(rows(300..<301))
+                for n in 90..<189 { try db.updateFields(id: ids[n], fields: ["n": .int(1_000 + n)]) }
+            }),
+            ("small batches of deletes", { db in
+                let ids = try db.insertMany(rows(0..<300))
+                for start in stride(from: 0, to: 190, by: 10) { _ = try db.deleteMany(ids: Array(ids[start..<(start + 10)])) }
+            })
         ]
         for mvcc in [false, true] {
-            for (name, count, write) in writes {
-                let readable = try readableAfterDowngrade(mvcc: mvcc, write)
-                XCTAssertGreaterThanOrEqual(readable, count - 100, "\(name), mvcc=\(mvcc)")
+            for (name, write) in writes {
+                XCTAssertLessThanOrEqual(try changesLost(mvcc: mvcc, write), 100, "\(name), mvcc=\(mvcc)")
                 tearDown()
                 try setUpWithError()
             }
