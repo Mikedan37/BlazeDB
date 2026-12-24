@@ -65,9 +65,7 @@ public final class BlazeCollection<Record: BlazeRecord> {
     }
     
     func fetch(matching filter: (Record) -> Bool) throws -> [Record] {
-        try queue.sync {
-            return try fetchAll().filter(filter)
-        }
+        try fetchAll().filter(filter)
     }
     
     func fetch(id: UUID) throws -> Record? {

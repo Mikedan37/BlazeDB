@@ -425,6 +425,54 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
     }
 
+    private static func interruptedTransactions(fileURL: URL) -> [(backup: URL, meta: URL, state: URL)] {
+        let startupBase = fileURL.deletingPathExtension().lastPathComponent
+        let startupPrefixes: [String] = {
+            let stable = "\(startupBase)-\(Self.stablePathDigestHex(fileURL.path))"
+            var legacyHasher = Hasher()
+            legacyHasher.combine(fileURL.path)
+            let legacy = "\(startupBase)-\(String(abs(legacyHasher.finalize()), radix: 16))"
+            return stable == legacy ? [stable] : [stable, legacy]
+        }()
+        let folder = fileURL.deletingLastPathComponent()
+        return startupPrefixes.map { prefix in
+            (backup: folder.appendingPathComponent("txn_in_progress-\(prefix).blazedb"),
+             meta: folder.appendingPathComponent("txn_in_progress-\(prefix).meta"),
+             state: folder.appendingPathComponent("txn_in_progress-\(prefix).state"))
+        }
+    }
+
+    private static func interruptedOperationFiles(fileURL: URL) -> [URL] {
+        interruptedTransactions(fileURL: fileURL).flatMap { [$0.backup, $0.state] } + [vacuumIntentURL(for: fileURL)]
+    }
+
+    /// Puts back what an interrupted transaction, restore or vacuum left. The caller holds the swap lock.
+    static func recoverInterruptedOperations(fileURL: URL, metaURL: URL) throws {
+        // These files also exist while another client is in a transaction or in vacuum().
+        // Only without a live owner do they mean that something was interrupted.
+        let leftovers = interruptedOperationFiles(fileURL: fileURL)
+        if leftovers.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            try PageStore.withExclusiveAccess(toExisting: fileURL, operation: "open database") {
+                try OpenProfileCollector.measure("open.txn_recovery") {
+                    for transaction in interruptedTransactions(fileURL: fileURL) {
+                        try Self.restoreDurableTransactionBackupIfPresent(
+                            fileURL: fileURL,
+                            metaURL: metaURL,
+                            backupURL: transaction.backup,
+                            metaBackupURL: transaction.meta,
+                            stateURL: transaction.state
+                        )
+                    }
+                }
+
+                // Restore VACUUM backups before PageStore opens files (avoids stale handles).
+                try OpenProfileCollector.measure("open.vacuum_pre_recovery") {
+                    try Self.recoverFromVacuumCrashIfNeeded(fileURL: fileURL, metaURL: metaURL)
+                }
+            }
+        }
+    }
+
     internal static func loadOrCreateKDFSalt(for fileURL: URL) throws -> Data {
         let saltURL = kdfSaltURL(for: fileURL)
         let fm = FileManager.default
@@ -441,7 +489,9 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
         }
 
+        // After a crash in vacuum() or a restore, the database can consist of its backup only.
         let hasExistingArtifacts = existingDatabaseArtifactsPresent(for: fileURL)
+            || interruptedOperationFiles(fileURL: fileURL).contains { fm.fileExists(atPath: $0.path) }
         if !saltFileExists && hasExistingArtifacts {
             return KeyManager.legacyPasswordSalt
         }
@@ -602,44 +652,8 @@ public final class BlazeDBClient: @unchecked Sendable {
         let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
         defer { swapLock.release() }
 
-        // Crash-safe transaction recovery must happen before PageStore opens the files.
-        let startupBase = fileURL.deletingPathExtension().lastPathComponent
-        let startupPrefixes: [String] = {
-            let stable = "\(startupBase)-\(Self.stablePathDigestHex(fileURL.path))"
-            var legacyHasher = Hasher()
-            legacyHasher.combine(fileURL.path)
-            let legacy = "\(startupBase)-\(String(abs(legacyHasher.finalize()), radix: 16))"
-            return stable == legacy ? [stable] : [stable, legacy]
-        }()
-        let folder = fileURL.deletingLastPathComponent()
-        let transactions = startupPrefixes.map { prefix in
-            (backup: folder.appendingPathComponent("txn_in_progress-\(prefix).blazedb"),
-             meta: folder.appendingPathComponent("txn_in_progress-\(prefix).meta"),
-             state: folder.appendingPathComponent("txn_in_progress-\(prefix).state"))
-        }
-        // These files also exist while another client is in a transaction or in vacuum().
-        // Only without a live owner do they mean that something was interrupted.
-        let leftovers = transactions.flatMap { [$0.backup, $0.state] } + [Self.vacuumIntentURL(for: fileURL)]
-        if leftovers.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            try PageStore.withExclusiveAccess(toExisting: fileURL, operation: "open database") {
-                try OpenProfileCollector.measure("open.txn_recovery") {
-                    for transaction in transactions {
-                        try Self.restoreDurableTransactionBackupIfPresent(
-                            fileURL: fileURL,
-                            metaURL: metaURL,
-                            backupURL: transaction.backup,
-                            metaBackupURL: transaction.meta,
-                            stateURL: transaction.state
-                        )
-                    }
-                }
-
-                // Restore VACUUM backups before PageStore opens files (avoids stale handles).
-                try OpenProfileCollector.measure("open.vacuum_pre_recovery") {
-                    try Self.recoverFromVacuumCrashIfNeeded(fileURL: fileURL, metaURL: metaURL)
-                }
-            }
-        }
+        // Crash-safe recovery must happen before PageStore opens the files.
+        try Self.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
 
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot

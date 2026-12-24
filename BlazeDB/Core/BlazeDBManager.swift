@@ -109,6 +109,7 @@ public final class BlazeDBManager {
         let metaURL = fileURL.deletingPathExtension().appendingPathExtension("meta")
         let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
         defer { swapLock.release() }
+        try BlazeDBClient.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
         try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
         let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
         swapLock.release()
@@ -225,6 +226,7 @@ public final class BlazeDBManager {
         let key = try Self.keyFromPassword(password ?? "", salt: kdfSalt)
         let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
         defer { swapLock.release() }
+        try BlazeDBClient.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
         try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
         let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
         swapLock.release()

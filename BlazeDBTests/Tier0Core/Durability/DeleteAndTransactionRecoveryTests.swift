@@ -169,6 +169,58 @@ final class DeleteAndTransactionRecoveryTests: XCTestCase {
         try db.close()
     }
 
+    /// Renaming the catalog fails, and so does putting the data file back.
+    func testVacuumThatCannotGoBackLeavesItsBackupToTheNextOpen() throws {
+        var db = try open()
+        let first = try db.insert(record(1, size: 9_000))
+        setenv("BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE", "twice", 1)
+        XCTAssertThrowsError(try db.vacuum())
+        unsetenv("BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE")
+        XCTAssertThrowsError(try db.vacuum())
+        try? db.close()
+        db = try open()
+        XCTAssertEqual(try ids(db), [first])
+        try db.close()
+    }
+
+    /// A database from before there was a salt file, killed while vacuum() had moved both files away.
+    func testVacuumCrashDoesNotGiveAnOldDatabaseANewSalt() throws {
+        let key = try KeyManager.getKey(from: password, salt: KeyManager.legacyPasswordSalt)
+        let metaURL = url.deletingPathExtension().appendingPathExtension("meta")
+        let old = try DynamicCollection(
+            store: PageStore(fileURL: url, key: key), metaURL: metaURL, project: "Default",
+            encryptionKey: key, password: password, kdfSalt: KeyManager.legacyPasswordSalt
+        )
+        let first = try old.insert(record(1))
+        try old.persist()
+        try old.close()
+        let fm = FileManager.default, base = url.deletingPathExtension()
+        XCTAssertFalse(fm.fileExists(atPath: base.appendingPathExtension("salt").path))
+        try fm.moveItem(at: url, to: base.appendingPathExtension("vacuum_backup.blazedb"))
+        try fm.moveItem(at: metaURL, to: base.appendingPathExtension("vacuum_backup.meta"))
+        try Data().write(to: base.appendingPathExtension("vacuum_in_progress"))
+        try? fm.removeItem(at: base.appendingPathExtension("wal"))
+
+        let db = try open()
+        XCTAssertEqual(try ids(db), [first])
+        try db.close()
+    }
+
+    func testManagerRestoresAnInterruptedTransaction() throws {
+        let db = try open()
+        let first = try db.insert(record(1))
+        try db.beginTransaction()
+        try db.delete(id: first)
+        try db.collection.store.synchronize()
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            let mounted = try BlazeDBManager.shared.mountDatabase(named: "crashed", fileURL: url, password: password)
+            defer { BlazeDBManager.shared.unmountAllDatabases() }
+            XCTAssertNotNil(try mounted.fetch(id: first))
+            try mounted.close()
+        }
+    }
+
     func testFirstOpensAtOnceAgreeOnTheSalt() throws {
         for round in 0..<20 {
             url = tempDir.appendingPathComponent("s\(round).blazedb")

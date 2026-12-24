@@ -328,11 +328,19 @@ extension BlazeDBClient {
                     }
                     try FileManager.default.moveItem(at: originalMetaURL, to: metaBackupURL)
                 } catch {
-                    try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
+                    do {
+                        if ProcessInfo.processInfo.environment["BLAZEDB_SIMULATE_VACUUM_BACKUP_FAILURE"] == "twice" {
+                            throw BlazeDBError.transactionFailed("Simulated VACUUM move back failure")
+                        }
+                        try FileManager.default.moveItem(at: dataBackupURL, to: originalDataURL)
+                    } catch {
+                        keepIntentLog = true
+                    }
                     throw error
                 }
             } catch {
-                try reopen()
+                // Without its data file, reopening would start an empty one. The next open puts it back.
+                if !keepIntentLog { try reopen() }
                 throw BlazeDBError.transactionFailed("VACUUM could not back up the database files", underlyingError: error)
             }
             

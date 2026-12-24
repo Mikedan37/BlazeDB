@@ -175,6 +175,7 @@ extension BlazeDBClient {
                     try fm.copyItem(at: file(source, ext), to: file(destination, ext))
                 }
             }
+            swapLock.release()
             return try rebuildCatalog(
                 of: destination,
                 metaURL: file(destination, "meta"),
