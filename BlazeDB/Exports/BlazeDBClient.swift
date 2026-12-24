@@ -2252,10 +2252,12 @@ public final class BlazeDBClient: @unchecked Sendable {
             throw BlazeDBError.transactionFailed("Commit failed before transaction could be finalized", underlyingError: error)
         }
 
-        // Discard snapshot — changes are now permanent
-        publishPendingChanges()
-        clearInMemoryTransactionState()
+        // Observers hear of the changes only after this: until then, the next open after a crash would undo the commit.
         clearDurableTransactionArtifacts()
+        publishPendingChanges()
+
+        // Discard snapshot — changes are now permanent
+        clearInMemoryTransactionState()
 
         metrics.incrementTransactionsCommitted()
         BlazeLogger.info("Transaction committed successfully")

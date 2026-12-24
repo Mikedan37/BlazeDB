@@ -214,7 +214,7 @@ extension BlazeDBClient {
     /// Observer runs on the main thread for safe UI updates.
     ///
     /// Changes made in a transaction are delivered after it was committed, each once and in the order they
-    /// were written. Changes that are rolled back, also to a savepoint, are not delivered.
+    /// were written. Changes that the transaction rolls back, also to a savepoint, are not delivered.
     ///
     /// `updateMany(where:set:)`, `deleteMany(where:)`, `softDelete(id:)` and `purge()` do not notify observers.
     ///
@@ -313,22 +313,22 @@ extension BlazeDBClient {
     
     // MARK: - Internal Notification Methods
     
-    /// Notify observers of a single insert
+    /// Queue a single insert for the observers
     internal func notifyInsert(id: UUID) {
         notifyBatchChanges([DatabaseChange(type: .insert(id), collectionName: name)])
     }
     
-    /// Notify observers of a single update
+    /// Queue a single update for the observers
     internal func notifyUpdate(id: UUID) {
         notifyBatchChanges([DatabaseChange(type: .update(id), collectionName: name)])
     }
     
-    /// Notify observers of a single delete
+    /// Queue a single delete for the observers
     internal func notifyDelete(id: UUID) {
         notifyBatchChanges([DatabaseChange(type: .delete(id), collectionName: name)])
     }
     
-    /// Notify observers of batch changes
+    /// Queue changes for the observers
     ///
     /// Call this and the methods above as the last statement of a `performSafeWrite` block. Its lock decides
     /// whether the change belongs to a transaction, and a write that throws must notify nobody.
