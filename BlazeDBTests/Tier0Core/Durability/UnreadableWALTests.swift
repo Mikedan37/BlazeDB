@@ -83,6 +83,28 @@ final class UnreadableWALTests: XCTestCase {
         }
     }
 
+    // MARK: - Closing
+
+    /// The log may stay unreadable, so the data file gets what is still in memory.
+    func testCloseSavesPagesFromMemoryAndKeepsAnUnreadableLog() throws {
+        let key = SymmetricKey(size: .bits256)
+        let store = try PageStore(fileURL: url, key: key)
+        try store.writePageUnsynchronized(index: 0, plaintext: Data("saved".utf8))
+        try store.synchronize()
+        let log = try Data(contentsOf: walURL)
+        XCTAssertGreaterThan(log.count, 0, "the test needs a log")
+        XCTAssertEqual(try Data(contentsOf: url).count, 0, "the page must be in memory and in the log only")
+
+        WriteAheadLog._setReadFailureForTests { _ in (result: -1, errno: EIO) }
+        store.close()
+        WriteAheadLog._setReadFailureForTests(nil)
+        XCTAssertEqual(try Data(contentsOf: walURL), log)
+
+        let withoutLog = try PageStore(fileURL: url, key: key, enableWAL: false)
+        defer { withoutLog.close() }
+        XCTAssertEqual(try withoutLog.readPage(index: 0), Data("saved".utf8))
+    }
+
     // MARK: - Helpers
 
     /// Three commits of one page each.
@@ -129,8 +151,8 @@ final class UnreadableWALTests: XCTestCase {
         XCTAssertEqual(Set(reads), operations, file: file, line: line)
 
         for (index, operation) in reads.enumerated() {
-            // One byte is fewer than any read asks for.
-            let faults: [(result: Int, errno: Int32)] = operation == "wal_fstat" ? [(-1, EIO)] : [(-1, EIO), (1, 0)]
+            // One byte is fewer than any read asks for. A short read has no errno and is reported as EIO.
+            let faults: [(result: Int, errno: Int32)] = operation == "wal_fstat" ? [(-1, ENXIO)] : [(-1, ENXIO), (1, 0)]
             for fault in faults {
                 let name = "read \(index) (\(operation)) returning \(fault.result)"
                 try write(log)
@@ -144,7 +166,7 @@ final class UnreadableWALTests: XCTestCase {
                         return XCTFail("\(name): unexpected error: \(error)", file: file, line: line)
                     }
                     XCTAssertEqual(failed, operation, name, file: file, line: line)
-                    XCTAssertEqual(code, EIO, name, file: file, line: line)
+                    XCTAssertEqual(code, fault.result < 0 ? ENXIO : EIO, name, file: file, line: line)
                 }
                 XCTAssertTrue(try Data(contentsOf: walURL) == log, "\(name) changed the log", file: file, line: line)
             }
@@ -164,7 +186,7 @@ final class UnreadableWALTests: XCTestCase {
         try withExtendedLifetime(db) {
             let log = try Data(contentsOf: walURL)
             XCTAssertGreaterThan(log.count, 0, "the test needs a log to replay", file: file, line: line)
-            WriteAheadLog._setReadFailureForTests { _ in (result: -1, errno: code) }
+            WriteAheadLog._setReadFailureForTests { $0 == "wal_fstat" ? nil : (result: -1, errno: code) }
             XCTAssertThrowsError(try open().close(), file: file, line: line, check)
             WriteAheadLog._setReadFailureForTests(nil)
             XCTAssertTrue(try Data(contentsOf: walURL) == log, "the failed open changed the log", file: file, line: line)
