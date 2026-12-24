@@ -90,16 +90,20 @@ jobs:
         run: |
           set -euo pipefail
           BLAZEDB_TEST_SCOPE=tier0 swift test --filter BlazeDB_Tier0 2>&1 | tee .logs/tier0.log
+          grep -Eq 'Executed [1-9][0-9]* tests' .logs/tier0.log || { echo "::error::Tier 0 ran no tests"; exit 1; }
 
       - name: Test Tier 1
         run: |
           set -euo pipefail
-          swift test --skip-build --filter BlazeDB_Tier1 2>&1 | tee .logs/tier1.log
+          # No --skip-build: the step above builds a package without Tier 1 (BLAZEDB_TEST_SCOPE).
+          swift test --filter 'BlazeDB_Tier1\.' 2>&1 | tee .logs/tier1.log
+          grep -Eq 'Executed [1-9][0-9]* tests' .logs/tier1.log || { echo "::error::Tier 1 ran no tests"; exit 1; }
 
       - name: Test CLI bundle
         run: |
           set -euo pipefail
           swift test --skip-build --filter BlazeDB_CLITests 2>&1 | tee .logs/cli.log
+          grep -Eq 'Executed [1-9][0-9]* tests' .logs/cli.log || { echo "::error::The CLI bundle ran no tests"; exit 1; }
 
       - name: Verify README quickstart
         run: |
@@ -298,11 +302,13 @@ jobs:
         run: |
           set -euo pipefail
           BLAZEDB_TEST_SCOPE=tier0 swift test --filter BlazeDB_Tier0 2>&1 | tee .logs/tier0.log
+          grep -Eq 'Executed [1-9][0-9]* tests' .logs/tier0.log || { echo "::error::Tier 0 ran no tests"; exit 1; }
 
       - name: Test CLI bundle
         run: |
           set -euo pipefail
           swift test --skip-build --filter BlazeDB_CLITests 2>&1 | tee .logs/cli.log
+          grep -Eq 'Executed [1-9][0-9]* tests' .logs/cli.log || { echo "::error::The CLI bundle ran no tests"; exit 1; }
 
       - name: Dump diagnostics on failure
         if: failure()

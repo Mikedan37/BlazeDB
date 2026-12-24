@@ -76,7 +76,7 @@ In short: the nightly workflow optimizes for coverage visibility and time-to-sig
 - Runner: `macos-15`; **does not** use `swift-actions/setup-swift` — tests run with **Xcode’s** `swift` so XCTest/`XCTestCore` resolves (OSS Swift on macOS does not).
 - `actions/cache` on `.build` (keyed by `runner.os`, `Package.swift`, `Package.resolved`)
 - `swift build --target BlazeDBCore`, CLI targets (`BlazeDoctor`, `BlazeDump`, `BlazeInfo`)
-- `BLAZEDB_TEST_SCOPE=tier0 swift test --filter BlazeDB_Tier0`, then `swift test --skip-build --filter BlazeDB_Tier1` (macOS PR). **Nightly** adds **Linux** canonical Tier1 plus Tier2 **core** — see `nightly.yml`.
+- `BLAZEDB_TEST_SCOPE=tier0 swift test --filter BlazeDB_Tier0`, then `swift test --filter 'BlazeDB_Tier1\.'` (macOS PR; it builds again, because the first command leaves Tier 1 out). A step that runs no tests fails. **Nightly** adds **Linux** canonical Tier1 plus Tier2 **core** — see `nightly.yml`.
 - `./Scripts/verify-readme-quickstart.sh` and `./Scripts/verify-readme-samples.sh` (README `HelloBlazeDB` + all documented Swift samples via `ReadmeSamples`)
 - **KMM shared module (`Examples/android/shared`):** `./Scripts/build-kmm-ios-bridge.sh`, then Gradle `:shared:linkDebugFrameworkIosSimulatorArm64` + `:shared:iosSimulatorArm64Test` (runtime `BlazeDB.open` / `put` / `query` on iOS simulator). See [KMM CI (Android + iOS)](#kmm-ci-android--ios).
 - `verify-clean-checkout.sh` runs in nightly only. **`verify-readme-quickstart.sh`** and **`verify-readme-samples.sh`** run in the **PR gate** (macOS) and nightly README verification jobs.
