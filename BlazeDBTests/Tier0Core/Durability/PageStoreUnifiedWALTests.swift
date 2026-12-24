@@ -222,6 +222,67 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         store.close()
     }
 
+    func testCheckpointFsyncFailureKeepsSynchronizedPageInWALUnifiedMode() throws {
+        let dbURL = tempDir.appendingPathComponent("test.db")
+        let walURL = dbURL.deletingPathExtension().appendingPathExtension("wal")
+        let store = try PageStore(fileURL: dbURL, key: testKey, walMode: .unified)
+        let plaintext = Data(repeating: 0xEF, count: 100)
+        try store.writePageUnsynchronized(index: 0, plaintext: plaintext)
+        try store.synchronize()
+        let log = try Data(contentsOf: walURL)
+
+        PageStore._setCheckpointFsyncFailureForTests(true)
+        defer { PageStore._setCheckpointFsyncFailureForTests(false) }
+        XCTAssertThrowsError(try store.checkpoint())
+        XCTAssertEqual(try Data(contentsOf: walURL), log, "WAL must survive a failed database-file sync")
+
+        try assertWALRestoresPage(of: store, plaintext: plaintext)
+    }
+
+    func testCheckpointFsyncFailureKeepsPageItCommittedInWALUnifiedMode() throws {
+        let dbURL = tempDir.appendingPathComponent("test.db")
+        let walURL = dbURL.deletingPathExtension().appendingPathExtension("wal")
+        let store = try PageStore(fileURL: dbURL, key: testKey, walMode: .unified)
+        let plaintext = Data(repeating: 0xEF, count: 100)
+        try store.writePageUnsynchronized(index: 0, plaintext: plaintext)
+
+        PageStore._setCheckpointFsyncFailureForTests(true)
+        defer { PageStore._setCheckpointFsyncFailureForTests(false) }
+        XCTAssertThrowsError(try store.checkpoint())
+        let committed = try RecoveryManager.recover(walURL: walURL).committedWrites
+        XCTAssertEqual(committed.map(\.pageIndex), [0], "WAL must survive a failed database-file sync")
+        XCTAssertFalse(try Data(contentsOf: dbURL).isEmpty, "The sync must come after the page write")
+
+        try assertWALRestoresPage(of: store, plaintext: plaintext)
+    }
+
+    func testCheckpointClearsWALOnceFsyncWorksAgainUnifiedMode() throws {
+        let dbURL = tempDir.appendingPathComponent("test.db")
+        let walURL = dbURL.deletingPathExtension().appendingPathExtension("wal")
+        let store = try PageStore(fileURL: dbURL, key: testKey, walMode: .unified)
+        defer { store.close() }
+        let plaintext = Data(repeating: 0xEF, count: 100)
+        try store.writePageUnsynchronized(index: 0, plaintext: plaintext)
+
+        PageStore._setCheckpointFsyncFailureForTests(true)
+        defer { PageStore._setCheckpointFsyncFailureForTests(false) }
+        XCTAssertThrowsError(try store.checkpoint())
+        PageStore._setCheckpointFsyncFailureForTests(false)
+
+        try store.checkpoint()
+        XCTAssertEqual(try Data(contentsOf: walURL), Data())
+        XCTAssertEqual(try store.readPage(index: 0), plaintext)
+    }
+
+    /// Crashes the store, empties the data file as if its writes never reached the drive, and reopens it.
+    private func assertWALRestoresPage(of store: PageStore, plaintext: Data) throws {
+        store.simulateCrashForTests()
+        try Data().write(to: store.fileURL)
+        let recovered = try PageStore(fileURL: store.fileURL, key: testKey, walMode: .unified)
+        defer { recovered.close() }
+        XCTAssertEqual(try recovered.readPage(index: 0), plaintext)
+    }
+
     // MARK: - Legacy mode still works
 
     func testLegacyModeUnaffected() throws {
