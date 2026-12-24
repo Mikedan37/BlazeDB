@@ -1,0 +1,107 @@
+import Foundation
+import XCTest
+@testable import BlazeDBCore
+
+/// `whereRange` finds the same records with and without an index on the field.
+final class RangeQueryTests: XCTestCase {
+    private var dir: URL!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("range-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func open(_ name: String = "range") throws -> BlazeDBClient {
+        try BlazeDBClient(name: name, fileURL: dir.appendingPathComponent("\(name).blazedb"), password: "Range-Query-2026!")
+    }
+
+    private func count(_ db: BlazeDBClient, _ min: BlazeDocumentField?, _ max: BlazeDocumentField?) throws -> Int {
+        try db.query().whereRange("value", min: min, max: max).execute().records.count
+    }
+
+    /// Dates, whole-number doubles and text that looks like a UUID have index keys of another type.
+    func testEveryKindOfValueWithAnIndexAndAfterAReopen() throws {
+        let uuidText = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+        let kinds: [(name: String, old: BlazeDocumentField, new: BlazeDocumentField)] = [
+            ("int", .int(5), .int(9)),
+            ("double", .double(5.0), .double(9.0)),
+            ("date", .date(Date(timeIntervalSinceReferenceDate: 700_000_000.25)), .date(Date(timeIntervalSinceReferenceDate: 800_000_000))),
+            ("text", .string("a"), .string("b")),
+            ("uuid text", .string(uuidText), .string("B")),
+            ("uuid", .uuid(UUID(uuidString: uuidText)!), .uuid(UUID(uuidString: "9F2504E0-4F89-11D3-9A0C-0305E82C3301")!)),
+        ]
+        for (name, old, new) in kinds {
+            var db = try open(name)
+            try db.createIndex(on: "value")
+            let id = try db.insert(BlazeDataRecord(["value": old]))
+            for reopened in [false, true] {
+                if reopened {
+                    try db.close()
+                    db = try open(name)
+                }
+                XCTAssertEqual(try count(db, old, old), 1, "\(name), reopened \(reopened)")
+                XCTAssertEqual(try count(db, nil, old), 1, "\(name), reopened \(reopened)")
+                XCTAssertEqual(try count(db, new, nil), 0, "\(name), reopened \(reopened)")
+            }
+            try db.updateFields(id: id, fields: ["value": new])
+            XCTAssertEqual(try count(db, old, old), 0, "\(name), the old value after an update")
+            XCTAssertEqual(try count(db, new, new), 1, "\(name), the new value after an update")
+            try db.close()
+        }
+    }
+
+    func testAQueryBuiltBeforeAnInsertFindsTheNewRecord() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.createIndex(on: "value")
+        try db.insert(BlazeDataRecord(["value": .int(1)]))
+        let query = db.query().whereRange("value", min: .int(1), max: .int(5))
+        try db.insert(BlazeDataRecord(["value": .int(2)]))
+        XCTAssertEqual(try query.execute().records.count, 2)
+    }
+
+    func testCachedResultsOfTwoRangesAreKeptApart() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.createIndex(on: "value")
+        for value in 1...10 { try db.insert(BlazeDataRecord(["value": .int(value)])) }
+        func cached(_ min: Int, _ max: Int) throws -> [Int] {
+            try db.query().whereRange("value", min: .int(min), max: .int(max)).execute(withCache: 60)
+                .records.compactMap { $0.storage["value"]?.intValue }.sorted()
+        }
+        XCTAssertEqual(try cached(1, 2), [1, 2])
+        XCTAssertEqual(try cached(5, 7), [5, 6, 7])
+    }
+
+    /// Building the query read the index while another thread changed it, and the process died.
+    func testRangeQueriesWhileAnotherThreadWritesIndexedValues() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.createIndex(on: "value")
+        let ids = try db.insertMany((0..<500).map { BlazeDataRecord(["value": .int($0 % 2)]) })
+        nonisolated(unsafe) let shared = db
+        nonisolated(unsafe) var writing = true
+        let lock = NSLock()
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            for n in 0..<600 { _ = try? shared.updateFields(id: ids[n % 500], fields: ["value": .int(n % 3)]) }
+            lock.lock()
+            writing = false
+            lock.unlock()
+        }
+        DispatchQueue.global().async(group: group) {
+            func isWriting() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return writing
+            }
+            while isWriting() { _ = shared.query().whereRange("value", min: .int(1), max: .int(1)) }
+        }
+        group.wait()
+        XCTAssertEqual(try count(db, .int(0), .int(2)), 500)
+    }
+}
