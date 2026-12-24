@@ -242,35 +242,41 @@ final class BlazeCorruptionRecoveryTests: XCTestCase {
     
     // MARK: - Metadata Corruption Tests
     
-    /// Test recovery when .meta file is corrupted
+    /// A damaged .meta is refused and left alone; recovery writes a new database with every record.
     func testRecoveryFromCorruptedMeta() throws {
-        print("📊 Testing recovery from corrupted .meta file...")
-        
-        let metaURL = try corruptTestsFileURL().deletingPathExtension().appendingPathExtension("meta")
-        
-        // Create database with data
-        let db = try BlazeDBClient(name: "Test", fileURL: try corruptTestsFileURL(), password: "SecureTestDB-456!")
-        for i in 0..<10 {
-            _ = try db.insert(BlazeDataRecord(["index": .int(i)]))
+        let url = try corruptTestsFileURL()
+        let password = "SecureTestDB-456!"
+        let metaURL = url.deletingPathExtension().appendingPathExtension("meta")
+        let db = try BlazeDBClient(name: "Test", fileURL: url, password: password)
+        var ids: [UUID] = []
+        for i in 0..<10 { ids.append(try db.insert(BlazeDataRecord(["index": .int(i)]))) }
+        try db.delete(id: ids[3])
+        try db.persist()
+        try db.close()
+
+        let damaged = Data(repeating: 0xFF, count: 1024)
+        try damaged.write(to: metaURL)
+        let pages = try Data(contentsOf: url)
+        XCTAssertThrowsError(try BlazeDBClient(name: "Test", fileURL: url, password: password)) { error in
+            guard case BlazeDBError.corruptedData = error else { return XCTFail("unexpected error: \(error)") }
         }
-        
-        // Corrupt the meta file
-        print("  Corrupting .meta file...")
-        try Data(repeating: 0xFF, count: 1024).write(to: metaURL)
-        
-        // Try to reopen
-        print("🔄 Reopening with corrupted meta...")
-        
-        do {
-            let recovered = try BlazeDBClient(name: "Test", fileURL: try corruptTestsFileURL(), password: "SecureTestDB-456!")
-            let records = try recovered.fetchAll()
-            print("✅ Recovered after meta corruption:")
-            print("   Records found: \(records.count)")
-            // Database should rebuild meta from data file
-        } catch {
-            print("⚠️  Meta corruption handled: \(error)")
-            // Acceptable - database may need manual recovery
+        XCTAssertEqual(try Data(contentsOf: metaURL), damaged, "a refused open changed the catalog")
+        XCTAssertEqual(try Data(contentsOf: url), pages, "a refused open changed the data file")
+
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("recovered-\(UUID().uuidString).blazedb")
+        defer {
+            for ext in ["blazedb", "meta", "wal", "salt"] {
+                try? FileManager.default.removeItem(at: copy.deletingPathExtension().appendingPathExtension(ext))
+            }
         }
+        let report = try BlazeDBClient.recoverDatabase(at: url, password: password, to: copy)
+        XCTAssertEqual(report.recoveredRecords, 9)
+        XCTAssertTrue(report.unreadablePages.isEmpty)
+        let recovered = try BlazeDBClient(name: "Recovered", fileURL: copy, password: password)
+        defer { try? recovered.close() }
+        XCTAssertEqual(
+            try recovered.fetchAll().compactMap { $0.storage["index"]?.intValue }.sorted(), [0, 1, 2, 4, 5, 6, 7, 8, 9]
+        )
     }
     
     /// A missing .meta next to existing data is refused; recovery writes a new database.
