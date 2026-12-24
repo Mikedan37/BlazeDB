@@ -286,6 +286,23 @@ final class TransactionChangeNotificationTests: XCTestCase {
         try await assertDelivered([.insert(existing[0]), .insert(existing[1]), .update(existing[0])])
     }
 
+    /// The trigger deletes the second record right before its update, which then fails in the storage layer.
+    func testAFailedWriteInsideABatchKeepsTheChangesBeforeIt() async throws {
+        let db = self.db!
+        let existing = try await db.insertMany([makeRecord(), makeRecord()])
+        db.createTrigger(name: "deletes the record first", event: .beforeUpdate) { [weak db] record, _ in
+            if record.storage["id"]?.uuidValue == existing[1] { try db?.delete(id: existing[1]) }
+        }
+        do {
+            _ = try await db.updateMany(ids: existing, set: ["value": .int(2)])
+            XCTFail("the second update must fail")
+        } catch {}
+        XCTAssertEqual(try existing.map { try value(of: $0) }, [2, nil])
+        try await assertDelivered([
+            .insert(existing[0]), .insert(existing[1]), .update(existing[0]), .delete(existing[1]),
+        ])
+    }
+
     func testAnUpdateManyThatFailsHalfWayDeliversTheUpdatesThatStay() throws {
         let checks = Counter()
         db.rls.addPolicy(SecurityPolicy(name: "read", operation: .select, type: .permissive) { _, _ in true })
