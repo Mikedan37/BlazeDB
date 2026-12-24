@@ -311,7 +311,10 @@ public final class PageStore: @unchecked Sendable {
             enableWAL: enableWAL,
             walMode: walMode,
             enableLegacyOverflowPointerHeuristicCompatibilityMode: enableLegacyOverflowPointerHeuristicCompatibilityMode,
-            catalogOwnsWAL: false
+            // The catalog next to the file may not list the latest records yet. Only the WAL knows them.
+            catalogOwnsWAL: FileManager.default.fileExists(
+                atPath: fileURL.deletingPathExtension().appendingPathExtension("meta").path
+            )
         )
     }
 

@@ -31,6 +31,9 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Fixed
 
+- `vacuum()` works again on a database that 2.8.2 left with a deleted record in its catalog, which happened when the app was killed soon after a delete. Such a record's page is empty, so nothing is lost. An unsigned catalog may list one too.
+- A transaction's backup files are handed over to the drive before they count as complete, and an incomplete one no longer replaces the database.
+- `deleteMany(where:)` that RLS refuses for one record deletes nothing. After a write of several records failed half way, for example `purge()` on a damaged record, inserts and `vacuum()` keep working, and records the failed write had added do not come back after a crash.
 - Records larger than one page, written by 2.8.2 or older on reused pages, could disappear after the database was reopened: the signed catalog listed their pages in the wrong order. The right order is in the same file, and open now uses it, so these records are back. If an older version already saved the file again after such a reopen, the right order is gone from the catalog. `readAll()` then names the record, and `recoverDatabase` returns it.
 - `.vector` values read back from disk are the numbers that were stored, to about 6 significant digits. They used to come back as unrelated numbers. Vectors stored by earlier versions are read correctly too ([#602](https://github.com/Mikedan37/BlazeDB/issues/602)).
 - `updateMany(ids:set:)` no longer drops every field it does not set; it now goes through `updateFields`.

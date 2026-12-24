@@ -562,7 +562,6 @@ extension DynamicCollection {
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Layout save complete in \(String(format: "%.2f", saveDuration * 1000))ms")
             // Update in-memory nextPageIndex to match layout
             nextPageIndex = layout.nextPageIndex
-            unsavedChanges = 0
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Batch insert complete: \(insertedIDs.count) records in \(String(format: "%.2f", duration * 1000))ms")

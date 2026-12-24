@@ -93,10 +93,13 @@ extension StorageLayout {
                       case .valid = store.validateOverflowChain(rootPageID: page) else { return false }
                 return (try? BlazeBinaryDecoder.decode(data))?.uuid == id
             }
+            // 2.8 emptied the pages of a deleted record at once but saved the catalog later, so a crash
+            // in between left the entry behind.
+            if main == nil, !pages.isEmpty, try pages.allSatisfy({ try store.isEmptyPage($0) }) { continue }
             guard let main else { throw refuse("does not match the data") }
             chains[id] = try store.pageChain(rootPageID: main)
         }
-        if indexMap.isEmpty {
+        if chains.isEmpty {
             for page in 0..<(try store.fileSize() / store.pageSize) {
                 if let data = try unlessDamaged(store.readPage(index: page)), !data.isEmpty {
                     throw refuse("lists no records, but the data file has some")

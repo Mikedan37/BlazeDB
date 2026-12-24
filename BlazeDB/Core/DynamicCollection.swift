@@ -196,6 +196,27 @@ public final class DynamicCollection {
         }
     }
 
+    /// Undoes what it can of a write of several records that threw half way. Call it as a writer.
+    ///
+    /// Every single step was durable when it returned. Records the write added are deleted again. A record
+    /// it deleted is gone, and its pages are free: listing it again would hand its pages to the next
+    /// insert while the catalog still names them.
+    internal func undoFailedWrite(backTo backup: [UUID: [Int]]) {
+        for id in indexMap.keys where backup[id] == nil {
+            do {
+                try _deleteNoSync(id: id)
+            } catch {
+                BlazeLogger.error("Could not remove \(id) after the write that added it failed: \(error)")
+            }
+        }
+        let free = Set(cachedDeletedPages)
+        var restored = backup
+        for (id, pages) in backup where !free.isDisjoint(with: pages) {
+            restored[id] = indexMap[id]
+        }
+        indexMap = restored
+    }
+
     internal func applyLayoutFromStorage(_ layout: StorageLayout) {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap

@@ -75,6 +75,20 @@ public struct RecordReadReport: Sendable {
         throw BlazeDBError.corruptedData(location: "records", reason: summary)
     }
 
+    /// The records, if no data would be lost by keeping only them.
+    ///
+    /// A crash in 2.8 or earlier could leave a deleted record in the catalog. Its page is empty, so there is
+    /// nothing to keep. Everything else that cannot be read throws, as in `requireComplete()`.
+    func requireNothingToLose() throws -> [BlazeDataRecord] {
+        var report = self
+        report.unreadable.removeAll { $0.reason == .empty }
+        if report.unreadable.count < unreadable.count {
+            let ids = unreadable.filter { $0.reason == .empty }.map(\.id.uuidString).joined(separator: ", ")
+            BlazeLogger.warn("Leaving out catalog entries whose page is empty: \(ids)")
+        }
+        return try report.requireComplete()
+    }
+
     /// A file that cannot be read right now says nothing about the records in it.
     func throwIfInaccessible() throws {
         if let blocked = unreadable.first(where: { $0.reason == .inaccessible }) { throw blocked.error }
@@ -142,6 +156,11 @@ extension PageStore {
 
     func requireOpen() throws {
         try queue.sync { try ensureOpenLocked() }
+    }
+
+    func isEmptyPage(_ index: Int) throws -> Bool {
+        let page = try readRawPage(index)
+        return page.count == pageSize && page.allSatisfy { $0 == 0 }
     }
 
     private func readRawPage(_ index: Int) throws -> Data {
