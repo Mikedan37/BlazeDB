@@ -36,6 +36,16 @@ These are **automated** shapes derived from production debugging, not a copy of 
 
 ---
 
+## Developer tools on the Mac
+
+| Project | Tier | What it uses BlazeDB for |
+|---------|------|--------------------------|
+| [Blaze](https://github.com/Mikedan37/blaze-releases) | Public product claim (the source is private) | The memory of a coding agent for the terminal. A per-user background service owns the file |
+| [Blaze Radar](https://github.com/Mikedan37/blaze-radar) | Public source | `radar.blazedb`, one per repository: the board that parallel coding agents share. One host process owns the file, the agents talk to that process ([BlazeDBAwarenessStore.swift](https://github.com/Mikedan37/blaze-radar/blob/main/Sources/RadarCore/BlazeDBAwarenessStore.swift)) |
+| [daemon-inspector](https://github.com/Mikedan37/daemon-inspector) | Public source | Snapshots of the background programs on a Mac over time, in `~/.daemon-inspector/` |
+
+---
+
 ## Go worker + job queue (C ABI)
 
 | | |
