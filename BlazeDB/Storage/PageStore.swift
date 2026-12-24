@@ -380,7 +380,12 @@ public final class PageStore: @unchecked Sendable {
         // Single-owner process model: take exclusive ownership before WAL replay
         // writes into the main file. A second writer must fail rather than continue
         // with independent caches or a second recovery path.
-        try acquireExclusiveLock()
+        do {
+            try acquireExclusiveLock()
+        } catch {
+            closeHandlesLocked()
+            throw error
+        }
 
         // Replay WAL entries if any exist (crash recovery).
         // Fail closed: never clear WAL unless full replay + fsync succeeds.
@@ -395,14 +400,7 @@ public final class PageStore: @unchecked Sendable {
         } catch {
             // Recovery failed: preserve WAL for retry/forensics and fail closed.
             BlazeLogger.error("📜 WAL recovery failed; WAL preserved: \(error)")
-            switch walMode {
-            case .legacy:
-                if let wal = self.wal { wal.close() }
-            case .unified:
-                try? durabilityManager?.close()
-            }
-            releaseLock()
-            fileHandle.compatClose()
+            closeHandlesLocked()
             throw error
         }
 
@@ -701,7 +699,7 @@ public final class PageStore: @unchecked Sendable {
     ///   when exclusive locking is unavailable on this platform
     /// - Throws: BlazeDBError.permissionDenied on non-conflict system errors
     /// - Precondition: `fileHandle` must already be open
-    /// - Postcondition: on success, `isLocked` is true
+    /// - Postcondition: on success, `isLocked` is true. After a throw the caller closes the handles.
     private func acquireExclusiveLock() throws {
         #if canImport(Darwin) || canImport(Glibc) || canImport(Android)
         let fd = fileHandle.fileDescriptor
@@ -728,16 +726,11 @@ public final class PageStore: @unchecked Sendable {
             let isLockConflict = (errnoValue == EWOULDBLOCK) || (errnoValue == EAGAIN)
             
             guard isLockConflict else {
-                let _ = String(cString: strerror(errnoValue))  // Capture errno before close
-                fileHandle.compatClose()
                 throw BlazeDBError.permissionDenied(
                     operation: "acquire file lock",
                     path: fileURL.path
                 )
             }
-            
-            // Do not leave an unlocked writer handle open after ownership failure.
-            fileHandle.compatClose()
             
             throw BlazeDBError.concurrentProcessAccessNotSupported(
                 operation: "open database",
@@ -750,7 +743,6 @@ public final class PageStore: @unchecked Sendable {
         BlazeLogger.debug("🔒 Acquired exclusive file lock on \(fileURL.lastPathComponent)")
         #else
         // Fail closed: never open as a writer without exclusive ownership enforcement.
-        fileHandle.compatClose()
         throw BlazeDBError.concurrentProcessAccessNotSupported(
             operation: "open database: exclusive file lock unavailable on this platform",
             path: fileURL
@@ -826,6 +818,7 @@ public final class PageStore: @unchecked Sendable {
 
     /// Write `data` at `offset` using pwrite(). Caller must hold barrier.
     internal func atomicWrite(offset: off_t, data: Data) throws {
+        try ensureOpenLocked()
         try data.withUnsafeBytes { rawBuffer in
             guard let baseAddress = rawBuffer.baseAddress else { return }
             let bytesWritten = pwrite(fd, baseAddress, data.count, offset)
@@ -1469,13 +1462,19 @@ public final class PageStore: @unchecked Sendable {
     internal func simulateCrashForTests() {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
-            wal?.close()
-            releaseLock()
-            fileHandle.compatClose()
-            closed = true
+            closeHandlesLocked()
         }
     }
     #endif
+
+    /// Closes without saving. A failed open must end here, or `deinit` would replay the log of the store that owns the database.
+    private func closeHandlesLocked() {
+        wal?.close()
+        try? durabilityManager?.close()
+        releaseLock()
+        fileHandle.compatClose()
+        closed = true
+    }
 
     public func close() {
         close(keepingWAL: false)

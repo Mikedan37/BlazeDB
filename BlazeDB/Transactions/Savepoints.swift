@@ -299,19 +299,6 @@ extension BlazeDBClient {
         // Note: reloadFromDisk() already rebuilds MVCC from indexMap when creating the new collection
         let expectedCount = collection.indexMap.count
         
-        // CRITICAL: Verify the restored file has the correct state
-        // This helps catch issues where the savepoint file itself is incorrect
-        do {
-            let verifyStore = try PageStore(fileURL: fileURL, key: self.encryptionKey)
-            let verifyLayout = try StorageLayout.rebuild(from: verifyStore)
-            let verifyCount = verifyLayout.indexMap.count
-            BlazeLogger.debug("🔍 [SAVEPOINT] Restored file contains \(verifyCount) records (expected from savepoint '\(name)')")
-            if verifyCount != expectedCount {
-                BlazeLogger.warn("⚠️ [SAVEPOINT] Restored file has \(verifyCount) records but indexMap has \(expectedCount)")
-            }
-        } catch {
-            BlazeLogger.warn("⚠️ [SAVEPOINT] Could not verify restored file: \(error)")
-        }
         BlazeLogger.debug("After rollback to savepoint '\(name)': indexMap.count=\(expectedCount)")
         
         // CRITICAL: Force a fresh fetchAll to verify the restored state
