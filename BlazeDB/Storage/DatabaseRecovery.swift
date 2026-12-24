@@ -72,12 +72,25 @@ extension StorageLayout {
         func refuse(_ reason: String) -> BlazeDBError {
             .corruptedData(location: metaURL.path, reason: "the catalog is not signed and \(reason)")
         }
+        /// nil for a damaged page. A file that cannot be read right now says nothing about its pages.
+        func unlessDamaged(_ read: @autoclosure () throws -> Data?) throws -> Data? {
+            do {
+                return try read()
+            } catch let error where error is PageStore.IOError || error.isPermissionDenied {
+                throw error
+            } catch {
+                return nil
+            }
+        }
         var chains: [UUID: [Int]] = [:]
         for (id, pages) in indexMap {
             // Older versions could save a large record's pages sorted, so any of them may be the main one.
-            let main = pages.first { page in
-                guard case .valid = store.validateOverflowChain(rootPageID: page),
-                      let data = (try? store.readPageWithOverflow(index: page)) ?? nil else { return false }
+            // validateOverflowChain does not say why a read failed, so read the page and its chain first.
+            // readPageWithOverflow finds plaintext and compressed pages only in the cache, which readPage fills.
+            let main = try pages.first { page in
+                guard try unlessDamaged(store.readPage(index: page)) != nil,
+                      let data = try unlessDamaged(store.readPageWithOverflow(index: page)),
+                      case .valid = store.validateOverflowChain(rootPageID: page) else { return false }
                 return (try? BlazeBinaryDecoder.decode(data))?.uuid == id
             }
             guard let main else { throw refuse("does not match the data") }
@@ -85,7 +98,7 @@ extension StorageLayout {
         }
         if indexMap.isEmpty {
             for page in 0..<(try store.fileSize() / store.pageSize) {
-                if let data = (try? store.readPage(index: page)) ?? nil, !data.isEmpty {
+                if let data = try unlessDamaged(store.readPage(index: page)), !data.isEmpty {
                     throw refuse("lists no records, but the data file has some")
                 }
             }

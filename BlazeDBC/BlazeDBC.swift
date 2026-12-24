@@ -56,10 +56,73 @@ private func mapError(_ error: Error) -> Int32 {
         }
     }
     let ns = error as NSError
-    if ns.domain == NSCocoaErrorDomain {
+    if ns.domain == NSCocoaErrorDomain || ns.domain == NSPOSIXErrorDomain {
         return 2
     }
     return 6
+}
+
+/// Why this thread's latest blazedb_open failed. Owns the string that blazedb_last_error_message returns.
+private final class OpenFailure {
+    let code: Int32
+    let message: UnsafeMutablePointer<CChar>?
+
+    init(code: Int32, message: String) {
+        self.code = code
+        self.message = strdup(message)
+    }
+
+    deinit { free(message) }
+}
+
+/// nil after a successful open and on a thread that has not called open. The thread's dictionary
+/// releases the failure when it is replaced and when the thread ends, also on threads made by C.
+private var lastOpenFailure: OpenFailure? {
+    get { Thread.current.threadDictionary["BlazeDBC.lastOpenFailure"] as? OpenFailure }
+    set { Thread.current.threadDictionary["BlazeDBC.lastOpenFailure"] = newValue }
+}
+
+private func openFailure(for error: Error) -> OpenFailure {
+    switch error {
+    case BlazeDBError.transactionFailed(_, let cause?), BlazeDBError.migrationFailed(_, let cause?):
+        return openFailure(for: cause)
+    case BlazeDBError.transactionFailed(let reason, nil), BlazeDBError.migrationFailed(let reason, nil):
+        return OpenFailure(code: 6, message: reason)
+    case BlazeDBError.passwordMismatch:
+        return OpenFailure(
+            code: 5,
+            message: "Wrong password: it is not the one this process last opened this database with."
+        )
+    case BlazeDBError.invalidData(let reason):
+        // On open only the format-version check throws invalidData.
+        return OpenFailure(code: 7, message: reason)
+    case is WALError:
+        return OpenFailure(code: 3, message: "The write-ahead log (.wal) is damaged: \(error)")
+    default:
+        break
+    }
+
+    let ns = error as NSError
+    switch ns.domain {
+    case "StorageLayout" where ns.code == 1 || ns.code == 9001: // no key made from the password fits the signature
+        return OpenFailure(
+            code: 5,
+            message: "Wrong password, or the catalog (.meta) was altered, or the salt (.salt) was altered or is missing. "
+                + "These cannot be told apart."
+        )
+    case "StorageLayout":
+        return OpenFailure(code: 3, message: error.localizedDescription)
+    case "WriteAheadLog": // failed system calls
+        return OpenFailure(code: 2, message: error.localizedDescription)
+    case NSCocoaErrorDomain:
+        // Foundation's own text can lack the file and, on Linux, the reason.
+        // It can store a Swift POSIXError there, which casts to Error but, on Linux, not to NSError.
+        let reason = (ns.userInfo[NSUnderlyingErrorKey] as? Error ?? error).localizedDescription
+        let path = (ns.userInfo[NSURLErrorKey] as? URL)?.path ?? ns.userInfo[NSFilePathErrorKey] as? String
+        return OpenFailure(code: mapError(error), message: path.map { "\($0): \(reason)" } ?? reason)
+    default:
+        return OpenFailure(code: mapError(error), message: error.localizedDescription)
+    }
 }
 
 private func cString(_ ptr: UnsafePointer<CChar>?) -> String? {
@@ -72,11 +135,18 @@ public func blazedb_open(
     _ path: UnsafePointer<CChar>?,
     _ password: UnsafePointer<CChar>?
 ) -> OpaquePointer? {
-    guard let pathStr = cString(path), !pathStr.isEmpty else { return nil }
-    guard let pass = cString(password), !pass.isEmpty else { return nil }
+    guard let pathStr = cString(path), !pathStr.isEmpty else {
+        lastOpenFailure = OpenFailure(code: 4, message: "The path is NULL or empty.")
+        return nil
+    }
+    guard let pass = cString(password), !pass.isEmpty else {
+        lastOpenFailure = OpenFailure(code: 4, message: "The password is NULL or empty.")
+        return nil
+    }
     do {
         let url = URL(fileURLWithPath: pathStr)
         let client = try BlazeDBClient.open(at: url, password: pass)
+        lastOpenFailure = nil
         registryLock.lock()
         defer { registryLock.unlock() }
         let handleValue = nextHandleValue
@@ -84,8 +154,20 @@ public func blazedb_open(
         openBoxes[handleValue] = BlazeDBCBox(client: client)
         return OpaquePointer(bitPattern: handleValue)
     } catch {
+        lastOpenFailure = openFailure(for: error)
         return nil
     }
+}
+
+@_cdecl("blazedb_last_error")
+public func blazedb_last_error() -> Int32 {
+    lastOpenFailure?.code ?? 0
+}
+
+@_cdecl("blazedb_last_error_message")
+public func blazedb_last_error_message() -> UnsafePointer<CChar> {
+    if let message = lastOpenFailure?.message { return UnsafePointer(message) }
+    return UnsafeRawPointer(("" as StaticString).utf8Start).assumingMemoryBound(to: CChar.self)
 }
 
 @_cdecl("blazedb_close")

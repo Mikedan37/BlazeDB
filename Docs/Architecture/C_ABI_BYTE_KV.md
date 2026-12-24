@@ -1,6 +1,6 @@
 # Stable C ABI + Byte KV Design
 
-**Status:** Implemented (v2.8.0), commit `ac689c1d`  
+**Status:** Implemented (v2.8.0), commit `ac689c1d`; open errors arrive after v2.8.2  
 **Audience:** Engine maintainers and language-binding authors  
 **Header:** [`BlazeDBC/include/blazedb.h`](../../BlazeDBC/include/blazedb.h)
 
@@ -71,10 +71,13 @@ typedef enum {
     BLAZEDB_CORRUPT = 3,
     BLAZEDB_INVALID_ARGUMENT = 4,
     BLAZEDB_AUTH_FAILED = 5,
-    BLAZEDB_INTERNAL_ERROR = 6
+    BLAZEDB_INTERNAL_ERROR = 6,
+    BLAZEDB_UNSUPPORTED_VERSION = 7 /* after v2.8.2; only from blazedb_last_error */
 } BlazeDBResult;
 
 BlazeDB *blazedb_open(const char *path, const char *password);
+BlazeDBResult blazedb_last_error(void);         /* after v2.8.2 */
+const char *blazedb_last_error_message(void);   /* after v2.8.2 */
 void blazedb_close(BlazeDB *db);
 
 BlazeDBResult blazedb_put(
@@ -100,6 +103,50 @@ void blazedb_free(void *ptr);
 - `password == ""` → open returns `NULL`.
 - Password must also satisfy the engine’s open-time strength policy (same as Swift `BlazeDB.open`).
 - Do **not** overload `NULL` later to mean plaintext. Future plaintext/readonly/create flags go through `blazedb_open_ex` + `BlazeDBOpenOptions` (not in v2.8.0).
+
+### Open errors (after v2.8.2)
+
+When `blazedb_open` returns `NULL`, `blazedb_last_error` returns the reason as a code and `blazedb_last_error_message` as text:
+
+```c
+BlazeDB *db = blazedb_open(path, password);
+if (db == NULL) {
+    fprintf(stderr, "open failed (%d): %s\n", (int)blazedb_last_error(), blazedb_last_error_message());
+}
+```
+
+| Cause | Code |
+|-------|------|
+| Wrong password | `AUTH_FAILED` |
+| The signed part of the catalog (`.meta`) was altered but is still readable, or the salt (`.salt`) was altered or lost | `AUTH_FAILED` |
+| The catalog cannot be decoded, or is missing next to a data file that is not empty. This includes a file that is not a BlazeDB database | `CORRUPT` |
+| The data file is missing or empty and the write-ahead log (`.wal`) is empty, but the catalog lists records | `CORRUPT` |
+| The salt file of an existing database is empty, or the write-ahead log is damaged in the middle | `CORRUPT` |
+| The write-ahead log holds records that this database's key cannot decrypt, for example because it belongs to another database. A log written by v2.8.2 or earlier is not checked for this | `CORRUPT` |
+| The format version of the database is not supported or cannot be read | `UNSUPPORTED_VERSION` |
+| A file could not be opened, the catalog, the salt, the write-ahead log or records that open needs could not be read, or a file other than the data file could not be written, for example because of its permissions | `IO_ERROR` |
+| The database is already open, in this process or another | `IO_ERROR` |
+| `NULL` or empty argument, or a password that fails the strength policy | `INVALID_ARGUMENT` |
+| The parent directory does not exist, or the path contains `..` (see below) | `INVALID_ARGUMENT` |
+| Any other failure; see the message | `INTERNAL_ERROR` |
+
+Some causes cannot be told apart, or hide another one:
+
+- **Wrong password or altered files.** The password is checked through the catalog's signature. An altered catalog and an altered or lost salt fail the same check, so all of them are `AUTH_FAILED`, and the message says so. Once a process has opened a database, it recognizes a wrong password for it directly, as long as the salt has not changed.
+- **Unsigned catalogs.** BlazeDB 1.0 did not sign the catalog, and later versions could leave an unsigned one behind when the process was killed soon after a restore or an async vacuum. A wrong password for a database with an unsigned catalog, if it has records, is `CORRUPT`, because its records cannot be decrypted.
+- **Weak passwords.** A password that fails the policy is `INVALID_ARGUMENT` before the catalog or the write-ahead log is checked, also for an existing database. Once the process has opened that database, it is `AUTH_FAILED` like any other wrong password.
+- **Unreachable directories.** A parent directory that the process may not reach, because of the permissions of a directory above it, is reported as missing, so it is `INVALID_ARGUMENT` and not `IO_ERROR`. A parent directory that can be reached but not written is `IO_ERROR`.
+- **Paths with `..`.** A relative path is first resolved against the working directory, which removes its `..` components, so `../app.blazedb` opens. An absolute path with a `..` component is `INVALID_ARGUMENT`, and so is any path with `..` inside a name, such as `a..b.blazedb`.
+- **Damaged records.** Open does not check the data pages of a database with a signed catalog, so one with a damaged page still opens. A write-ahead log that is cut off at its end opens too, without the incomplete write.
+- **Failed log replay.** The engine does not always tell the C layer why writing the log back to the data file failed. Such a failure, a full disk included, can be `INTERNAL_ERROR` for now. A later release may give it, or any other `INTERNAL_ERROR`, a more specific code, so treat an unknown code as a failure.
+
+Ownership, lifetime and threads:
+
+- The library owns the message. The caller must not free it. It is valid until the next `blazedb_open` on the same thread or until that thread ends.
+- The message is UTF-8 and never `NULL`; it is `""` when the code is `BLAZEDB_OK`. The library never puts the password in it. It can contain file paths and line breaks.
+- Branch on the code. The text may change between releases.
+- Both functions describe the most recent `blazedb_open` on the calling thread. The code is `BLAZEDB_OK` after a successful open and on a thread that has not called open. No other function changes them.
+- Call them on the thread that called `blazedb_open`. Go can move a goroutine to another thread between two calls, so call `runtime.LockOSThread` before the open and `runtime.UnlockOSThread` after reading the error.
 
 ### Memory ownership
 
@@ -133,8 +180,7 @@ void blazedb_free(void *ptr);
 | `INVALID_ARGUMENT` | Caller violated the API contract |
 | `AUTH_FAILED` | Password incorrect / auth failure |
 | `INTERNAL_ERROR` | Unexpected engine failure |
-
-`blazedb_last_error` string detail is deferred (not in v2.8.0).
+| `UNSUPPORTED_VERSION` | Database format version not supported; only from `blazedb_last_error` (after v2.8.2) |
 
 ## Byte semantics
 

@@ -1,5 +1,7 @@
 /*
- * hello_blazedb.c — minimal BlazeDBC example (v2.8.1+)
+ * hello_blazedb.c — minimal BlazeDBC example
+ *
+ * Needs a BlazeDBC newer than v2.8.2 for blazedb_last_error.
  *
  * Prefer the shared library (see Examples/C/README.md):
  *
@@ -20,7 +22,8 @@ int main(void) {
 
     BlazeDB *db = blazedb_open(path, password);
     if (db == NULL) {
-        fprintf(stderr, "blazedb_open failed (check path + password policy)\n");
+        fprintf(stderr, "blazedb_open failed: %d: %s\n",
+                (int)blazedb_last_error(), blazedb_last_error_message());
         return 1;
     }
 

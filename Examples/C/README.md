@@ -1,4 +1,6 @@
-# C embedding example (BlazeDBC v2.8.1)
+# C embedding example (BlazeDBC)
+
+Needs a BlazeDBC newer than v2.8.2 for `blazedb_last_error`.
 
 Complete sample: [`hello_blazedb.c`](hello_blazedb.c)
 

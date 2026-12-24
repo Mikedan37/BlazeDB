@@ -13,7 +13,7 @@
 
 ## Follow this symbol
 
-`blazedb_open` → `@_cdecl` → `BlazeDBCBox` / `OpaquePointer` → engine open/put/get/delete → `BlazeDBResult` → `blazedb_free` / `blazedb_close`.
+`blazedb_open` → `@_cdecl` → `BlazeDBCBox` / `OpaquePointer` → engine open/put/get/delete → `BlazeDBResult` → `blazedb_free` / `blazedb_close`. When open fails: `openFailure(for:)` → `blazedb_last_error` / `blazedb_last_error_message` on the same thread.
 
 ## Invariants
 
@@ -37,10 +37,9 @@ swift build -c release --product BlazeDBC
 
 ## Open work
 
-#264 (Go smoke + CI), #265 (artifacts + C example in CI), #267 (`blazedb_last_error`).
+#264 (Go smoke + CI), #265 (artifacts + C example in CI).
 
 ## Extension ideas
 
-1. `blazedb_last_error` — **already tracked** (#267).
-2. Checked-in Go smoke — **already tracked** (#264).
-3. Iterator-based C ABI — **requires maintainer design** (do not file until ownership model is written).
+1. Checked-in Go smoke — **already tracked** (#264).
+2. Iterator-based C ABI — **requires maintainer design** (do not file until ownership model is written).
