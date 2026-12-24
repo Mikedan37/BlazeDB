@@ -470,7 +470,7 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         XCTAssertEqual(try RecoveryManager.recover(walURL: walURL).committedWrites.map(\.pageIndex), [0, 1])
     }
 
-    /// Writes past `bytes` fail with EFBIG while `body` runs, as they do on a full disk.
+    /// Writes past `bytes` fail while `body` runs, much as on a full disk.
     private func withFileSizeLimit(_ bytes: Int, _ body: () throws -> Void) throws {
         #if canImport(Glibc)
         let resource = __rlimit_resource_t(RLIMIT_FSIZE.rawValue)
@@ -497,7 +497,12 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         try store.writePage(index: 0, plaintext: old)
         try store.deletePage(index: 0)
         XCTAssertNil(try store.readPage(index: 0))
-        try store.deletePage(index: 4)
+        try store.deletePages([3, 4])
+        XCTAssertEqual(
+            try DurabilityManager.scanEntries(from: walURL).suffix(4).map(\.operation),
+            [.begin, .write, .write, .commit],
+            "Pages deleted together are one commit"
+        )
         XCTAssertEqual(try store.nextAvailablePageIndex(), 5, "A deleted page past the end takes its index")
         store.simulateCrashForTests()
 
