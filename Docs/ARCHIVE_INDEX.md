@@ -62,7 +62,6 @@ This index groups older or auxiliary documents that remain in `Docs/` for refere
 - TEST_COVERAGE_DISTRIBUTED.md
 - TEST_EXAMPLES_VISUAL_GUIDE.md
 - TEST_RUNNER_GUIDE.md
-- TEST_RUNNER_DEBUGGING.md
 - TEST_STABILITY_FIXES.md
 
 ## Tools (auxiliary)

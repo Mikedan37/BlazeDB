@@ -85,10 +85,5 @@ let package = Package(
                 .define("BLAZEDB_LINUX_CORE", .when(platforms: [.linux]))
             ]
         ),
-        .testTarget(
-            name: "DistributedSecuritySPMTests",
-            dependencies: [],
-            path: "../BlazeDBTests_SPM/DistributedSecurity"
-        ),
     ]
 )

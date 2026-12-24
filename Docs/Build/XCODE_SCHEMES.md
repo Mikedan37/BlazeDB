@@ -7,13 +7,15 @@ BlazeDB uses two complementary surfaces:
 | `./dev …` | Repeatable repo workflows: focused tests, tiers, experiments |
 | Xcode schemes | Interactive IDE: Run, Profile, Analyze, Archive |
 
+Open the package itself: **File > Open** on the clone, or double-click `Package.swift`. There is no Xcode project for the library.
+
 Do **not** create a scheme for every target or every ritual. Xcode already auto-generates a local zoo under `.swiftpm/`; only a small curated set is shared in git.
 
 ## Shared schemes to use
 
 | Scheme | Where | Primary actions |
 |---|---|---|
-| `BlazeDB` | `BlazeDB.xcodeproj` | Test, Analyze |
+| `BlazeDB-Package` | Swift package (made by Xcode) | Test |
 | `BlazeDBCore` | Swift package (shared) | Analyze; optional Tier0 / CLI Test |
 | `blazedb` | Swift package (shared) | Run, Analyze |
 | `BlazeDBBenchmarks` | Swift package (shared) | Run, **Profile** (Release) |
@@ -48,7 +50,7 @@ Useful Instruments templates: Time Profiler, Allocations, Leaks, File Activity, 
 | When | Do |
 |---|---|
 | Normal commit | `./dev test <focused>` then `./dev tier0` |
-| Substantial storage change | `./dev tier1`, Analyze on `BlazeDB`/`BlazeDBCore`, run/Profile benchmarks if perf-sensitive |
+| Substantial storage change | `./dev tier1`, Analyze on `BlazeDBCore`, run/Profile benchmarks if perf-sensitive |
 | Release | `./dev tier2` / `tier3`, `swift build -c release`, Archive apps, packaging / Homebrew checks |
 
 ## Managing the local scheme zoo

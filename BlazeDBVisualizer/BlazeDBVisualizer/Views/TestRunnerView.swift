@@ -14,34 +14,34 @@
 import SwiftUI
 import AppKit
 
-/// Resolves the local BlazeDB clone for opening `BlazeDB.xcodeproj` and for `xcodebuild` (no maintainer-specific paths).
+/// Resolves the local BlazeDB clone for opening its `Package.swift` and for `xcodebuild` (no maintainer-specific paths).
 private enum BlazeDBVisualizerPaths {
     static let repoRootUserDefaultsKey = "BlazeDBVisualizer.BlazeDBRepoRootPath"
 
     static func storedRepoRoot() -> URL? {
         guard let path = UserDefaults.standard.string(forKey: repoRootUserDefaultsKey) else { return nil }
         let root = URL(fileURLWithPath: path, isDirectory: true)
-        let proj = root.appendingPathComponent("BlazeDB.xcodeproj", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: proj.path) else { return nil }
+        let package = root.appendingPathComponent("Package.swift")
+        guard FileManager.default.fileExists(atPath: package.path) else { return nil }
         return root
     }
 
-    private static func storeRepoRoot(forXcodeproj url: URL) {
+    private static func storeRepoRoot(forPackage url: URL) {
         let root = url.deletingLastPathComponent()
         UserDefaults.standard.set(root.path, forKey: repoRootUserDefaultsKey)
     }
 
     @discardableResult
-    static func promptSelectBlazeDBXcodeprojIfNeeded() -> URL? {
+    static func promptSelectBlazeDBPackageIfNeeded() -> URL? {
         let panel = NSOpenPanel()
-        panel.title = "Select BlazeDB.xcodeproj"
-        panel.message = "Choose BlazeDB.xcodeproj from your local BlazeDB repository clone."
+        panel.title = "Select Package.swift"
+        panel.message = "Choose Package.swift in your local BlazeDB repository clone."
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedFileTypes = ["xcodeproj"]
+        panel.allowedFileTypes = ["swift"]
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        storeRepoRoot(forXcodeproj: url)
+        storeRepoRoot(forPackage: url)
         return url
     }
 }
@@ -175,7 +175,7 @@ struct TestRunnerView: View {
                     .controlSize(.large)
                     
                     VStack(spacing: 6) {
-                        Text("Opens BlazeDB.xcodeproj in Xcode")
+                        Text("Opens the BlazeDB package in Xcode")
                             .font(.caption)
                             .foregroundColor(.secondary)
                         
@@ -196,8 +196,8 @@ struct TestRunnerView: View {
     private func openInXcode() {
         let projectURL: URL
         if let root = BlazeDBVisualizerPaths.storedRepoRoot() {
-            projectURL = root.appendingPathComponent("BlazeDB.xcodeproj", isDirectory: true)
-        } else if let picked = BlazeDBVisualizerPaths.promptSelectBlazeDBXcodeprojIfNeeded() {
+            projectURL = root.appendingPathComponent("Package.swift")
+        } else if let picked = BlazeDBVisualizerPaths.promptSelectBlazeDBPackageIfNeeded() {
             projectURL = picked
         } else {
             return
@@ -309,7 +309,7 @@ struct TestRunnerView: View {
                                     Text("Run manually from your clone root:")
                                     Text("cd /path/to/your/BlazeDB/clone")
                                         .font(.caption.monospaced())
-                                    Text("xcodebuild test -scheme BlazeDB -destination platform=macOS")
+                                    Text("xcodebuild test -scheme BlazeDB-Package -destination platform=macOS")
                                         .font(.caption.monospaced())
                                 }
                             }
@@ -538,10 +538,10 @@ final class TestRunner: ObservableObject {
         testProcess = process
         
         if BlazeDBVisualizerPaths.storedRepoRoot() == nil {
-            _ = BlazeDBVisualizerPaths.promptSelectBlazeDBXcodeprojIfNeeded()
+            _ = BlazeDBVisualizerPaths.promptSelectBlazeDBPackageIfNeeded()
         }
         guard let repoRoot = BlazeDBVisualizerPaths.storedRepoRoot() else {
-            currentTest = "Cancelled: choose BlazeDB.xcodeproj (clone root) to run tests"
+            currentTest = "Cancelled: choose Package.swift in the clone to run tests"
             elapsedTime = Date().timeIntervalSince(startTime)
             results = TestResults(
                 total: 0,
@@ -557,7 +557,7 @@ final class TestRunner: ObservableObject {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
         process.arguments = [
             "test",
-            "-scheme", "BlazeDB",
+            "-scheme", "BlazeDB-Package",
             "-destination", "platform=macOS",
             "-quiet"  // Reduce output noise
         ]
@@ -757,7 +757,7 @@ final class TestRunner: ObservableObject {
                                     "xcodebuild executed (exit code: \(process.terminationStatus))",
                                     "But no test output was captured",
                                     "Tests may have run - check Xcode Test Navigator",
-                                    "Or run manually: xcodebuild test -scheme BlazeDB"
+                                    "Or run manually: xcodebuild test -scheme BlazeDB-Package"
                                 ]
                             )
                         ]
@@ -798,7 +798,7 @@ final class TestRunner: ObservableObject {
                         failures: [
                             "Failed to execute xcodebuild",
                             error.localizedDescription,
-                            "Check if BlazeDB.xcodeproj exists",
+                            "Check that Package.swift exists in the chosen folder",
                             "Make sure xcodebuild is installed"
                         ]
                     )

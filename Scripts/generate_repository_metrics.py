@@ -98,7 +98,6 @@ TEST_TREES = (
     "BlazeDBCLITests/",
     "BlazeDBVisualizerTests/",
     "BlazeDBExtraTests/",
-    "BlazeDBTests_SPM/",
 )
 
 BINARY_EXT = {
@@ -936,7 +935,7 @@ def build_report() -> dict[str, Any]:
         "bucket_definitions": {
             "text_files": "Tracked paths that exist on disk and are not binary (extension denylist + NUL check)",
             "source": "Text files outside test trees, Docs/, *.md, Examples/, Scripts/, and noise prefixes",
-            "tests": "Text files under Tests/, BlazeDBTests/, BlazeDBIntegrationTests/, BlazeDBCLITests/, BlazeDBVisualizerTests/, BlazeDBExtraTests/, BlazeDBTests_SPM/",
+            "tests": "Text files under Tests/, BlazeDBTests/, BlazeDBIntegrationTests/, BlazeDBCLITests/, BlazeDBVisualizerTests/, BlazeDBExtraTests/",
             "docs_bucket": "All files under Docs/ plus every tracked *.md/*.markdown anywhere (explains Docs > Markdown)",
             "markdown": "Every tracked *.md / *.markdown regardless of directory",
             "archive": "Files under Docs/Archive/",
