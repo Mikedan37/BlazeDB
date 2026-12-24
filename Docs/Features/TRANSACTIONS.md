@@ -153,6 +153,8 @@ try db.rollbackToSavepoint("sp1") // Only record2 rolled back
 try db.commitTransaction() // record1 committed
 ```
 
+A savepoint lasts until its transaction is committed or rolled back; a later transaction cannot roll back to it.
+
 ---
 
 ## Best Practices

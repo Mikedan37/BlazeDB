@@ -2386,6 +2386,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     }
 
     private func clearInMemoryTransactionState() {
+        endAllSavepoints()
         transactionIndexMapSnapshot = nil
         transactionRecordSnapshot = nil
         transactionSecondaryIndexesSnapshot = nil
