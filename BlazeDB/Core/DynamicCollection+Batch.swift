@@ -77,7 +77,7 @@ extension DynamicCollection {
                 layout.deletedPages.removeAll()
             }
             
-            // Phase 1: Write all pages and build indexes (in-memory)
+            // Phase 1: Write all pages
             // Track pages allocated in this batch to prevent conflicts
             var batchAllocatedPages: Set<Int> = []
             
@@ -382,9 +382,8 @@ extension DynamicCollection {
                 throw error
             }
             
-            // CRITICAL: Only apply indexMap updates AFTER synchronize() succeeds
-            // This ensures indexMap is never out of sync with actual disk state
-            // If synchronize() failed, pendingIndexMapUpdates is discarded and indexMap remains unchanged
+            // CRITICAL: Only add the new ids to indexMap and secondaryIndexes AFTER synchronize() succeeds
+            // This ensures neither is ever out of sync with actual disk state
             for (id, pageIndices) in pendingIndexMapUpdates {
                 indexMap[id] = pageIndices
                 BlazeLogger.debug("📝 [INSERT] Batch: Applied indexMap[\(id.uuidString.prefix(8))] = \(pageIndices) after successful synchronize()")

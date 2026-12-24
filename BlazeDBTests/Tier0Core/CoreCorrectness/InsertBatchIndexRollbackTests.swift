@@ -15,15 +15,20 @@ final class InsertBatchIndexRollbackTests: XCTestCase {
 
     private var dbURL: URL!
     private var password: String { "IndexRollback-Pass_123!" }
+    private var savedPBKDF2IterationsOverride: Int?
 
     override func setUpWithError() throws {
         try super.setUpWithError()
+        // These tests cover index contents, not key derivation; keep each open cheap.
+        savedPBKDF2IterationsOverride = KeyManager.currentTestPBKDF2IterationsOverride()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
         dbURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("InsertBatchIndexRollback-\(UUID().uuidString).blazedb")
         try? FileManager.default.removeItem(at: dbURL)
     }
 
     override func tearDownWithError() throws {
+        KeyManager.setTestPBKDF2IterationsOverride(savedPBKDF2IterationsOverride)
         if let dbURL {
             let base = dbURL.deletingPathExtension()
             for ext in ["blazedb", "meta", "wal", "salt", "indexes"] {
@@ -78,16 +83,21 @@ final class InsertBatchIndexRollbackTests: XCTestCase {
         var db = try openDB()
         try createIndexes(in: db)
         let (existing, first, second, third) = (UUID(), UUID(), UUID(), UUID())
+        let withoutPriority = UUID()
         try db.insert(record(id: existing, status: "open"), id: existing)
 
         let returned = try db.insertMany([
             record(id: first, status: "open"),
             record(id: second, status: "open"),
             record(id: third, status: "closed"),
+            BlazeDataRecord(["id": .uuid(withoutPriority), "status": .string("open")]),
         ])
 
-        let expected = expectedIndexes(["open": [existing, first, second], "closed": [third]])
-        XCTAssertEqual(returned, [first, second, third])
+        var expected = expectedIndexes(["open": [existing, first, second], "closed": [third]])
+        // A record that lacks a field of a compound index is not in that index.
+        let open = CompoundIndexKey.fromFields(["status": .string("open")], fields: ["status"])
+        expected["status"]?[open]?.insert(withoutPriority)
+        XCTAssertEqual(returned, [first, second, third, withoutPriority])
         XCTAssertEqual(indexes(of: db), expected)
         try db.close()
 
