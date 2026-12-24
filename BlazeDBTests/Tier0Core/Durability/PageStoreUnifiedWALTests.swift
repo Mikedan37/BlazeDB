@@ -461,6 +461,8 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         try store.writePage(index: 0, plaintext: old)
         try store.deletePage(index: 0)
         XCTAssertNil(try store.readPage(index: 0))
+        try store.deletePage(index: 4)
+        XCTAssertEqual(try store.nextAvailablePageIndex(), 5, "A deleted page past the end takes its index")
         store.simulateCrashForTests()
 
         let reopened = try openStore()
@@ -472,6 +474,9 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         let store = try openStore()
         try store.writePage(index: 0, plaintext: old)
         try store.writePageUnsynchronized(index: 1, plaintext: first)
+        let log = try Data(contentsOf: walURL)
+        try store.deletePages([])
+        XCTAssertEqual(try Data(contentsOf: walURL), log, "Deleting no page commits nothing")
         try store.deletePage(index: 0)
         store.simulateCrashForTests()
         // Only the log can bring page 1 back now.

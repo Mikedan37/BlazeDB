@@ -913,6 +913,11 @@ public final class PageStore: @unchecked Sendable {
                     uncheckpointedPageImages[index] = zeroed
                     logicalPageCount = max(logicalPageCount, index + 1)
                 }
+            } else if let dm = durabilityManager {
+                // Commits before the main file changes, or a crash would replay an older write of these pages.
+                try _writeUnifiedPagesDurablyLocked(indexes.map { (index: $0, buffer: zeroed) }, dm: dm)
+                BlazeLogger.trace("Pages \(indexes) deleted (zeroed)")
+                return
             } else {
                 // Part of a write that is still open; its caller commits both.
                 for index in indexes { try _noteMainFilePageImageLocked(index: index, buffer: zeroed) }
@@ -1092,6 +1097,10 @@ public final class PageStore: @unchecked Sendable {
         }
         try dm.appendCommit(transactionID: txID)
 
+        for page in pages {
+            // The WAL holds the page now, so its index is taken even if the write below fails.
+            logicalPageCount = max(logicalPageCount, page.index + 1)
+        }
         try _flushPendingUnifiedBufferedWritesLocked(adding: pages)
         try fileHandle.compatSynchronize()
     }
