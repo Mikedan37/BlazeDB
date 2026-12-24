@@ -25,6 +25,7 @@ public struct Savepoint {
 
 public struct TransactionState {
     let pendingOperations: [String: Any]
+    /// The number in the names of the savepoint's checkpoint files.
     let checkpoint: Int
     /// The transaction's changes up to the savepoint. A copy, not a count: with an older savepoint rolled back
     /// first, the changes to bring back are no longer in the client's list.
@@ -121,6 +122,20 @@ extension BlazeDBClient {
         #endif
     }
     
+    /// The checkpoint files of a savepoint: copies of the data file and of the catalog. They are numbered, because the
+    /// savepoint's name can hold a slash, be too long for a file name, or lead to the file of another savepoint.
+    private func checkpointFiles(_ number: Int) -> (data: URL, catalog: URL) {
+        let data = transactionBackupURL.appendingPathExtension(String(number))
+        return (data, data.appendingPathExtension("meta"))
+    }
+    
+    private func removeCheckpointFiles(_ number: Int) {
+        let files = checkpointFiles(number)
+        for url in [files.data, files.catalog] {
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: url, context: "removeCheckpointFiles")
+        }
+    }
+    
     /// Create a savepoint in current transaction. It lasts until that transaction is committed or rolled back.
     public func savepoint(_ name: String) throws {
         // The copied files and the copied changes must be from the same moment.
@@ -128,12 +143,12 @@ extension BlazeDBClient {
         defer { writeLock.unlock() }
 
         // Check if transaction is active (file-based check)
-        let backupURL = transactionBackupURL
-        guard FileManager.default.fileExists(atPath: backupURL.path) else {
+        guard FileManager.default.fileExists(atPath: transactionBackupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot create savepoint: not in a transaction")
         }
         // Before the first copy: a call that fails halfway leaves a file too.
-        savepointsNeedCleanup = true
+        savepointCount += 1
+        let number = savepointCount
         
         // Ensure all changes are persisted before creating savepoint
         try persist()
@@ -162,12 +177,10 @@ extension BlazeDBClient {
         Thread.sleep(forTimeInterval: 0.01)
         
         // OPTIMIZATION: Create a checkpoint by copying current state
-        let savepointURL = backupURL.appendingPathExtension(name)
+        let (savepointURL, savepointMetaURL) = checkpointFiles(number)
         BlazeLogger.debug("🔍 [SAVEPOINT] Creating savepoint '\(name)' at: \(savepointURL.path)")
-        if FileManager.default.fileExists(atPath: savepointURL.path) {
-            BlazeLogger.debug("🔍 [SAVEPOINT] Removing existing savepoint file: \(savepointURL.path)")
-            try FileManager.default.removeItem(at: savepointURL)
-        }
+        // A crash can have left files with this number.
+        removeCheckpointFiles(number)
         BlazeLogger.debug("🔍 [SAVEPOINT] Copying database file from: \(fileURL.path) to: \(savepointURL.path)")
         try FileManager.default.copyItem(at: fileURL, to: savepointURL)
         BlazeLogger.debug("🔍 [SAVEPOINT] Savepoint file created: \(savepointURL.path)")
@@ -178,11 +191,7 @@ extension BlazeDBClient {
         }
         
         // Also save the meta file if it exists
-        let savepointMetaURL = backupURL.appendingPathExtension(name + ".meta")
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            if FileManager.default.fileExists(atPath: savepointMetaURL.path) {
-                try FileManager.default.removeItem(at: savepointMetaURL)
-            }
             try FileManager.default.copyItem(at: metaURL, to: savepointMetaURL)
         }
         
@@ -192,11 +201,14 @@ extension BlazeDBClient {
         
         let state = TransactionState(
             pendingOperations: [:],
-            checkpoint: 0,
+            checkpoint: number,
             pendingChanges: pendingChanges
         )
         
+        // The older savepoint of this name stays until the new one is complete.
+        let replaced = savepointManager.getSavepoint(name: name)
         _ = savepointManager.createSavepoint(name: name, state: state)
+        if let replaced { removeCheckpointFiles(replaced.state.checkpoint) }
         BlazeLogger.info("Created savepoint '\(name)' (indexMap.count=\(currentRecordCount))")
     }
     
@@ -205,8 +217,7 @@ extension BlazeDBClient {
         writeLock.lock()
         defer { writeLock.unlock() }
 
-        let backupURL = transactionBackupURL
-        guard FileManager.default.fileExists(atPath: backupURL.path) else {
+        guard FileManager.default.fileExists(atPath: transactionBackupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot rollback to savepoint: not in a transaction")
         }
         
@@ -215,7 +226,7 @@ extension BlazeDBClient {
         }
         
         // OPTIMIZATION: Restore from savepoint checkpoint
-        let savepointURL = backupURL.appendingPathExtension(name)
+        let (savepointURL, savepointMetaURL) = checkpointFiles(savepoint.state.checkpoint)
         guard FileManager.default.fileExists(atPath: savepointURL.path) else {
             throw BlazeDBError.transactionFailed("Savepoint '\(name)' checkpoint file not found")
         }
@@ -254,7 +265,6 @@ extension BlazeDBClient {
         // Restore meta file if it was saved
         // CRITICAL: Always restore the meta file if it exists, as it contains the indexMap
         // which determines which records are visible. Without it, we might use the wrong indexMap.
-        let savepointMetaURL = backupURL.appendingPathExtension(name + ".meta")
         if FileManager.default.fileExists(atPath: savepointMetaURL.path) {
             if FileManager.default.fileExists(atPath: metaURL.path) {
                 try FileManager.default.removeItem(at: metaURL)
@@ -336,7 +346,11 @@ extension BlazeDBClient {
         }
         
         // Release all savepoints after this one
+        let savepoints = savepointManager.getAllSavepointNames().compactMap { savepointManager.getSavepoint(name: $0) }
         savepointManager.releaseSavepointsAfter(name: name)
+        for released in savepoints where savepointManager.getSavepoint(name: released.name) == nil {
+            removeCheckpointFiles(released.state.checkpoint)
+        }
         
         // CRITICAL: Force one more cache clear and small delay to ensure all state is fully synced
         // This is especially important for nested savepoints where multiple rollbacks might occur
@@ -355,17 +369,13 @@ extension BlazeDBClient {
     
     /// Release savepoint
     public func releaseSavepoint(_ name: String) throws {
-        let backupURL = transactionBackupURL
-        guard FileManager.default.fileExists(atPath: backupURL.path) else {
+        guard FileManager.default.fileExists(atPath: transactionBackupURL.path) else {
             throw BlazeDBError.transactionFailed("Cannot release savepoint: not in a transaction")
         }
         
-        // Remove savepoint checkpoint file
-        let savepointURL = backupURL.appendingPathExtension(name)
-        if FileManager.default.fileExists(atPath: savepointURL.path) {
-            try FileManager.default.removeItem(at: savepointURL)
+        if let savepoint = savepointManager.getSavepoint(name: name) {
+            removeCheckpointFiles(savepoint.state.checkpoint)
         }
-        
         savepointManager.releaseSavepoint(name: name)
         BlazeLogger.info("Released savepoint '\(name)'")
     }
@@ -373,11 +383,11 @@ extension BlazeDBClient {
     /// Forgets every savepoint and removes their files, at the end of a transaction. Without a `savepoint()` call
     /// since the last time it does nothing, because listing the folder takes longer the more files are in it.
     internal func endAllSavepoints() {
-        guard savepointsNeedCleanup else { return }
-        savepointsNeedCleanup = false
+        guard savepointCount > 0 else { return }
+        savepointCount = 0
         savepointManager.releaseAllSavepoints()
         
-        // By name, because released savepoints leave files that the manager no longer knows.
+        // By name, because a savepoint that failed halfway, or a crash, leaves files that the manager does not know.
         let backupURL = transactionBackupURL
         let folder = backupURL.deletingLastPathComponent()
         let prefix = backupURL.lastPathComponent + "."
