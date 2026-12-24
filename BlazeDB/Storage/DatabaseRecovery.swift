@@ -55,8 +55,8 @@ extension StorageLayout {
 }
 
 extension StorageLayout {
-    /// A catalog without a signature. BlazeDB 1.0 wrote only these, and later versions could leave
-    /// one behind when killed soon after a restore or an async vacuum.
+    /// A catalog without a signature. 2.8.2 could leave one behind when killed soon after a restore or
+    /// an async vacuum.
     static func unsignedLayout(at metaURL: URL) -> StorageLayout? {
         guard let data = try? Data(contentsOf: metaURL),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

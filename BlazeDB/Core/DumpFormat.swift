@@ -106,6 +106,7 @@ public struct DatabaseDump: Codable {
     public static func encode(header: DumpHeader, records: [BlazeDataRecord]) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        encoder.userInfo[.blazeDump] = true
         // CRITICAL: Use sortedKeys to ensure deterministic dictionary ordering
         // Without this, dictionary keys can be in any order, causing hash mismatches
         encoder.outputFormatting = [.sortedKeys]
@@ -141,7 +142,8 @@ public struct DatabaseDump: Codable {
     /// Decode from JSON and verify integrity
     /// - Parameters:
     ///   - data: JSON data
-    ///   - allowLegacyHashMismatch: When true, accepts dumps exported with legacy hash preimages
+    ///   - allowLegacyHashMismatch: Needed for dumps of 2.7.0 and older, whose hashes do not match their
+    ///     own content. Changes to such a dump go unnoticed, so use it only for a file you trust.
     /// - Returns: Verified dump
     /// - Throws: Error if verification fails
     public static func decodeAndVerify(
@@ -150,8 +152,22 @@ public struct DatabaseDump: Codable {
     ) throws -> DatabaseDump {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        decoder.userInfo[.blazeDump] = true
         
-        let dump = try decoder.decode(DatabaseDump.self, from: data)
+        let dump: DatabaseDump
+        do {
+            dump = try decoder.decode(DatabaseDump.self, from: data)
+        } catch {
+            if let version = try? decoder.decode(VersionOnly.self, from: data).header.formatVersion,
+               DumpFormatVersion(rawValue: version) == nil {
+                throw BlazeDBError.invalidInput(reason: "This dump has format version \(version), which this version of BlazeDB does not know. Restore it with the version that wrote it, or a newer one.")
+            }
+            throw error
+        }
+
+        // The hashes were taken from the bytes in the file. Encoding the values again can give other bytes,
+        // for example 1e+16 and 10000000000000000, so that check alone would refuse intact dumps.
+        if dump.manifest.matches(encodedDump: data, recordCount: dump.records.count) { return dump }
         
         do {
             // Verify integrity.
@@ -171,6 +187,11 @@ public struct DatabaseDump: Codable {
         return dump
     }
     
+    private struct VersionOnly: Decodable {
+        struct Header: Decodable { let formatVersion: Int }
+        let header: Header
+    }
+
     /// Verify dump integrity
     /// - Throws: Error if tampering detected
     public func verify() throws {
@@ -231,6 +252,22 @@ public struct DatabaseDump: Codable {
             && manifest.payloadHash == expectedPayloadHash
             && manifest.combinedHash == expectedCombinedHash
             && manifest.recordCount == payloadRecords.count
+    }
+}
+
+extension DumpManifest {
+    /// Whether `data` is a dump exactly as `encode` writes it: header, this manifest, records. Every byte is
+    /// then either hashed or fixed. Quotes inside JSON text are escaped, so no value can hold a separator.
+    func matches(encodedDump data: Data, recordCount count: Int) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let start = Data(#"{"header":"#.utf8)
+        guard let encoded = try? encoder.encode(self), data.starts(with: start), data.last == UInt8(ascii: "}"),
+              let middle = data.range(of: Data(#","manifest":"#.utf8) + encoded + Data(#","records":["#.utf8)) else { return false }
+        let headerSum = Data(data[(data.startIndex + start.count)..<middle.lowerBound]).sha256()
+        let payloadSum = Data(data[(middle.upperBound - 1)..<(data.endIndex - 1)]).sha256()
+        return headerHash == headerSum && payloadHash == payloadSum && recordCount == count
+            && combinedHash == Data((headerSum + payloadSum).utf8).sha256()
     }
 }
 

@@ -75,13 +75,19 @@ extension BlazeDBClient {
                 reason: "KV key hash collision: stored key does not match '\(key)'"
             )
         }
-        guard case let .data(payload)? = record.storage[BlazeByteKV.valueField] else {
-            throw BlazeDBError.corruptedData(
-                location: "kv:\(key)",
-                reason: "Missing or invalid _kvValue field"
-            )
+        switch record.storage[BlazeByteKV.valueField] {
+        case .data(let payload)?:
+            return payload
+        case .string(let text)?:
+            // A dump written by 2.8.2 holds the bytes as base64 text, and restoring it stored that text.
+            if let payload = Data(base64Encoded: text) { return payload }
+        default:
+            break
         }
-        return payload
+        throw BlazeDBError.corruptedData(
+            location: "kv:\(key)",
+            reason: "Missing or invalid _kvValue field"
+        )
     }
 
     /// Delete the value under `key`. No-op if the key does not exist.

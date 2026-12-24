@@ -336,7 +336,7 @@ extension BlazeDBClient {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    let allRecords = try self.fetchAll()
+                    let allRecords = try self.recordsForExport()
                     
                     let data: Data
                     switch format {
@@ -387,7 +387,7 @@ extension BlazeDBClient {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    let allRecords = try self.fetchAll()
+                    let allRecords = try self.recordsForExport()
                     let filtered = allRecords.filter(predicate)
                     
                     let data: Data
@@ -542,18 +542,17 @@ extension BlazeDBClient {
             DispatchQueue.global(qos: .utility).async {
                 do {
                     // Fetch all records and filter by modification date
-                    let allRecords = try self.fetchAll()
+                    let allRecords = try self.recordsForExport()
                     let changedRecords = allRecords.filter { record in
-                        // Check if record was modified after the date
-                        if let modDate = record.storage["updated_at"]?.dateValue ?? record.storage["created_at"]?.dateValue {
-                            return modDate > date
+                        // BlazeDB sets createdAt and updatedAt itself. The other spelling is for apps with their own fields.
+                        ["updatedAt", "createdAt", "updated_at", "created_at"].contains { name in
+                            record.storage[name]?.dateValue.map { $0 > date } ?? false
                         }
-                        return false  // No timestamp, skip
                     }
                     
                     // Export as JSON
                     let data = try JSONEncoder().encode(changedRecords)
-                    try data.write(to: url)
+                    try data.write(to: url, options: .atomic)
                     
                     let duration = Date().timeIntervalSince(startTime)
                     

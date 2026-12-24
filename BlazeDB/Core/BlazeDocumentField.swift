@@ -45,6 +45,7 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         // Prefer single-value decoding first so scalar payloads do not fail on
         // eager keyed/unkeyed container probes.
+        let inDump = decoder.userInfo[.blazeDump] != nil
         if let container = try? decoder.singleValueContainer() {
             if container.decodeNil() {
                 self = .null
@@ -53,28 +54,20 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
             if let v = try? container.decode(Int.self) { self = .int(v); return }
             if let v = try? container.decode(Bool.self) { self = .bool(v); return }
             if let v = try? container.decode(Double.self) { self = .double(v); return }
+            if inDump, let text = try? container.decode(String.self) {
+                self = Self.dumpedText(text, asDate: { try? container.decode(Date.self) })
+                return
+            }
             if let v = try? container.decode(UUID.self) { self = .uuid(v); return }
             if let v = try? container.decode(Date.self) { self = .date(v); return }
             if let v = try? container.decode(String.self) { self = .string(v); return }
             if let v = try? container.decode(Data.self) { self = .data(v); return }
             if let dict = try? container.decode([String: BlazeDocumentField].self) {
-                self = try Self.interpretingWireDictionary(dict)
+                self = try Self.interpretingWireDictionary(dict, inDump: inDump)
                 return
             }
             if let arr = try? container.decode([BlazeDocumentField].self) {
-                var doubles: [Double] = []
-                var isNumericVector = true
-                for item in arr {
-                    if case .double(let d) = item {
-                        doubles.append(d)
-                    } else if case .int(let i) = item {
-                        doubles.append(Double(i))
-                    } else {
-                        isNumericVector = false
-                        break
-                    }
-                }
-                self = isNumericVector ? .vector(doubles) : .array(arr)
+                self = Self.list(arr, inDump: inDump)
                 return
             }
         }
@@ -102,14 +95,12 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                     dict[key.stringValue] = .string(stringValue)
                 }
             }
-            self = try Self.interpretingWireDictionary(dict)
+            self = try Self.interpretingWireDictionary(dict, inDump: inDump)
             return
         }
 
         if var unkeyed = try? decoder.unkeyedContainer() {
             var values: [BlazeDocumentField] = []
-            var doubles: [Double] = []
-            var isNumericVector = true
 
             while !unkeyed.isAtEnd {
                 let nested: BlazeDocumentField
@@ -129,16 +120,9 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                     nested = .null
                 }
                 values.append(nested)
-                if case .double(let d) = nested {
-                    doubles.append(d)
-                } else if case .int(let i) = nested {
-                    doubles.append(Double(i))
-                } else {
-                    isNumericVector = false
-                }
             }
 
-            self = isNumericVector ? .vector(doubles) : .array(values)
+            self = Self.list(values, inDump: inDump)
             return
         }
 
@@ -174,18 +158,53 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
             break
         case .array(let v): try container.encode(v)
         case .dictionary(let v): try container.encode(v)
-        case .vector(let v): try container.encode(v)
+        case .vector(let v):
+            // Until it is read from disk, a vector can hold more digits than the database stores.
+            try container.encode(encoder.userInfo[.blazeDump] == nil ? v : v.map(VectorComponent.stored))
         case .null: try container.encodeNil()
         }
     }
 
+    /// A dump writes UUIDs and dates in one spelling only, so any other spelling was text. Outside of a
+    /// dump, such as in JSON written by hand, every spelling counts.
+    private static func dumpedText(_ text: String, asDate date: () -> Date?) -> BlazeDocumentField {
+        if let id = UUID(uuidString: text), id.uuidString == text { return .uuid(id) }
+        if text.utf8.count >= 20, text.utf8.last == UInt8(ascii: "Z"), let date = date(), date.ISO8601Format() == text {
+            return .date(date)
+        }
+        return .string(text)
+    }
+
+    /// JSON does not tell a vector from an array of numbers. In a dump, numbers with more digits than
+    /// a stored vector keeps were an array, and would lose those digits as a vector.
+    private static func list(_ values: [BlazeDocumentField], inDump: Bool) -> BlazeDocumentField {
+        if inDump, values.isEmpty { return .array([]) }
+        var numbers: [Double] = []
+        for value in values {
+            switch value {
+            case .int(let int) where !inDump || Int(exactly: VectorComponent.stored(Double(int))) == int: numbers.append(Double(int))
+            case .double(let double) where !inDump || VectorComponent.stored(double) == double: numbers.append(double)
+            default: return .array(values)
+            }
+        }
+        return .vector(numbers)
+    }
+
     /// Dump JSON writes `Data` as `{"_blazeType":"data","_blazeValue":"<base64>"}`.
     /// Any other object stays a dictionary.
-    private static func interpretingWireDictionary(_ dict: [String: BlazeDocumentField]) throws -> BlazeDocumentField {
+    private static func interpretingWireDictionary(_ dict: [String: BlazeDocumentField], inDump: Bool) throws -> BlazeDocumentField {
         guard dict.count == 2,
               case .string(let tag)? = dict[WireKey.typeKey],
               tag == WireKey.dataTag else {
             return .dictionary(dict)
+        }
+        if inDump {
+            // The hash covers it, so anything else than base64 here is a dictionary of the app.
+            guard case .string(let encoded)? = dict[WireKey.valueKey],
+                  let raw = Data(base64Encoded: encoded), raw.base64EncodedString() == encoded else {
+                return .dictionary(dict)
+            }
+            return .data(raw)
         }
         guard case .string(let encoded)? = dict[WireKey.valueKey] else {
             throw DecodingError.dataCorrupted(
@@ -217,6 +236,11 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
         static let typeKey = "_blazeType"
         static let valueKey = "_blazeValue"
     }
+}
+
+extension CodingUserInfoKey {
+    /// Set while a dump is written or read. Other JSON is not written by BlazeDB alone.
+    static let blazeDump = CodingUserInfoKey(rawValue: "BlazeDB.dump")!
 }
 
 public extension BlazeDocumentField {

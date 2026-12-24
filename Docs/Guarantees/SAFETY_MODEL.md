@@ -78,9 +78,13 @@ These are different events with different guarantees.
 
 What the tests cover: `CrashRecoveryModelTests` cuts the log at every commit and in the middle of commits, and combines it with every saved catalog version. Processes are also killed with SIGKILL. A real power loss, with a drive that reorders writes, is not tested.
 
+### Copying the files yourself
+
+Use `backup(to:)`, or close the database first and copy the `.blazedb`, `.meta` and `.salt` files. After a crash, or while the database is open, the latest records are only in the `.wal` file. A copy without it opens without them, and without an error.
+
 ### Opening with an older BlazeDB version
 
-The catalog and the data file can be up to about 100 changes behind the log. This version catches up on open. Versions up to 2.8.2 do not: they apply the first commit in the log and then empty it, so the other changes are lost for good.
+The catalog and the data file can be about 100 changes behind the log, or one large batch if the process dies while the catalog is being saved. This version catches up on open. Versions up to 2.8.2 do not: they apply the first commit in the log and then empty it, so the other changes are lost for good.
 
 This only matters when the process died and an older version opens the database next, for example after going back to an earlier app build. `persist()` and `close()` save the complete catalog. If your users may go back, call `persist()` when the app moves to the background, or open the database once with this version first.
 

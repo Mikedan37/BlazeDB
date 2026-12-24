@@ -65,7 +65,7 @@ final class TypedRows<T: BlazeStorable>: @unchecked Sendable {
     }
 
     /// Nothing stored under this name, but other kinds are: that is what a renamed type looks like.
-    private func warnIfTypeWasRenamed() {
+    func warnIfTypeWasRenamed() {
         let skipped = lock.withLock { foundOwnKind ? [] : otherKinds.sorted() }
         guard !skipped.isEmpty, TypedRowsWarnings.isFirst(String(reflecting: T.self)) else { return }
         BlazeLogger.warn("No stored rows of kind '\(BlazeRecordKind.normalizedName(for: T.self))'; skipped rows of: \(skipped.joined(separator: ", ")). If \(T.self) was renamed, list its old name in previousTypeNames.")

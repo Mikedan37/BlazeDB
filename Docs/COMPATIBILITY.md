@@ -117,7 +117,15 @@ That is a toolchain mismatch, not a BlazeDB bug. Install OSS Swift 6.3.2+ (for e
 - **Breaking Changes:** None planned
 - **Migration Path:** Schema versioning system supports upgrades
 
+### Databases of older versions
+- **2.7.1 to 2.8.2:** can be opened directly.
+- **2.7.0 and older:** cannot be opened. These versions derived the key and signed the catalog differently. Open throws and changes no file. Do not open them with 2.7.1 to 2.8.2 either: those versions replace the catalog, and the database looks empty. Export a dump with the version that wrote the database, and restore it with this one and `allowLegacyHashMismatch: true`. The hashes in dumps of these versions do not match their own content, so this option skips the check, and changes to the file go unnoticed.
+
 ### Dump Format: v1.0
+- Dumps written by 2.7.1 to 2.8.2 can be restored. Binary values come back as base64 text, because these versions wrote them that way. `get(key:)` and `blazedb_get` return the bytes.
+- 2.8.2 can restore new dumps, except those with text that looks like a UUID or a date. It reads binary values as a dictionary, `{"_blazeType":"data","_blazeValue":"<base64>"}`.
+- A dump keeps dates to the second.
+- In untyped records, a whole number in a `Double` field comes back as an integer, and an array of numbers with up to 6 digits as a vector. Typed models read both as before.
 - **Status:** Stable
 - **Deterministic:** Yes (same DB state → same dump bytes)
 - **Verifiable:** Yes (hash-based integrity checking)

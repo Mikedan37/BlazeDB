@@ -33,7 +33,8 @@ public struct BlazeDBImporter {
     ///   - dumpURL: URL of dump file
     ///   - db: Target database client (must be empty or match schema)
     ///   - allowSchemaMismatch: If false, refuses mismatched schemas
-    ///   - allowLegacyHashMismatch: When true, skips strict hash verification for legacy dumps
+    ///   - allowLegacyHashMismatch: Needed for dumps of 2.7.0 and older. Skips the hash check, so use it only
+    ///     for a file you trust
     /// - Throws: Error if verification fails or restore fails
     ///
     /// ## Example

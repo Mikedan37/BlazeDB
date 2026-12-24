@@ -568,14 +568,21 @@ public final class GraphQuery<T> {
         let anyPoints = try toPoints()
         
         return anyPoints.compactMap { point in
-            guard let x = point.x as? XType,
-                  let y = point.y as? YType else {
+            guard let x = Self.typed(point.x, as: XType.self),
+                  let y = Self.typed(point.y, as: YType.self) else {
                 return nil
             }
             return BlazeGraphPoint(x: x, y: y)
         }
     }
     
+    /// A whole number in a `Double` field is stored as an integer, so 5.0 and 5.5 have different types here.
+    private static func typed<V>(_ value: Any, as type: V.Type) -> V? {
+        if let value = value as? V { return value }
+        if type == Double.self || type == Double?.self, let whole = value as? Int { return Double(whole) as? V }
+        return nil
+    }
+
     // MARK: - Internal Helpers
     
     private func extractFieldName<Value>(from keyPath: KeyPath<T, Value>) -> String {
