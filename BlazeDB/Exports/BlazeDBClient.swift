@@ -899,13 +899,34 @@ public final class BlazeDBClient: @unchecked Sendable {
     private struct DurableTransactionState: Codable {
         let phase: String
         let startedAtISO8601: String
+        /// Sizes of the two backup files. Missing in files written by 2.8.2 and older.
+        var backupSize: Int?
+        var metaSize: Int?
+    }
+
+    private static func fileSize(_ url: URL) -> Int? {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue
     }
 
     internal func writeDurableTransactionState(phase: String) throws {
         let formatter = ISO8601DateFormatter()
-        let state = DurableTransactionState(phase: phase, startedAtISO8601: formatter.string(from: Date()))
+        let state = DurableTransactionState(
+            phase: phase,
+            startedAtISO8601: formatter.string(from: Date()),
+            backupSize: Self.fileSize(transactionBackupURL),
+            metaSize: Self.fileSize(transactionMetaBackupURL)
+        )
         let data = try JSONEncoder().encode(state)
-        try data.write(to: transactionStateURL, options: .atomic)
+        do {
+            // Power loss must not bring back an older phase, which would undo a commit.
+            try BlazeAuthoritativeFileOps.replace(transactionStateURL, with: data)
+        } catch {
+            // The caller gives up, so the backup must not be restored over what is written from now on.
+            if phase == Self.openPhase {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "writeDurableTransactionState(failed)")
+            }
+            throw error
+        }
     }
 
     internal func createDurableTransactionBackups() throws {
@@ -920,6 +941,8 @@ public final class BlazeDBClient: @unchecked Sendable {
         if fm.fileExists(atPath: metaURL.path) {
             try fm.copyItem(at: metaURL, to: transactionMetaBackupURL)
         }
+        // The state file, written next, says that these copies are complete.
+        try BlazeAuthoritativeFileOps.synchronize([transactionBackupURL, transactionMetaBackupURL])
     }
 
     /// Puts the pre-transaction files back in this process, as the next open would.
@@ -933,6 +956,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         )
     }
 
+    internal static let openPhase = "open"
     private static let finishedPhase = "finished"
 
     /// Nil for a state file that cannot be decoded, which counts as interrupted.
@@ -1006,6 +1030,15 @@ public final class BlazeDBClient: @unchecked Sendable {
             throw BlazeDBError.transactionFailed("Transaction state file exists but backup file is missing")
         }
 
+        // The backup replaces the database, so a cut off one must not.
+        for (backup, size) in [(backupURL, state?.backupSize), (metaBackupURL, state?.metaSize)] {
+            guard let size, fileSize(backup) != size else { continue }
+            throw BlazeDBError.corruptedData(
+                location: backup.path,
+                reason: "the backup of an interrupted transaction is incomplete; no file was changed"
+            )
+        }
+
         if fm.fileExists(atPath: fileURL.path) {
             try fm.removeItem(at: fileURL)
         }
@@ -1015,6 +1048,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             BlazeAuthoritativeFileOps.removeItemIfExists(at: metaURL, context: "restoreDurableTransactionBackupIfPresent(meta replace)")
             try fm.copyItem(at: metaBackupURL, to: metaURL)
         }
+        try BlazeAuthoritativeFileOps.synchronize([fileURL, metaURL])
 
         // beginTransaction empties the WAL before it takes the backup, so everything in the WAL
         // now belongs to the interrupted transaction. Replaying it would undo this restore.
@@ -1357,6 +1391,8 @@ public final class BlazeDBClient: @unchecked Sendable {
             let allIDs: [UUID] = collection.queue.sync {
                 Array(collection.indexMap.keys)
             }
+            // Decide on every record before the first delete, so a refused one leaves all of them.
+            var matching: [UUID] = []
             for id in allIDs {
                 let record: BlazeDataRecord
                 do {
@@ -1376,8 +1412,9 @@ public final class BlazeDBClient: @unchecked Sendable {
                 // Check if record matches predicate
                 guard predicate(record) else { continue }
                 try enforceRLS(.delete, record: record)
-                
-                // Delete matching record
+                matching.append(id)
+            }
+            for id in matching {
                 try collection.delete(id: id)
                 deleteCount += 1
             }
@@ -2074,7 +2111,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         } catch {
             BlazeLogger.error("Rolling back write due to error: \(error)")
             collection.queue.sync(flags: .barrier) {
-                collection.indexMap = indexMapBackup
+                collection.undoFailedWrite(backTo: indexMapBackup)
                 collection.store.pageCache.clear()
                 collection.recordCache.clear()
             }
@@ -2088,9 +2125,17 @@ public final class BlazeDBClient: @unchecked Sendable {
 
     internal func reloadFromDisk() throws {
         BlazeLogger.info("Reloading database from disk after rollback...")
+        let mvccEnabled = collection.mvccEnabled
+        // Readers can use the collection as soon as it is assigned, so its versions come first.
+        func use(_ reloaded: DynamicCollection) {
+            reloaded.mvccEnabled = mvccEnabled
+            reloaded.resyncMVCCWithCatalog()
+            collection = reloaded
+        }
 
         // Reopen the PageStore from the restored file
-        let store = try PageStore(fileURL: fileURL, key: encryptionKey)
+        // The restored files are complete, so the catalog needs nothing from the WAL.
+        let store = try PageStore(fileURL: fileURL, key: encryptionKey, catalogOwnsWAL: false)
 
         // Load the layout from the meta file. Only an empty data file may go without one.
         do {
@@ -2104,7 +2149,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                     salt: kdfSalt
                 )
                 BlazeLogger.debug("Successfully loaded layout: \(layout.indexMap.count) records in indexMap")
-                self.collection = DynamicCollection(
+                use(DynamicCollection(
                     store: store,
                     layout: layout,
                     metaURL: metaURL,
@@ -2112,7 +2157,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                     encryptionKey: encryptionKey,
                     password: password,
                     kdfSalt: kdfSalt
-                )
+                ))
                 BlazeLogger.info("✅ Successfully reloaded collection from disk")
                 return
             } else {
@@ -2134,7 +2179,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             // If saving fails, continue with in-memory layout
             BlazeLogger.warn("Failed to save rebuilt layout to meta: \(error)")
         }
-        self.collection = DynamicCollection(
+        use(DynamicCollection(
             store: store,
             layout: rebuilt,
             metaURL: metaURL,
@@ -2142,7 +2187,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             encryptionKey: encryptionKey,
             password: password,
             kdfSalt: kdfSalt
-        )
+        ))
     }
 
     // MARK: - Transaction API
@@ -2206,7 +2251,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         // Create crash-safe backup and mark transaction as open. Nothing after this may throw: the
         // next open restores the backup, and with it drops every write made in between.
         try createDurableTransactionBackups()
-        try writeDurableTransactionState(phase: "open")
+        try writeDurableTransactionState(phase: Self.openPhase)
 
         transactionIndexMapSnapshot = snapshot.0
         transactionSecondaryIndexesSnapshot = snapshot.1
@@ -2350,6 +2395,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             // records again; leaving them free lets the next insert overwrite those records.
             collection.cachedDeletedPages = freePagesSnapshot.filter { !restoredPages.contains($0) }
                 + (nextPageIndexSnapshot..<txnNextPageIndex).filter { !restoredPages.contains($0) }
+            collection.resyncMVCCWithCatalog()
 
             // Clear caches so reads reflect rolled-back state
             collection.store.pageCache.clear()

@@ -357,7 +357,7 @@ public final class DurabilityManager: @unchecked Sendable {
         walURL.deletingPathExtension().appendingPathExtension("wal-meta")
     }
 
-    private static func fsyncDirectory(at url: URL) throws {
+    static func fsyncDirectory(at url: URL) throws {
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else {
             throw WALError.recoveryFailed("Failed to open directory for fsync")
@@ -367,6 +367,8 @@ public final class DurabilityManager: @unchecked Sendable {
             _ = Darwin.close(fd)
             #elseif canImport(Glibc)
             _ = Glibc.close(fd)
+            #elseif canImport(Android)
+            _ = Android.close(fd)
             #endif
         }
         if fsync(fd) != 0 {

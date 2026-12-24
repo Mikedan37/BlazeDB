@@ -311,7 +311,10 @@ public final class PageStore: @unchecked Sendable {
             enableWAL: enableWAL,
             walMode: walMode,
             enableLegacyOverflowPointerHeuristicCompatibilityMode: enableLegacyOverflowPointerHeuristicCompatibilityMode,
-            catalogOwnsWAL: false
+            // The catalog next to the file may not list the latest records yet. Only the WAL knows them.
+            catalogOwnsWAL: FileManager.default.fileExists(
+                atPath: fileURL.deletingPathExtension().appendingPathExtension("meta").path
+            )
         )
     }
 
@@ -922,6 +925,15 @@ public final class PageStore: @unchecked Sendable {
             }
             try fileHandle.compatSynchronize()
             BlazeLogger.trace("Pages \(indexes) deleted (zeroed)")
+        }
+    }
+
+    /// Whether the page holds nothing at all, in the log or in the file.
+    internal func isEmptyPage(_ index: Int) throws -> Bool {
+        try queue.sync {
+            let page = try stagedPageImages[index] ?? uncheckpointedPageImages[index]
+                ?? atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize)
+            return page.count == pageSize && page.allSatisfy { $0 == 0 }
         }
     }
 

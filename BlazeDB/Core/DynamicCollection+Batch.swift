@@ -562,7 +562,6 @@ extension DynamicCollection {
             BlazeLogger.debug("📦 [INSERT] Batch: Phase 4 - Layout save complete in \(String(format: "%.2f", saveDuration * 1000))ms")
             // Update in-memory nextPageIndex to match layout
             nextPageIndex = layout.nextPageIndex
-            unsavedChanges = 0
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Batch insert complete: \(insertedIDs.count) records in \(String(format: "%.2f", duration * 1000))ms")
@@ -635,6 +634,9 @@ extension DynamicCollection {
             for id in ids {
                 guard let pageIndices = indexMap[id] else { continue }
                 pagesToDelete.append(contentsOf: pageIndices)
+                if mvccEnabled {
+                    pagesToDelete.append(contentsOf: Set(versionManager.pages(of: id)).subtracting(pageIndices))
+                }
                 idsToDelete.append(id)
                 
                 // Fetch record for index updates BEFORE deleting pages
@@ -698,6 +700,7 @@ extension DynamicCollection {
             // This ensures indexMap is never out of sync with actual disk state
             for id in idsToDelete {
                 indexMap.removeValue(forKey: id)
+                if mvccEnabled { _ = versionManager.removeRecord(id) }
             }
             
             // Save metadata once (instead of N times)

@@ -200,11 +200,13 @@ extension BlazeDBClient {
             
             // The compacted file replaces this one, so a record that cannot be read now would be gone.
             // We are on collection.queue already, so this must not enter it again.
-            let activeRecords = try (collection.mvccReport() ?? collection._readAllNoSync()).requireComplete()
-            guard activeRecords.count >= collection.indexMap.count else {
+            let report = try collection.mvccReport() ?? collection._readAllNoSync()
+            let activeRecords = try report.requireComplete(exceptLeftovers: collection.isLeftoverOfDelete)
+            let missing = collection.indexMap.count - activeRecords.count - report.unreadable.count
+            guard missing <= 0 else {
                 throw BlazeDBError.corruptedData(
                     location: collection.store.fileURL.path,
-                    reason: "VACUUM stopped: \(collection.indexMap.count - activeRecords.count) records cannot be read and would be lost"
+                    reason: "VACUUM stopped: \(missing) records cannot be read and would be lost"
                 )
             }
             BlazeLogger.info("   📊 Found \(activeRecords.count) active records")
@@ -299,7 +301,7 @@ extension BlazeDBClient {
                     kdfSalt: originalSalt
                 )
                 reopened.mvccEnabled = collection.mvccEnabled
-                reopened.rebuildMVCCFromIndexMapIfNeeded()
+                reopened.resyncMVCCWithCatalog()
                 self.collection = reopened
             }
             

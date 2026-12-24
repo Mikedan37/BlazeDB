@@ -245,7 +245,7 @@ extension BlazeDBClient {
         // The database has no owner while its files are replaced, so keep other opens out.
         let swapLock = try FileSwapLock(for: fileURL, operation: "restore")
         defer { swapLock.release() }
-        try writeDurableTransactionState(phase: "open")
+        try writeDurableTransactionState(phase: Self.openPhase)
         do {
             try collection.close()
             try replaceFiles(withDatabaseAt: url)
@@ -276,7 +276,7 @@ extension BlazeDBClient {
     }
 
     private func reopenedCollection() throws -> DynamicCollection {
-        try DynamicCollection(
+        let reopened = try DynamicCollection(
             store: PageStore(fileURL: fileURL, key: encryptionKey),
             metaURL: metaURL,
             project: project,
@@ -284,6 +284,9 @@ extension BlazeDBClient {
             password: password,
             kdfSalt: kdfSalt
         )
+        reopened.mvccEnabled = collection.mvccEnabled
+        reopened.resyncMVCCWithCatalog()
+        return reopened
     }
 
     /// Restore database from a backup (async - convenience wrapper)
