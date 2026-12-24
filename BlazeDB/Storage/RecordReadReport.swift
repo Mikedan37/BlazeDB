@@ -75,17 +75,14 @@ public struct RecordReadReport: Sendable {
         throw BlazeDBError.corruptedData(location: "records", reason: summary)
     }
 
-    /// The records, if no data would be lost by keeping only them.
-    ///
-    /// A crash in 2.8 or earlier could leave a deleted record in the catalog. Its page is empty, so there is
-    /// nothing to keep. Everything else that cannot be read throws, as in `requireComplete()`.
-    func requireNothingToLose() throws -> [BlazeDataRecord] {
+    /// The records, if none is missing other than the leftovers of deletes.
+    /// Everything else that cannot be read throws, as in `requireComplete()`.
+    func requireComplete(exceptLeftovers isLeftover: (UUID) -> Bool) throws -> [BlazeDataRecord] {
+        let leftovers = Set(unreadable.filter { $0.reason == .empty && isLeftover($0.id) }.map(\.id))
+        guard !leftovers.isEmpty else { return try requireComplete() }
+        BlazeLogger.warn("Leaving out deleted records the catalog still lists: \(leftovers.map(\.uuidString).joined(separator: ", "))")
         var report = self
-        report.unreadable.removeAll { $0.reason == .empty }
-        if report.unreadable.count < unreadable.count {
-            let ids = unreadable.filter { $0.reason == .empty }.map(\.id.uuidString).joined(separator: ", ")
-            BlazeLogger.warn("Leaving out catalog entries whose page is empty: \(ids)")
-        }
+        report.unreadable.removeAll { leftovers.contains($0.id) }
         return try report.requireComplete()
     }
 
@@ -156,11 +153,6 @@ extension PageStore {
 
     func requireOpen() throws {
         try queue.sync { try ensureOpenLocked() }
-    }
-
-    func isEmptyPage(_ index: Int) throws -> Bool {
-        let page = try readRawPage(index)
-        return page.count == pageSize && page.allSatisfy { $0 == 0 }
     }
 
     private func readRawPage(_ index: Int) throws -> Data {

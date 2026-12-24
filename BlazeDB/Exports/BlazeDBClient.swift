@@ -917,9 +917,16 @@ public final class BlazeDBClient: @unchecked Sendable {
             metaSize: Self.fileSize(transactionMetaBackupURL)
         )
         let data = try JSONEncoder().encode(state)
-        try data.write(to: transactionStateURL, options: .atomic)
-        // Power loss must not bring back an older phase, which would undo a commit.
-        try BlazeAuthoritativeFileOps.synchronize([transactionStateURL])
+        do {
+            // Power loss must not bring back an older phase, which would undo a commit.
+            try BlazeAuthoritativeFileOps.replace(transactionStateURL, with: data)
+        } catch {
+            // The caller gives up, so the backup must not be restored over what is written from now on.
+            if phase == Self.openPhase {
+                BlazeAuthoritativeFileOps.removeItemIfExists(at: transactionStateURL, context: "writeDurableTransactionState(failed)")
+            }
+            throw error
+        }
     }
 
     internal func createDurableTransactionBackups() throws {
@@ -949,6 +956,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         )
     }
 
+    internal static let openPhase = "open"
     private static let finishedPhase = "finished"
 
     /// Nil for a state file that cannot be decoded, which counts as interrupted.
@@ -2117,6 +2125,11 @@ public final class BlazeDBClient: @unchecked Sendable {
 
     internal func reloadFromDisk() throws {
         BlazeLogger.info("Reloading database from disk after rollback...")
+        let mvccEnabled = collection.mvccEnabled
+        defer {
+            collection.mvccEnabled = mvccEnabled
+            collection.resyncMVCCWithCatalog()
+        }
 
         // Reopen the PageStore from the restored file
         // The restored files are complete, so the catalog needs nothing from the WAL.
@@ -2236,7 +2249,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         // Create crash-safe backup and mark transaction as open. Nothing after this may throw: the
         // next open restores the backup, and with it drops every write made in between.
         try createDurableTransactionBackups()
-        try writeDurableTransactionState(phase: "open")
+        try writeDurableTransactionState(phase: Self.openPhase)
 
         transactionIndexMapSnapshot = snapshot.0
         transactionSecondaryIndexesSnapshot = snapshot.1
@@ -2380,6 +2393,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             // records again; leaving them free lets the next insert overwrite those records.
             collection.cachedDeletedPages = freePagesSnapshot.filter { !restoredPages.contains($0) }
                 + (nextPageIndexSnapshot..<txnNextPageIndex).filter { !restoredPages.contains($0) }
+            collection.resyncMVCCWithCatalog()
 
             // Clear caches so reads reflect rolled-back state
             collection.store.pageCache.clear()

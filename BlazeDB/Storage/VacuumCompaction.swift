@@ -201,7 +201,7 @@ extension BlazeDBClient {
             // The compacted file replaces this one, so a record that cannot be read now would be gone.
             // We are on collection.queue already, so this must not enter it again.
             let report = try collection.mvccReport() ?? collection._readAllNoSync()
-            let activeRecords = try report.requireNothingToLose()
+            let activeRecords = try report.requireComplete(exceptLeftovers: collection.isLeftoverOfDelete)
             let missing = collection.indexMap.count - activeRecords.count - report.unreadable.count
             guard missing <= 0 else {
                 throw BlazeDBError.corruptedData(
@@ -301,7 +301,7 @@ extension BlazeDBClient {
                     kdfSalt: originalSalt
                 )
                 reopened.mvccEnabled = collection.mvccEnabled
-                reopened.rebuildMVCCFromIndexMapIfNeeded()
+                reopened.resyncMVCCWithCatalog()
                 self.collection = reopened
             }
             

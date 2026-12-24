@@ -634,6 +634,9 @@ extension DynamicCollection {
             for id in ids {
                 guard let pageIndices = indexMap[id] else { continue }
                 pagesToDelete.append(contentsOf: pageIndices)
+                if mvccEnabled {
+                    pagesToDelete.append(contentsOf: Set(versionManager.pages(of: id)).subtracting(pageIndices))
+                }
                 idsToDelete.append(id)
                 
                 // Fetch record for index updates BEFORE deleting pages
@@ -697,6 +700,7 @@ extension DynamicCollection {
             // This ensures indexMap is never out of sync with actual disk state
             for id in idsToDelete {
                 indexMap.removeValue(forKey: id)
+                if mvccEnabled { _ = versionManager.removeRecord(id) }
             }
             
             // Save metadata once (instead of N times)

@@ -100,10 +100,9 @@ extension StorageLayout {
             chains[id] = try store.pageChain(rootPageID: main)
         }
         if chains.isEmpty {
-            for page in 0..<(try store.fileSize() / store.pageSize) {
-                if let data = try unlessDamaged(store.readPage(index: page)), !data.isEmpty {
-                    throw refuse("lists no records, but the data file has some")
-                }
+            // No record has shown that the key is right, so nothing may be left that it could not read.
+            for page in 0..<(try store.fileSize() / store.pageSize) where !(try store.isEmptyPage(page)) {
+                throw refuse("lists no records, but the data file is not empty")
             }
         }
         var layout = self
