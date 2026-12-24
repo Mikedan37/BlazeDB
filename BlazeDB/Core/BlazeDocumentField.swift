@@ -93,7 +93,10 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                 }
                 if let stringValue = try? keyed.decode(String.self, forKey: key) {
                     dict[key.stringValue] = .string(stringValue)
+                    continue
                 }
+                // Throws. Leaving the field out would lose it without a trace.
+                dict[key.stringValue] = try keyed.decode(BlazeDocumentField.self, forKey: key)
             }
             self = try Self.interpretingWireDictionary(dict, inDump: inDump)
             return
@@ -117,7 +120,8 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                 } else if (try? unkeyed.decodeNil()) == true {
                     nested = .null
                 } else {
-                    nested = .null
+                    // Throws. A failed decode does not move on, so going on would never end.
+                    nested = try unkeyed.decode(BlazeDocumentField.self)
                 }
                 values.append(nested)
             }
@@ -173,6 +177,17 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
             return .date(date)
         }
         return .string(text)
+    }
+
+    /// The value as a typed model stores it: UUIDs and dates as text.
+    var withUUIDsAndDatesAsText: BlazeDocumentField {
+        switch self {
+        case .uuid(let id): return .string(id.uuidString)
+        case .date(let date): return .string(date.ISO8601Format())
+        case .array(let values): return .array(values.map(\.withUUIDsAndDatesAsText))
+        case .dictionary(let values): return .dictionary(values.mapValues(\.withUUIDsAndDatesAsText))
+        default: return self
+        }
     }
 
     /// JSON does not tell a vector from an array of numbers. In a dump, numbers with more digits than
@@ -276,7 +291,9 @@ public extension BlazeDocumentField {
         if case let .double(timestamp) = self { return Date(timeIntervalSinceReferenceDate: timestamp) }
         if case let .int(timestamp) = self { return Date(timeIntervalSinceReferenceDate: Double(timestamp)) }
         if case let .string(isoString) = self {
+            // Typed models store dates to the second, without a fraction.
             return DynamicCollection.cachedISO8601Formatter.date(from: isoString)
+                ?? DynamicCollection.wholeSecondISO8601Formatter.date(from: isoString)
         }
         return nil
     }

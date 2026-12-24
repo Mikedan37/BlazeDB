@@ -525,8 +525,8 @@ extension BlazeDBClient {
     ///
     /// - Parameters:
     ///   - url: Destination URL
-    ///   - date: Only export records created or updated after this date. If a record has a `created_at`
-    ///     field of the app, that counts as its creation date.
+    ///   - date: Only export records created or updated after this date. If the app sets `createdAt` or
+    ///     `created_at` itself, that counts as the creation date, so a new record with an older date is left out.
     /// - Returns: Backup statistics
     ///
     /// ## Example
@@ -553,7 +553,7 @@ extension BlazeDBClient {
                     
                     // Export as JSON
                     let data = try JSONEncoder().encode(changedRecords)
-                    try data.write(to: url, options: .atomic)
+                    try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
                     
                     let duration = Date().timeIntervalSince(startTime)
                     

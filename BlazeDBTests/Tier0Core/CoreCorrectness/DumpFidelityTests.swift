@@ -94,6 +94,47 @@ final class DumpFidelityTests: XCTestCase {
         XCTAssertEqual(try target.fetchAll(DumpedOrder.self), [order])
     }
 
+    /// Queries compare stored values, so a restored row has to hold text where a new one does.
+    func testQueriesFindRestoredTypedRows() throws {
+        let source = try open("source"), day = 86_400.0, start = Date(timeIntervalSince1970: 1_800_000_000)
+        for n in 0..<4 { try source.insert(DumpedOrder(due: start + Double(n) * day)) }
+        try source.export(to: dump)
+        let target = try open("target")
+        try BlazeDBImporter.restore(from: dump, to: target)
+        for db in [source, target] {
+            try db.insert(DumpedOrder(due: start + 4 * day))
+            XCTAssertEqual(try db.query(DumpedOrder.self).where(\.upper, equals: DumpedOrder().upper).all().count, 5, db.name)
+            XCTAssertEqual(try db.query(DumpedOrder.self).where(\.due, greaterThan: start + day).all().count, 3, db.name)
+            let rows: [BlazeDataRecord] = try db.query().orderBy("due", descending: true).execute().records
+            let days: [Date?] = rows.map { $0.storage["due"]?.dateValue }
+            let expected: [Date?] = [4, 3, 2, 1, 0].map { start + $0 * day }
+            XCTAssertEqual(days, expected, db.name)
+            try db.close()
+        }
+    }
+
+    /// A number out of range cannot be decoded. Skipping it would hide it, and retrying it never ended.
+    func testValueThatCannotBeDecodedIsRefused() throws {
+        let documents = [
+            "[1e999]", "[1, [2, 1e999]]", "{\"a\": 1, \"b\": {\"c\": 1e999}}",
+            "[{\"_blazeType\": \"data\", \"_blazeValue\": \"hi there\"}]"
+        ]
+        for json in documents {
+            XCTAssertThrowsError(try JSONDecoder().decode(BlazeDocumentField.self, from: Data(json.utf8)), json)
+        }
+    }
+
+    func testExportWritesToTheTargetOfALink() throws {
+        let db = try open("source"), link = dir.appendingPathComponent("latest.blazedump")
+        defer { try? db.close() }
+        try Data("old".utf8).write(to: dump)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: dump)
+        try db.insert(BlazeDataRecord(["n": .int(1)]))
+        try db.export(to: link)
+        XCTAssertEqual(try DatabaseDump.decodeAndVerify(Data(contentsOf: dump)).records.count, 1)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), dump.path)
+    }
+
     /// Encoding these values again gives other bytes than 1e+16 and -0.
     func testDumpIsRecognizedByItsOwnBytes() throws {
         let record = try XCTUnwrap(restored([BlazeDataRecord(["n": .double(1e16), "zero": .double(-0.0)])]).first)
@@ -197,6 +238,10 @@ final class DumpFidelityTests: XCTestCase {
                 XCTFail("\(format) with a filter left out a damaged record")
             } catch BlazeDBError.corruptedData {}
         }
+        do {
+            _ = try await db.incrementalBackup(to: dir.appendingPathComponent("incremental.json"), since: .distantPast)
+            XCTFail("an incremental backup left out a damaged record")
+        } catch BlazeDBError.corruptedData {}
         try await db.close()
     }
 
@@ -211,11 +256,18 @@ final class DumpFidelityTests: XCTestCase {
             _ = try Self.insertAll(db, [BlazeDataRecord(["n": .int(3)])])
             let stats = try await db.incrementalBackup(to: dump, since: Date(timeIntervalSince1970: 1_700_000_000))
             XCTAssertEqual(stats.recordCount, 3, "mvcc=\(mvcc)")
+            // A typed model stores its own date as text.
+            try Self.insertTyped(db, DumpedNote(createdAt: Date()))
+            let withTyped = try await db.incrementalBackup(to: dump, since: Date(timeIntervalSince1970: 1_700_000_000))
+            XCTAssertEqual(withTyped.recordCount, 4, "typed, mvcc=\(mvcc)")
             try await db.close()
         }
     }
 
+    struct DumpedNote: BlazeStorable { var id = UUID(); var createdAt: Date }
+
     // Synchronous, because these have asynchronous variants too.
+    private static func insertTyped(_ db: BlazeDBClient, _ note: DumpedNote) throws { try db.insert(note) }
     private static func insertAll(_ db: BlazeDBClient, _ records: [BlazeDataRecord]) throws -> [UUID] { try db.insertMany(records) }
     private static func setNumber(_ db: BlazeDBClient, _ id: UUID, _ n: Int) throws { try db.updateFields(id: id, fields: ["n": .int(n)]) }
 
@@ -291,6 +343,8 @@ final class TypedGetTests: XCTestCase {
             for price in [5.0, 5.5, 6.0] { try db.put(GetPrice(price: price)) }
             let points: [BlazeGraphPoint<Double, Int>] = try db.graph().x("price").y(.count).toPointsTyped()
             XCTAssertEqual(points.map(\.x), [5.0, 5.5, 6.0])
+            let optional: [BlazeGraphPoint<Double?, Int>] = try db.graph().x("price").y(.count).toPointsTyped()
+            XCTAssertEqual(optional.map(\.x), [5.0, 5.5, 6.0])
         }
     }
 }

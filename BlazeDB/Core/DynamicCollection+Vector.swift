@@ -143,6 +143,8 @@ extension DynamicCollection {
                 }
             }
             return vector.isEmpty ? nil : vector
+        case .vector(let components):
+            return components.isEmpty ? nil : components.map { Float($0) }
         default:
             return nil
         }

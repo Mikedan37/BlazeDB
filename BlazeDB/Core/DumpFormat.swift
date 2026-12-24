@@ -167,7 +167,7 @@ public struct DatabaseDump: Codable {
 
         // The hashes were taken from the bytes in the file. Encoding the values again can give other bytes,
         // for example 1e+16 and 10000000000000000, so that check alone would refuse intact dumps.
-        if dump.manifest.matches(encodedDump: data, recordCount: dump.records.count) { return dump }
+        if dump.manifest.matches(encodedDump: data, recordCount: dump.records.count) { return dump.withTypedRowsAsStored }
         
         do {
             // Verify integrity.
@@ -179,12 +179,24 @@ public struct DatabaseDump: Codable {
                 guard dump.manifest.recordCount == dump.records.count else {
                     throw error
                 }
-                return dump
+                return dump.withTypedRowsAsStored
             }
             throw error
         }
         
-        return dump
+        return dump.withTypedRowsAsStored
+    }
+
+    /// Typed models store UUIDs and dates as text, which decoding cannot tell. With another type, queries for
+    /// text would miss restored rows, and sorting would separate them from new ones. BlazeDB itself sets the
+    /// three other fields, not as text.
+    private var withTypedRowsAsStored: DatabaseDump {
+        DatabaseDump(header: header, records: records.map { record in
+            guard record.storage[BlazeRecordKind.storageKey] != nil else { return record }
+            return BlazeDataRecord(Dictionary(uniqueKeysWithValues: record.storage.map { name, value in
+                (name, ["id", "createdAt", "updatedAt"].contains(name) ? value : value.withUUIDsAndDatesAsText)
+            }))
+        }, manifest: manifest)
     }
     
     private struct VersionOnly: Decodable {

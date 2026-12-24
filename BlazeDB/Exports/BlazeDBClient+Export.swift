@@ -49,8 +49,8 @@ extension BlazeDBClient {
         
         // Encode dump (manifest computed during encoding)
         let data = try DatabaseDump.encode(header: header, records: sortedRecords)
-        // A failed write must not destroy an earlier dump.
-        try data.write(to: url, options: .atomic)
+        // A failed write must not destroy an earlier dump. Atomic writing would replace a link, not its target.
+        try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
     }
     
     /// Every record that `fetchAll()` returns. Throws when one cannot be read: an export that silently lacks a

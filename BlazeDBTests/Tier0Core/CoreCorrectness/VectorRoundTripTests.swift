@@ -64,4 +64,21 @@ final class VectorRoundTripTests: XCTestCase {
         assertClose(try again.fetch(id: id)?.storage["embedding"])
         try again.close()
     }
+
+    #if !BLAZEDB_LINUX_CORE
+    /// An embedding can be a vector or an array of numbers. Restoring a dump can turn one into the other.
+    func testVectorIndexHoldsVectorsAndArrays() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vector-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try BlazeDBClient(name: "v", fileURL: dir.appendingPathComponent("v.blazedb"), password: "VectorRoundTrip-2026!")
+        defer { try? db.close() }
+        try db.insert(BlazeDataRecord(["embedding": .vector([1, 0])]))
+        try db.insert(BlazeDataRecord(["embedding": .array([.double(0.5), .int(1)])]))
+        try db.enableVectorIndex(fieldName: "embedding")
+        XCTAssertEqual(db.getVectorIndexStats()?.totalVectors, 2)
+        try db.insert(BlazeDataRecord(["embedding": .vector([0, 1])]))
+        XCTAssertEqual(db.getVectorIndexStats()?.totalVectors, 3)
+    }
+    #endif
 }
