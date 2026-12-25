@@ -2,7 +2,7 @@
 
 Verified against `Package.swift`, `.github/workflows/ci.yml`, and [COMPATIBILITY.md](../COMPATIBILITY.md) on branch `main`. This page is the **public contract summary** for evaluators. Detail lives in linked docs; internal status folders may be historical.
 
-**Current release tag:** `v2.8.2` ([RELEASE.md](../../RELEASE.md)). **Swift Package Index:** not listed as of 2026-10-16 (404 at `swiftpackageindex.com/Mikedan37/BlazeDB`); submission is a maintainer action ([launch kit](../Distribution/LAUNCH_KIT.md)).
+**Current release tag:** `v2.8.2` ([RELEASE.md](../../RELEASE.md)). **Swift Package Index:** [listed since 2026-12-25](https://swiftpackageindex.com/Mikedan37/BlazeDB). What its [build results](https://swiftpackageindex.com/Mikedan37/BlazeDB/builds) mean: [Compatibility](../COMPATIBILITY.md#swift-package-index).
 
 ## Platform matrix
 
@@ -11,8 +11,9 @@ Verified against `Package.swift`, `.github/workflows/ci.yml`, and [COMPATIBILITY
 | macOS 12+ (2.8.2: macOS 15+) | Yes | Yes, on macOS 15 (Tier0, Tier1, CLI) | Primary contributor path. macOS 12 to 14 are compile-tested |
 | Linux (incl. aarch64) | Yes | Yes (Tier0 on PR; Tier1 on nightly) | `BLAZEDB_LINUX_CORE` disables some advanced surfaces |
 | iOS, watchOS, tvOS | Yes | Compile + KMM iOS simulator smoke | Not full host Tier0 on device in PR gate |
-| visionOS | Yes | No, the build step is skipped | The SwiftUI property wrappers are not available there yet |
+| visionOS | Yes | Compile only | The SwiftUI property wrappers are not available there yet |
 | Android | Bridge products only | Cross-compile + KMM emulator smoke | **Experimental** — no published Maven/CocoaPods SDK ([android-status.md](../android-status.md)) |
+| WebAssembly | No | No | Not supported. The engine is built on Dispatch and file locks and has not been ported |
 
 Compilation on a platform does **not** imply the same runtime test depth as macOS/Linux unless CI lists a runtime job ([CI_AND_TEST_TIERS.md](../Testing/CI_AND_TEST_TIERS.md)).
 
