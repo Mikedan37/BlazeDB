@@ -29,10 +29,10 @@ import XCTest
 /// ```
 ///
 /// These tests:
-/// - Insert 10,000-100,000 records
+/// - Insert 10,000-100,000 records at full size (see `TestSize`), fewer by default
 /// - Measure performance over time
 /// - Detect regressions automatically
-/// - Store baselines in `/tmp/blazedb_baselines.json`
+/// - Store baselines in the temporary folder, one file for each size
 ///
 final class BaselinePerformanceTests: XCTestCase {
     
@@ -41,7 +41,7 @@ final class BaselinePerformanceTests: XCTestCase {
     
     // Baseline storage
     static let baselineFile = FileManager.default.temporaryDirectory
-        .appendingPathComponent("blazedb_baselines.json")
+        .appendingPathComponent(TestSize.isFull ? "blazedb_baselines_full.json" : "blazedb_baselines.json")
     
     /// Perf baselines are noisy across machines/CI loads.
     /// Opt into hard regression failures with BLAZEDB_ENFORCE_PERF_BASELINE=1.
@@ -49,19 +49,18 @@ final class BaselinePerformanceTests: XCTestCase {
         ProcessInfo.processInfo.environment["BLAZEDB_ENFORCE_PERF_BASELINE"] == "1"
     }
 
-    /// Smaller fixtures on GitHub-hosted runners so baselines finish without excessive wall time.
-    /// Linux CI is substantially slower than macOS for these workloads — use tighter caps there.
-    private var isGitHubActions: Bool { ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" }
+    /// Full fixtures only on request (see `TestSize`). GitHub's Linux machines are much slower than macOS for these
+    /// workloads, so the small size is smaller there.
     #if os(Linux)
-    private var baselineN10k: Int { isGitHubActions ? 1_500 : 10_000 }
-    private var baselineN100k: Int { isGitHubActions ? 8_000 : 100_000 }
-    private var baselineN5k: Int { isGitHubActions ? 1_000 : 5_000 }
-    private var baselineConcurrentThreads: Int { isGitHubActions ? 25 : 100 }
+    private var baselineN10k: Int { TestSize.isFull ? 10_000 : 1_500 }
+    private var baselineN100k: Int { TestSize.isFull ? 100_000 : 8_000 }
+    private var baselineN5k: Int { TestSize.isFull ? 5_000 : 1_000 }
+    private var baselineConcurrentThreads: Int { TestSize.isFull ? 100 : 25 }
     #else
-    private var baselineN10k: Int { isGitHubActions ? 4_000 : 10_000 }
-    private var baselineN100k: Int { isGitHubActions ? 25_000 : 100_000 }
-    private var baselineN5k: Int { isGitHubActions ? 2_500 : 5_000 }
-    private var baselineConcurrentThreads: Int { isGitHubActions ? 50 : 100 }
+    private var baselineN10k: Int { TestSize.isFull ? 10_000 : 4_000 }
+    private var baselineN100k: Int { TestSize.isFull ? 100_000 : 25_000 }
+    private var baselineN5k: Int { TestSize.isFull ? 5_000 : 2_500 }
+    private var baselineConcurrentThreads: Int { TestSize.isFull ? 100 : 50 }
     #endif
     
     override func setUp() {

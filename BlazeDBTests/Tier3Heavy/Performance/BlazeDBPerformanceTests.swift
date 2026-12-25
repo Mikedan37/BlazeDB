@@ -19,14 +19,11 @@ final class BlazeDBPerformanceTests: XCTestCase {
     var db: BlazeDBClient!
 
     #if !os(Linux)
-    /// XCTest `measure` on GitHub runners: one iteration, omit memory metric when it amplifies peak RSS / OOM risk.
-    private enum CIMeasure {
-        static var isGitHubActions: Bool {
-            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
-        }
+    /// XCTest `measure`: one iteration, and no memory metric where it amplifies the peak, unless full size is asked for (see `TestSize`).
+    private enum SizedMeasure {
         static func options(iterations: Int) -> XCTMeasureOptions {
             let o = XCTMeasureOptions()
-            o.iterationCount = isGitHubActions ? 1 : iterations
+            o.iterationCount = TestSize.isFull ? iterations : 1
             return o
         }
     }
@@ -68,10 +65,10 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        let mem: [XCTMetric] = CIMeasure.isGitHubActions ? [] : [XCTMemoryMetric()]
+        let mem: [XCTMetric] = !TestSize.isFull ? [] : [XCTMemoryMetric()]
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric()] + mem,
-            options: CIMeasure.options(iterations: 5),
+            options: SizedMeasure.options(iterations: 5),
             block: runWorkload
         )
         #endif
@@ -98,10 +95,10 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        let mem: [XCTMetric] = CIMeasure.isGitHubActions ? [] : [XCTMemoryMetric()]
+        let mem: [XCTMetric] = !TestSize.isFull ? [] : [XCTMemoryMetric()]
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric()] + mem + [XCTStorageMetric()],
-            options: CIMeasure.options(iterations: 3),
+            options: SizedMeasure.options(iterations: 3),
             block: runWorkload
         )
         #endif
@@ -125,7 +122,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        measure(metrics: [XCTClockMetric()], options: CIMeasure.options(iterations: 3), block: runWorkload)
+        measure(metrics: [XCTClockMetric()], options: SizedMeasure.options(iterations: 3), block: runWorkload)
         #endif
         
         print("✅ Individual insert performance measured")
@@ -155,7 +152,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #else
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric()],
-            options: CIMeasure.options(iterations: 10),
+            options: SizedMeasure.options(iterations: 10),
             block: runWorkload
         )
         #endif
@@ -180,10 +177,10 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        let metrics: [XCTMetric] = CIMeasure.isGitHubActions
+        let metrics: [XCTMetric] = !TestSize.isFull
             ? [XCTClockMetric()]
             : [XCTClockMetric(), XCTMemoryMetric()]
-        measure(metrics: metrics, options: CIMeasure.options(iterations: 5), block: runWorkload)
+        measure(metrics: metrics, options: SizedMeasure.options(iterations: 5), block: runWorkload)
         #endif
     }
     
@@ -203,10 +200,10 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        let metrics: [XCTMetric] = CIMeasure.isGitHubActions
+        let metrics: [XCTMetric] = !TestSize.isFull
             ? [XCTClockMetric()]
             : [XCTClockMetric(), XCTMemoryMetric()]
-        measure(metrics: metrics, options: CIMeasure.options(iterations: 10), block: runWorkload)
+        measure(metrics: metrics, options: SizedMeasure.options(iterations: 10), block: runWorkload)
         #endif
     }
     
@@ -237,7 +234,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #else
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric(), XCTStorageMetric()],
-            options: CIMeasure.options(iterations: 5),
+            options: SizedMeasure.options(iterations: 5),
             block: runWorkload
         )
         #endif
@@ -269,7 +266,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #else
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric()],
-            options: CIMeasure.options(iterations: 5),
+            options: SizedMeasure.options(iterations: 5),
             block: runWorkload
         )
         #endif
@@ -305,7 +302,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        measure(metrics: [XCTClockMetric()], options: CIMeasure.options(iterations: 10), block: runWorkload)
+        measure(metrics: [XCTClockMetric()], options: SizedMeasure.options(iterations: 10), block: runWorkload)
         #endif
     }
     
@@ -330,7 +327,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #else
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric()],
-            options: CIMeasure.options(iterations: 5),
+            options: SizedMeasure.options(iterations: 5),
             block: runWorkload
         )
         #endif
@@ -358,7 +355,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #else
         measure(
             metrics: [XCTClockMetric(), XCTCPUMetric()],
-            options: CIMeasure.options(iterations: 5),
+            options: SizedMeasure.options(iterations: 5),
             block: runWorkload
         )
         #endif
@@ -387,8 +384,8 @@ final class BlazeDBPerformanceTests: XCTestCase {
         runWorkload()
         #else
         // On CI, memory-only measurement is replaced with wall clock so we still exercise the path without XCTMemoryMetric spikes.
-        let metrics: [XCTMetric] = CIMeasure.isGitHubActions ? [XCTClockMetric()] : [XCTMemoryMetric()]
-        measure(metrics: metrics, options: CIMeasure.options(iterations: 3), block: runWorkload)
+        let metrics: [XCTMetric] = !TestSize.isFull ? [XCTClockMetric()] : [XCTMemoryMetric()]
+        measure(metrics: metrics, options: SizedMeasure.options(iterations: 3), block: runWorkload)
         #endif
     }
     
@@ -410,7 +407,7 @@ final class BlazeDBPerformanceTests: XCTestCase {
         #if os(Linux)
         runWorkload()
         #else
-        measure(metrics: [XCTStorageMetric()], options: CIMeasure.options(iterations: 3), block: runWorkload)
+        measure(metrics: [XCTStorageMetric()], options: SizedMeasure.options(iterations: 3), block: runWorkload)
         #endif
     }
 }
