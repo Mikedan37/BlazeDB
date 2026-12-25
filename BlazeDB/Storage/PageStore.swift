@@ -1274,12 +1274,14 @@ public final class PageStore: @unchecked Sendable {
         // The WAL holds these pages, so their indexes are taken even if a write below fails.
         for entry in committedUnifiedWrites {
             logicalPageCount = max(logicalPageCount, entry.index + 1)
+            pageCache.remove(entry.index)
+            // For reads until the main file is synced. All of them first, so a write that fails below cannot leave
+            // a transaction half visible.
+            uncheckpointedPageImages[entry.index] = entry.buffer
         }
         for entry in committedUnifiedWrites {
-            try _writeEncryptedBuffer(index: entry.index, buffer: entry.buffer)
+            try atomicWrite(offset: off_t(entry.index * pageSize), data: entry.buffer)
         }
-        // Kept until the main file is synced.
-        for entry in committedUnifiedWrites { uncheckpointedPageImages[entry.index] = entry.buffer }
         committedUnifiedWrites.removeAll(keepingCapacity: false)
     }
 

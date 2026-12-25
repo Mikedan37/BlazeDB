@@ -440,6 +440,22 @@ final class FailedSyncTests: XCTestCase {
         XCTAssertEqual(try pageAfterReopen(.unified), old)
     }
 
+    /// The transaction is committed in the log. Writing its pages to the data file stops after the first one.
+    func testACommittedTransactionIsNeverHalfVisible() throws {
+        let store = try storeWithSyncedPage(.unified)
+        defer { store.close() }
+        try store.writePage(index: 1, plaintext: old)
+        let transaction = BlazeTransaction(store: store)
+        try transaction.write(pageID: 0, data: new)
+        try transaction.write(pageID: 1, data: new)
+        var writes = 0
+        PageStore.mainFileWriteForTests = { writes += 1; if writes > 1 { throw Injected() } }
+        try? transaction.commit()
+        PageStore.mainFileWriteForTests = nil
+        XCTAssertGreaterThan(writes, 1, "the second page was not written")
+        XCTAssertEqual(try [store.readPage(index: 0), store.readPage(index: 1)], [new, new])
+    }
+
     /// A disk that never recovers must be reported, and must not fill the memory.
     func testWritesAreRefusedWhenTheLogCannotBeEmptiedForTooLong() throws {
         let limit = PageStore.maxWALSizeAfterFailedCheckpoint
