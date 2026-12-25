@@ -32,6 +32,8 @@ public final class DurabilityManager: @unchecked Sendable {
     public var checkpointEntryThreshold: Int = 10_000
     public var checkpointSizeThreshold: Int64 = 64 * 1024 * 1024
     private var entriesSinceCheckpoint: Int = 0
+    /// End of the last entry that a sync covered. A sync that fails cuts the WAL off here.
+    private var durableOffset: off_t = 0
 
     // MARK: - Init
 
@@ -46,7 +48,9 @@ public final class DurabilityManager: @unchecked Sendable {
             _ = SecureFileAttributes.createOwnerOnlyFile(at: walURL)
         }
 
-        self.fileHandle = try FileHandle(forUpdating: walURL)
+        let fileHandle = try FileHandle(forUpdating: walURL)
+        self.fileHandle = fileHandle
+        durableOffset = lseek(fileHandle.fileDescriptor, 0, SEEK_END)
 
         // Recover lastCheckpointLSN from .wal-meta sibling file
         let metaURL = Self.metaURL(for: walURL)
@@ -86,12 +90,16 @@ public final class DurabilityManager: @unchecked Sendable {
     }
 
     /// Append a `.commit` entry. FSYNC HERE — this is the durability guarantee.
+    ///
+    /// If the sync fails, every entry since the last good sync is cut off the WAL. To try again, append the
+    /// writes of the transaction again too.
     @discardableResult
     public func appendCommit(transactionID: UUID) throws -> UInt64 {
         try appendEntry(operation: .commit, transactionID: transactionID, pageIndex: 0, payload: Data())
     }
 
-    /// Append an `.abort` entry. FSYNC HERE.
+    /// Append an `.abort` entry. No fsync: recovery leaves out a transaction without a `.commit` entry anyway.
+    /// A failed fsync here would cut off entries of other transactions that still wait for their commit.
     @discardableResult
     public func appendAbort(transactionID: UUID) throws -> UInt64 {
         try appendEntry(operation: .abort, transactionID: transactionID, pageIndex: 0, payload: Data())
@@ -101,7 +109,7 @@ public final class DurabilityManager: @unchecked Sendable {
 
     /// Central append path. Locks, increments LSN, serializes, writes, and optionally fsyncs.
     ///
-    /// Fsync is performed ONLY for `.commit`, `.abort`, and `.checkpoint` operations.
+    /// Fsync is performed ONLY for `.commit` and `.checkpoint` operations.
     /// Begin/write/delete go to kernel buffers without fsync. If a crash happens
     /// mid-transaction, the incomplete transaction has no .commit record and recovery
     /// discards it. This is the batch commit optimization.
@@ -150,15 +158,17 @@ public final class DurabilityManager: @unchecked Sendable {
             throw WALError.recoveryFailed("pwrite failed while appending WAL entry")
         }
 
-        // Fsync only on commit, abort, or checkpoint
-        if operation == .commit || operation == .abort || operation == .checkpoint {
+        // Fsync only on commit or checkpoint
+        if operation == .commit || operation == .checkpoint {
             do {
                 try Self.synchronize(fh)
             } catch {
-                // The caller will report a failure, so recovery must not find the record either.
-                takeBackEntry(at: appendOffset, in: fh)
+                // The caller will report a failure, so recovery must not find the record either. The system may
+                // have dropped the entries before it too, and a second sync would report success without them.
+                takeBackEntry(at: durableOffset, in: fh)
                 throw error
             }
+            durableOffset = appendOffset + off_t(data.count)
         }
 
         entriesSinceCheckpoint += 1
@@ -166,7 +176,7 @@ public final class DurabilityManager: @unchecked Sendable {
         return newLSN
     }
 
-    /// Cuts a failed entry off the end of the WAL. Caller must hold `lock`.
+    /// Cuts the WAL off at `offset`. Caller must hold `lock`.
     private func takeBackEntry(at offset: off_t, in fh: FileHandle) {
         // If it cannot be taken back, stop using this WAL: the outcome is open until the next recovery.
         if ftruncate(fh.fileDescriptor, offset) != 0 {
@@ -263,6 +273,7 @@ public final class DurabilityManager: @unchecked Sendable {
         guard ftruncate(fh.fileDescriptor, 0) == 0 else {
             throw WALError.recoveryFailed("could not truncate the WAL: \(String(cString: strerror(errno)))")
         }
+        durableOffset = 0
         try Self.synchronize(fh)
 
         _lastCheckpointLSN = checkpointLSN
@@ -318,6 +329,7 @@ public final class DurabilityManager: @unchecked Sendable {
         guard let fileHandle else { return }
         do {
             try Self.synchronize(fileHandle)
+            durableOffset = lseek(fileHandle.fileDescriptor, 0, SEEK_END)
         } catch {
             BlazeLogger.error("DurabilityManager.sync failed, the WAL may not be durable: \(error)")
         }

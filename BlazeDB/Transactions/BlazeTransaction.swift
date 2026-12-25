@@ -182,7 +182,7 @@ public final class BlazeTransaction {
         try store._writeCommittedUnifiedPagesLocked(adding: pages)
 
         // Phase 4: fsync main file
-        try store.fileHandle.compatSynchronize()
+        try store._syncMainFileAfterCommitLocked()
         context.finishUnifiedCommit()
     }
 
@@ -213,7 +213,7 @@ public final class BlazeTransaction {
         case .open:
             if unified {
                 context.rollbackUnified()
-                // WAL abort — fsyncs the abort record
+                // Recovery leaves out what has no commit record, so this needs no fsync.
                 if let dm = store.durabilityManager {
                     do {
                         try dm.appendAbort(transactionID: txID)

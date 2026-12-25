@@ -63,6 +63,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private var nextTransactionID: UInt32 = 1
     /// End of the last commit that was synced. A failed or abandoned group is cut off here.
     private var durableOffset: off_t = 0
+    /// A group whose sync failed could not be cut off. Nothing may be added, confirmed or read behind it.
+    private var hasFailedTail = false
     /// End of the last complete commit that `replayCommits` found.
     private var committedEnd: off_t = 0
 
@@ -111,6 +113,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Append a page write to the WAL without fsync. Call `sync()` before treating the write as durable.
     func appendDeferred(pageIndex: Int, data: Data) throws {
+        try removeFailedTail()
         try WriteProfileCollector.measure("wal.append") {
             let raw = try appendEntry(pageIndex: pageIndex, data: data)
             openGroupRaw.append(raw)
@@ -126,12 +129,30 @@ internal final class WriteAheadLog: @unchecked Sendable {
     func abortPendingGroup() {
         openGroupRaw.removeAll()
         guard fd >= 0, currentOffset > durableOffset else { return }
-        guard ftruncate(fd, durableOffset) == 0 else {
+        #if DEBUG
+        let cut = Self.cutFailsForTests ? -1 : ftruncate(fd, durableOffset)
+        #else
+        let cut = ftruncate(fd, durableOffset)
+        #endif
+        guard cut == 0 else {
             BlazeLogger.error("Could not cut an abandoned group off the WAL: \(String(cString: strerror(errno)))")
+            hasFailedTail = true
             return
         }
+        hasFailedTail = false
         currentOffset = durableOffset
         needsFsync = true
+    }
+
+    /// Tries again to cut off a group that `abortPendingGroup` had to leave.
+    private func removeFailedTail() throws {
+        guard hasFailedTail else { return }
+        abortPendingGroup()
+        if hasFailedTail {
+            throw NSError(domain: "WriteAheadLog", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "A write failed, and what it left in the WAL could not be removed"
+            ])
+        }
     }
 
     /// Append a commit record for the current page group. Does not fsync.
@@ -175,8 +196,15 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Fsync pending WAL appends from `appendDeferred`.
     func sync() throws {
+        try removeFailedTail()
         guard fd >= 0, needsFsync else { return }
         try WriteProfileCollector.measure("wal.fsync") {
+            #if DEBUG
+            if Self.syncsToFailForTests > 0 {
+                Self.syncsToFailForTests -= 1
+                throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
+            }
+            #endif
             if fsync(fd) != 0 {
                 let err = errno
                 IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: -1, errnoValue: err)
@@ -190,6 +218,13 @@ internal final class WriteAheadLog: @unchecked Sendable {
             if openGroupRaw.isEmpty { durableOffset = currentOffset }
         }
     }
+
+    #if DEBUG
+    /// Test-only: how many of the next calls of `sync()` fail.
+    nonisolated(unsafe) static var syncsToFailForTests = 0
+    /// Test-only: an abandoned group cannot be cut off.
+    nonisolated(unsafe) static var cutFailsForTests = false
+    #endif
 
     /// Append a page write to the WAL. Fsyncs before returning.
     ///
@@ -311,6 +346,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// The same records, one element per commit, in commit order.
     func replayCommits() throws -> [Commit] {
+        try removeFailedTail()
         committedEnd = 0
         guard fd >= 0 else { return [] }
 
@@ -547,6 +583,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: 0, context: ["phase": "clear"])
         currentOffset = 0
         durableOffset = 0
+        hasFailedTail = false
         needsFsync = false
         openGroupRaw.removeAll()
     }

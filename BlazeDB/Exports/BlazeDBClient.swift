@@ -2390,7 +2390,10 @@ public final class BlazeDBClient: @unchecked Sendable {
                 do {
                     try collection.store.deletePage(index: pageIndex)
                 } catch {
-                    BlazeLogger.warn("rollbackTransaction: could not delete staged page \(pageIndex): \(error.localizedDescription)")
+                    // The WAL still holds this page as committed, and a crash would bring its record back. If it
+                    // cannot be deleted now either, the rollback fails, and the next open restores the backup.
+                    BlazeLogger.warn("rollbackTransaction: trying again to delete staged page \(pageIndex): \(error.localizedDescription)")
+                    try collection.store.deletePage(index: pageIndex)
                 }
             }
 

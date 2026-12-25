@@ -383,7 +383,7 @@ extension PageStore {
         
         // Final fsync (skip for batch/deferred operations — caller calls synchronize())
         if !skipSync {
-            try fileHandle.compatSynchronize()
+            try _syncMainFileAfterCommitLocked()
         }
 
         BlazeLogger.debug("✅ Wrote large record across \(pageIndices.count) pages")
