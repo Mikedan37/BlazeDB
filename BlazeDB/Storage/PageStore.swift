@@ -116,8 +116,9 @@ public final class PageStore: @unchecked Sendable {
     /// Pages whose commit is in the unified WAL, but that are not in the main file yet.
     /// The WAL must not be emptied while a page is listed here.
     private var committedUnifiedWrites: [(index: Int, buffer: Data)] = []
-    /// Legacy WAL images not yet copied into the main file. Commit is durable
+    /// Legacy WAL images that are not known to be safe in the main file. Commit is durable
     /// once the WAL is synced; checkpoint/close/recovery apply these bytes.
+    /// Always the newest image of a page. Reads use it before the main file, which can hold an older one.
     private var uncheckpointedPageImages: [Int: Data] = [:]
     /// Plaintext for those pages so reads succeed before the main file is updated.
     internal var uncheckpointedPlaintext: [Int: Data] = [:]
@@ -137,6 +138,7 @@ public final class PageStore: @unchecked Sendable {
     /// Main-file bytes were written and still need an fsync (overflow / non-WAL).
     internal var mainFileNeedsSync = false
     /// The last sync of the main file failed. See `_syncMainFileLocked()`.
+    /// With a legacy WAL, only a checkpoint syncs the main file again after that.
     private var mainFileSyncFailed = false
     /// A failed sync of the legacy WAL cut the staged pages off it, so the next commit has to append them again.
     private var stagedPagesLeftWAL = false
@@ -451,9 +453,13 @@ public final class PageStore: @unchecked Sendable {
     }
 
     /// Copy committed legacy WAL pages into the main file. Does not fsync or truncate.
+    ///
+    /// Only the newest version of each page: if this stops half way, a read must not find a version that was
+    /// replaced or rolled back long ago. Leaves out what `_applyUncheckpointedPagesLocked()` writes next.
     private func _applyCommittedLegacyWALLocked() throws -> Int {
         guard let wal = wal else { return 0 }
         let entries = try wal.replay()
+        var newest: [Int: Data] = [:]
         for entry in entries {
             if pagesEmptiedInWALOnly.contains(entry.pageIndex), entry.data.allSatisfy({ $0 == 0 }) { continue }
             guard entry.data.count == pageSize else {
@@ -464,9 +470,12 @@ public final class PageStore: @unchecked Sendable {
                     expected: pageSize
                 )
             }
-            let offset = off_t(entry.pageIndex * pageSize)
-            try atomicWrite(offset: offset, data: entry.data)
-            logicalPageCount = max(logicalPageCount, entry.pageIndex + 1)
+            newest[entry.pageIndex] = entry.data
+        }
+        for index in newest.keys.sorted() where uncheckpointedPageImages[index] == nil {
+            guard let image = newest[index] else { continue }
+            try atomicWrite(offset: off_t(index * pageSize), data: image)
+            logicalPageCount = max(logicalPageCount, index + 1)
         }
         if !entries.isEmpty {
             mainFileNeedsSync = true
@@ -506,15 +515,42 @@ public final class PageStore: @unchecked Sendable {
             stagedPagesLeftWAL = !stagedPageImages.isEmpty
             throw error
         }
+        // The commit covers every page that was appended before it.
+        publishStagedWALPagesLocked()
+    }
+
+    /// Brings pages into the main file whose commit is in the legacy WAL.
+    ///
+    /// They are durable already, so nothing that fails here makes the write fail: the caller would take it for
+    /// undone and use its pages again. Their images stay in memory, for reads and for the next checkpoint, until
+    /// the main file has them for certain.
+    private func _writeCommittedPagesLocked(_ pages: [(index: Int, buffer: Data)]) {
+        for page in pages {
+            pageCache.remove(page.index)
+            uncheckpointedPlaintext.removeValue(forKey: page.index)
+            uncheckpointedPageImages[page.index] = page.buffer
+            logicalPageCount = max(logicalPageCount, page.index + 1)
+        }
+        guard !mainFileSyncFailed else { return }
+        do {
+            for page in pages { try atomicWrite(offset: off_t(page.index * pageSize), data: page.buffer) }
+            try _syncMainFileLocked()
+            for page in pages { uncheckpointedPageImages.removeValue(forKey: page.index) }
+        } catch {
+            BlazeLogger.warn("📜 The main file could not be written. The WAL holds what was committed: \(error.localizedDescription)")
+        }
     }
 
     /// Syncs the main file. The WAL may be emptied only after this returned.
     ///
     /// When a sync fails, the system may drop the pages it could not write, and report success the next time.
-    /// So the WAL writes its pages again, at once for the next read, and once more before the next sync. It still
-    /// has them: it is only emptied after a sync that worked.
+    /// So they have to be written again before another sync counts. The WAL still has them: it is only emptied
+    /// after a sync that worked.
+    /// - Legacy: a checkpoint writes every page of the WAL before it calls this, and nothing else calls it after
+    ///   a failure. Reads use `uncheckpointedPageImages`, which holds what was written since the last good sync.
+    /// - Unified: the WAL writes its pages again here, at once for the next read, and before the next sync.
     private func _syncMainFileLocked() throws {
-        if mainFileSyncFailed { try _rewriteMainFileFromWALLocked() }
+        if mainFileSyncFailed, wal == nil { try _rewriteMainFileFromWALLocked() }
         do {
             #if DEBUG
             try Self.mainFileSyncForTests?(fileURL)
@@ -529,7 +565,7 @@ public final class PageStore: @unchecked Sendable {
             try fileHandle.compatSynchronize()
         } catch {
             mainFileSyncFailed = true
-            if hasWAL {
+            if durabilityManager != nil {
                 do {
                     try _rewriteMainFileFromWALLocked()
                 } catch {
@@ -547,6 +583,8 @@ public final class PageStore: @unchecked Sendable {
     /// With a WAL the commit is durable already, so a sync that fails here does not make it fail: the caller would
     /// take the write for undone and use its pages again. The WAL is kept until a later sync works.
     internal func _syncMainFileAfterCommitLocked() throws {
+        // The next checkpoint writes the pages again and syncs them.
+        if wal != nil, mainFileSyncFailed { return }
         do {
             try _syncMainFileLocked()
         } catch {
@@ -561,13 +599,12 @@ public final class PageStore: @unchecked Sendable {
     #if DEBUG
     /// Test-only: runs in place of every sync of a main file. It can change the file, as a failed sync does, and throw.
     nonisolated(unsafe) static var mainFileSyncForTests: ((URL) throws -> Void)?
+    /// Test-only: runs before every page written to a main file, and fails that write when it throws.
+    nonisolated(unsafe) static var mainFileWriteForTests: (() throws -> Void)?
     #endif
 
     private func _rewriteMainFileFromWALLocked() throws {
-        if wal != nil {
-            _ = try _applyCommittedLegacyWALLocked()
-            try _applyUncheckpointedPagesLocked()
-        } else if durabilityManager != nil {
+        if durabilityManager != nil {
             try _applyCommittedUnifiedWALLocked(onlyNewest: true)
         } else {
             throw NSError(domain: "PageStore", code: 4005, userInfo: [
@@ -893,6 +930,18 @@ public final class PageStore: @unchecked Sendable {
         #endif
     }
     
+    // MARK: - Stored pages
+
+    /// The bytes of a page as committed: from memory while the main file may not have them yet.
+    /// Nil when the page does not exist, short when the file ends within it. Call it on `queue`.
+    internal func _storedPage(_ index: Int) throws -> Data? {
+        if let image = uncheckpointedPageImages[index] { return image }
+        let offset = off_t(index) * off_t(pageSize)
+        guard offset < off_t(try fileSize()) else { return nil }
+        // pread: atomic seek and read, safe for concurrent readers
+        return try atomicRead(offset: offset, count: pageSize)
+    }
+
     // MARK: - Atomic I/O (pread/pwrite)
     // These combine seek+read/write into a single atomic syscall.
     // No shared file offset — safe for concurrent readers without any lock.
@@ -933,6 +982,9 @@ public final class PageStore: @unchecked Sendable {
     /// Write `data` at `offset` using pwrite(). Caller must hold barrier.
     internal func atomicWrite(offset: off_t, data: Data) throws {
         try ensureOpenLocked()
+        #if DEBUG
+        try Self.mainFileWriteForTests?()
+        #endif
         try data.withUnsafeBytes { rawBuffer in
             guard let baseAddress = rawBuffer.baseAddress else { return }
             let bytesWritten = pwrite(fd, baseAddress, data.count, offset)
@@ -1010,12 +1062,9 @@ public final class PageStore: @unchecked Sendable {
                     throw error
                 }
                 try _commitWALGroupLocked(wal)
-                for index in indexes {
-                    pageCache.remove(index)
-                    uncheckpointedPlaintext.removeValue(forKey: index)
-                    uncheckpointedPageImages[index] = zeroed
-                    logicalPageCount = max(logicalPageCount, index + 1)
-                }
+                _writeCommittedPagesLocked(indexes.map { (index: $0, buffer: zeroed) })
+                BlazeLogger.trace("Pages \(indexes) deleted (zeroed)")
+                return
             } else if let dm = durabilityManager {
                 // Commits before the main file changes, or a crash would replay an older write of these pages.
                 try _writeUnifiedPagesDurablyLocked(indexes.map { (index: $0, buffer: zeroed) }, dm: dm)
@@ -1174,8 +1223,9 @@ public final class PageStore: @unchecked Sendable {
             try _restoreStagedWALPagesLocked()
             try wal.appendDeferred(pageIndex: index, data: buffer)
             try _commitWALGroupLocked(wal)
+            _writeCommittedPagesLocked([(index: index, buffer: buffer)])
+            return
         }
-
         try _writeEncryptedBuffer(index: index, buffer: buffer)
         try _syncMainFileAfterCommitLocked()
     }
@@ -1369,7 +1419,6 @@ public final class PageStore: @unchecked Sendable {
                 try _restoreStagedWALPagesLocked()
                 try _commitWALGroupLocked(wal)
             }
-            publishStagedWALPagesLocked()
             if mainFileNeedsSync {
                 try WriteProfileCollector.measure("page.fsync") {
                     try _syncMainFileAfterCommitLocked()
@@ -1405,15 +1454,10 @@ public final class PageStore: @unchecked Sendable {
                 return pending
             }
 
-            let offset = off_t(index * pageSize)
-            // Check file size using fstat (no seek, no shared state)
-            let currentFileSize = try self.fileSize()
-            if offset >= currentFileSize {
+            guard var page = try _storedPage(index) else {
                 BlazeLogger.warn("Offset out of range for page \(index) — returning nil")
                 return nil
             }
-            // pread: atomic seek+read, safe for concurrent readers
-            var page = try atomicRead(offset: offset, count: pageSize)
             if page.count < pageSize {
                 let padding = Data(repeating: 0, count: pageSize - page.count)
                 page.append(padding)

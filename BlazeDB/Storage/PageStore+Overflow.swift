@@ -467,22 +467,10 @@ extension PageStore {
                     return nil as Data?
                 }
                 // CRITICAL: Cast to UInt64 before multiplying to prevent integer overflow
-                let indexUInt64 = UInt64(index)
-                let pageSizeUInt64 = UInt64(pageSize)
-                let offset = indexUInt64 * pageSizeUInt64
                 let exists = FileManager.default.fileExists(atPath: fileURL.path)
-                guard exists else {
+                guard exists, let pageData = try _storedPage(index) else {
                     return nil as Data?
                 }
-                
-                // CRITICAL: Use UInt64 for file size comparison to prevent integer overflow
-                // File sizes can exceed Int.max on large databases
-                let currentFileSize = try self.fileSize()
-                guard offset < currentFileSize else {
-                    return nil as Data?
-                }
-                // pread: atomic seek+read, safe for concurrent readers (no shared file offset)
-                let pageData = try atomicRead(offset: off_t(offset), count: pageSize)
                 
                 // Decrypt the page
                 guard pageData.count >= 37 else { // 9 header + 12 nonce + 16 tag minimum
@@ -1006,20 +994,13 @@ extension PageStore {
         // CRITICAL: Cast to UInt64 before multiplying to prevent integer overflow
         let offset = off_t(index) * off_t(pageSize)
 
-        // Check file size using fstat (no FileManager, no shared state)
-        let currentFileSize = try self.fileSize()
-        BlazeLogger.debug("📄 [_readOverflowPage] File size: \(currentFileSize) bytes, offset: \(offset), pageSize: \(pageSize)")
-        if offset >= currentFileSize {
-            BlazeLogger.error("📄 [_readOverflowPage] ❌ Offset \(offset) >= fileSize \(currentFileSize) for page \(index)")
-            return nil
-        }
-
-        // pread: atomic seek+read, safe for concurrent readers (no shared file offset)
         let pageData: Data
         do {
-            BlazeLogger.debug("📄 [_readOverflowPage] Reading \(pageSize) bytes at offset \(offset) via pread")
-            pageData = try atomicRead(offset: offset, count: pageSize)
-            BlazeLogger.debug("📄 [_readOverflowPage] Read \(pageData.count) bytes (expected \(pageSize))")
+            guard let stored = try _storedPage(index) else {
+                BlazeLogger.error("📄 [_readOverflowPage] ❌ Offset \(offset) is behind the end of the file for page \(index)")
+                return nil
+            }
+            pageData = stored
         } catch {
             BlazeLogger.error("📄 [_readOverflowPage] ❌ Failed to read overflow page \(index) at offset \(offset): \(error)")
             throw error
@@ -1115,22 +1096,7 @@ extension PageStore {
         if mainPageData.count == maxDataPerPage {
             let nextPageIndex = mainPageIndex + 1
             // Check if next page exists and has overflow magic bytes
-            // CRITICAL: Cast to UInt64 before multiplying to prevent integer overflow
-            let offset = UInt64(nextPageIndex) * UInt64(pageSize)
-            guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                return 0
-            }
-            
-            // Check file size using fstat
-            let currentFileSize = try self.fileSize()
-            if offset >= currentFileSize {
-                return 0
-            }
-
-            // Read first 4 bytes to check magic (pread — no shared seek state)
-            let magicBytes = try atomicRead(offset: off_t(offset), count: 4)
-            
-            guard magicBytes.count >= 4 else {
+            guard let magicBytes = try _storedPage(nextPageIndex)?.prefix(4) else {
                 return 0
             }
             

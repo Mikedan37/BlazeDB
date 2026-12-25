@@ -1975,16 +1975,23 @@ public final class DynamicCollection {
             do {
                 try saveLayout()
                 unsavedChanges = 0
-                // The catalog can now list records whose pages are only in the WAL. 2.8.2 applies just the
-                // first commit of such a WAL and then empties it, so what it can lose has to stay small.
-                if changesInLog >= metadataFlushThreshold || (store.walStats()?.logFileSize ?? 0) > metadataFlushThreshold * store.pageSize {
-                    try store.checkpoint()
-                    changesInLog = 0
-                }
             } catch {
                 // On iOS the catalog cannot be written while the device is locked. The next change tries again.
+                // It also tells close() to keep the WAL, which is the only place that lists these changes.
                 unsavedChanges = max(unsavedChanges, metadataFlushThreshold)
                 BlazeLogger.warn("Could not save the catalog, will retry: \(error)")
+                return
+            }
+            // The catalog can now list records whose pages are only in the WAL. 2.8.2 applies just the
+            // first commit of such a WAL and then empties it, so what it can lose has to stay small.
+            guard changesInLog >= metadataFlushThreshold || (store.walStats()?.logFileSize ?? 0) > metadataFlushThreshold * store.pageSize else { return }
+            // Every checkpoint writes the whole WAL to the data file. While that fails, trying again at each change
+            // would take longer and longer. The WAL keeps everything until it works.
+            changesInLog = 0
+            do {
+                try store.checkpoint()
+            } catch {
+                BlazeLogger.warn("Could not empty the WAL, will retry: \(error)")
             }
         }
 

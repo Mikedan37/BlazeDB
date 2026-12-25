@@ -28,6 +28,7 @@ final class FailedSyncTests: XCTestCase {
 
     override func tearDown() {
         PageStore.mainFileSyncForTests = nil
+        PageStore.mainFileWriteForTests = nil
         PageStore._setReplayFailureForTests(entryIndex: nil)
         DurabilityManager._setSyncFailureForTests(false)
         WriteAheadLog.syncsToFailForTests = 0
@@ -320,7 +321,130 @@ final class FailedSyncTests: XCTestCase {
         XCTAssertEqual(try valuesAfterACrash(of: db), expected)
     }
 
+    // MARK: - Writes to the data file that fail
+
+    /// The log holds the rolled back value and, after it, the restored one. Copying them to the data file stops
+    /// between the two, in a checkpoint or after a failed sync. The next change of the record builds on what is read.
+    func testARolledBackValueStaysAwayWhenTheDataFileCannotBeWritten() throws {
+        for failure in ["checkpoint", "checkpoint after a failed sync"] {
+            let db = try freshClient()
+            let id = try db.insert(BlazeDataRecord(["value": .int(1)]))
+            let other = try db.insert(BlazeDataRecord(["value": .int(5)]))
+            try db.persist()
+            let syncedFile = try Data(contentsOf: clientFile)
+            try db.beginTransaction()
+            try db.update(id: id, with: BlazeDataRecord(["value": .int(2)]))
+            try db.rollbackTransaction()
+            if failure != "checkpoint" { try failingDataFileSync(synced: syncedFile) { try db.delete(id: other) } }
+            var writes = 0
+            PageStore.mainFileWriteForTests = { writes += 1; if writes == 2 { throw Injected() } }
+            XCTAssertThrowsError(try db.persist(), failure)
+            PageStore.mainFileWriteForTests = nil
+            XCTAssertEqual(writes, 2, "\(failure): the checkpoint did not stop half way")
+            XCTAssertEqual(try db.fetch(id: id)?.storage["value"]?.intValue, 1, failure)
+            try db.updateFields(id: id, fields: ["note": .string("n")])
+            XCTAssertEqual(try valuesAfterACrash(of: db)[id], 1, failure)
+        }
+    }
+
+    /// The log has the delete, so it counts. It used to throw, show an older version of the record, and take the
+    /// record away at the next open.
+    func testADeleteCountsWhenTheDataFileCannotBeWritten() throws {
+        for (name, size, isCheckpointed, isUpdated) in [
+            ("only in the log", 10, false, false), ("checkpointed", 10, true, false),
+            ("checkpointed, then updated", 10, true, true), ("several pages", 9_000, true, false),
+        ] {
+            let db = try freshClient()
+            func record(_ value: Int) -> BlazeDataRecord {
+                BlazeDataRecord(["value": .int(value), "text": .string(String(repeating: "x", count: size))])
+            }
+            let id = try db.insert(record(1)), other = try db.insert(record(4))
+            if isCheckpointed { try db.persist() }
+            if isUpdated { try db.update(id: id, with: record(2)) }
+            var failures = 0
+            PageStore.mainFileWriteForTests = { failures += 1; throw Injected() }
+            XCTAssertNoThrow(try db.delete(id: id), name)
+            PageStore.mainFileWriteForTests = nil
+            XCTAssertGreaterThan(failures, 0, "\(name): nothing was written")
+            XCTAssertNil(try db.fetch(id: id), name)
+            var again = record(7); again.storage["id"] = .uuid(id)
+            let next = try db.insert(record(8))
+            XCTAssertEqual(try db.fetch(id: other)?.storage["value"]?.intValue, 4, name)
+            XCTAssertEqual(try db.insert(again), id, name)
+            XCTAssertEqual(try valuesAfterACrash(of: db), [other: 4, id: 7, next: 8], name)
+        }
+    }
+
+    /// The sync drops the pages of the record, and they cannot be written again. It is still confirmed.
+    func testALargeRecordCanBeReadWhileTheDataFileCannotBeWritten() throws {
+        let db = try freshClient()
+        let id = try db.insert(BlazeDataRecord(["value": .int(1)]))
+        try db.persist()
+        let syncedFile = try Data(contentsOf: clientFile)
+        let text = String(repeating: "x", count: 9_000)
+        PageStore.mainFileSyncForTests = { [unowned self] url in
+            try dropUnsynced(from: url, synced: syncedFile)
+            PageStore.mainFileWriteForTests = { throw Injected() }
+            throw Injected()
+        }
+        try db.update(id: id, with: BlazeDataRecord(["value": .int(2), "text": .string(text)]))
+        XCTAssertNotNil(PageStore.mainFileWriteForTests, "the data file was not synced")
+        PageStore.mainFileSyncForTests = nil
+        XCTAssertEqual(try db.fetch(id: id)?.storage["text"]?.stringValue, text)
+        XCTAssertThrowsError(try db.persist())
+        XCTAssertEqual(try db.fetch(id: id)?.storage["text"]?.stringValue, text)
+        let small = try db.insert(BlazeDataRecord(["value": .int(3)]))
+        PageStore.mainFileWriteForTests = nil
+        XCTAssertEqual(try valuesAfterACrash(of: db), [id: 2, small: 3])
+    }
+
+    /// While the data file cannot be synced, the work per change must not grow with the length of the log.
+    func testALastingFailureOfTheDataFileDoesNotMakeEveryChangeSlower() throws {
+        let db = try freshClient()
+        let ids = try db.insertMany((0..<200).map { BlazeDataRecord(["value": .int($0)]) })
+        try db.persist()
+        var pages = 0
+        PageStore.mainFileSyncForTests = { _ in throw Injected() }
+        PageStore.mainFileWriteForTests = { pages += 1 }
+
+        try db.beginTransaction()
+        _ = try db.insert(BlazeDataRecord(["value": .int(-1)]))
+        pages = 0
+        try db.rollbackTransaction()
+        XCTAssertLessThan(pages, 3 * ids.count, "pages written by the rollback")
+
+        pages = 0
+        for i in 0..<400 { try db.updateFields(id: ids[i % 200], fields: ["value": .int(1_000 + i)]) }
+        XCTAssertLessThan(pages, 10 * 400, "pages written by 400 updates")
+        PageStore.mainFileSyncForTests = nil
+        PageStore.mainFileWriteForTests = nil
+        let expected = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, 1_200 + $0) })
+        XCTAssertEqual(try valuesAfterACrash(of: db), expected)
+    }
+
+    /// Only the log lists the batch then, so a normal close must not empty it.
+    func testABatchSurvivesACloseWhenTheCatalogCannotBeSaved() throws {
+        let db = try freshClient()
+        _ = try db.insert(BlazeDataRecord(["value": .int(1)]))
+        try db.persist()
+        setenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE", "1", 1)
+        defer { unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE") }
+        _ = try db.insertMany((2..<5).map { BlazeDataRecord(["value": .int($0)]) })
+        try? db.close()
+        unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
+        let reopened = try openClient()
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.fetchAll().compactMap { $0.storage["value"]?.intValue }.sorted(), [1, 2, 3, 4])
+    }
+
     // MARK: - Helpers
+
+    private struct Injected: Error {}
+
+    private func freshClient() throws -> BlazeDBClient {
+        for name in ["client", "killed"] { try? FileManager.default.removeItem(at: tempDir.appendingPathComponent(name)) }
+        return try openClient()
+    }
 
     private var clientFile: URL { tempDir.appendingPathComponent("client/app.blazedb") }
     private var clientLog: URL { tempDir.appendingPathComponent("client/app.wal") }
