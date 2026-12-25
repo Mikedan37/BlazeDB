@@ -93,7 +93,7 @@ In short: the nightly workflow optimizes for coverage visibility and time-to-sig
 - Runner: `ubuntu-22.04`
 - OSS Swift **6.3.2** via `./Scripts/install-android-swift.sh` (must match Android SDK bundle in `Scripts/android-swift-config.sh` — **not** Xcode Swift)
 - Caches `.build`, `~/.swiftpm/swift-sdks`, and NDK under the SDK bundle
-- Runs `./Scripts/ci-android-cross-compile.sh` (arm64 + x86_64 `libBlazeDBAndroidBridge.so`)
+- Runs `./Scripts/ci-android-cross-compile.sh` (arm64 + x86_64 `libBlazeDBAndroidBridge.so`, then the whole package for arm64, as the Swift Package Index builds it)
 - Verifies both `.build/aarch64-unknown-linux-android28/debug/` and `.build/x86_64-unknown-linux-android28/debug/` bridge libs
 - **KMM Android compile-only (Linux):** Java 17 + `./Scripts/setup-android-gradle-sdk-linux.sh`, then `./gradlew :shared:compileDebugKotlinAndroid`. Uploads native libs for downstream KMM jobs.
 - **`KMM Android — x86_64 Emulator Runtime`:** Job `kmm-android-emulator` — `ubuntu-latest` + Linux KVM + `reactivecircus/android-emulator-runner` (`arch: x86_64`) + `./Scripts/ci-kmm-android-emulator-smoke.sh` (`connectedDebugAndroidTest` with `-PBLAZEDB_ANDROID_ABIS=x86_64`).
