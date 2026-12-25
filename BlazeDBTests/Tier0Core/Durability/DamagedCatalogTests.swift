@@ -357,6 +357,51 @@ final class DamagedCatalogTests: XCTestCase {
         }
     }
 
+    /// The catalog of these backups is good, so only reading the records shows the damage.
+    func testABackupWithADamagedDataFileIsNotRestored() async throws {
+        let damages: [(String, (Data) -> Data)] = [
+            ("cut off", { $0.prefix(4096) }),
+            ("empty", { _ in Data() }),
+            ("one page overwritten", { $0.prefix(4096) + Data(repeating: 7, count: 4096) + $0.dropFirst(8192) }),
+        ]
+        for (name, damage) in damages {
+            for mvcc in [false, true] {
+                try FileManager.default.removeItem(at: dir)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let records = try seed()
+                XCTAssertGreaterThan(records.count, 1)
+                var db = try open(url)
+                if mvcc { db.setMVCCEnabled(true) }
+                let backup = dir.appendingPathComponent("backup.blazedb")
+                _ = try await db.backup(to: backup)
+                let good = try await db.verifyBackup(at: backup)
+                XCTAssertTrue(good, name)
+                try await db.insert(BlazeDataRecord(["value": .int(9)]))
+
+                let damaged = damage(try Data(contentsOf: backup))
+                try damaged.write(to: backup)
+                let valid = try await db.verifyBackup(at: backup)
+                XCTAssertFalse(valid, name)
+                XCTAssertEqual(try Data(contentsOf: backup), damaged, "verifying must not change the backup")
+
+                do {
+                    try await db.restore(from: backup)
+                    XCTFail("restored a damaged backup: \(name)")
+                } catch BlazeDBError.corruptedData {
+                } catch { XCTFail("\(name): \(error)") }
+                let kept = try await db.fetchAll().count
+                XCTAssertEqual(kept, records.count + 1, name)
+                // It still takes writes.
+                try await db.insert(BlazeDataRecord(["value": .int(10)]))
+                try await db.close()
+                db = try open(url)
+                let stored = try await db.fetchAll().count
+                XCTAssertEqual(stored, records.count + 2, name)
+                try await db.close()
+            }
+        }
+    }
+
     func testFailedRestoreKeepsTheCurrentDatabase() throws {
         let records = try seed()
         let db = try open(url)

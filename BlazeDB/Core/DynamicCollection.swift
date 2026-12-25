@@ -1388,6 +1388,22 @@ public final class DynamicCollection {
             try mvccReport() ?? queue.sync { try _readAllNoSync() }
         }
 
+        /// Throws when a record that the catalog lists cannot be read. Unlike `readAll()`, it keeps no record in memory.
+        internal func requireEveryRecordReadable() throws {
+            try queue.sync {
+                try requireOpen()
+                var damaged = 0
+                for id in indexMap.keys {
+                    let report = RecordReadReport(reading: [id], with: _fetchNoSync)
+                    try report.throwIfInaccessible()
+                    if !report.isComplete, !isLeftoverOfDelete(id) { damaged += 1 }
+                }
+                guard damaged == 0 else {
+                    throw BlazeDBError.corruptedData(location: "records", reason: "\(damaged) of \(indexMap.count) records cannot be read")
+                }
+            }
+        }
+
         /// The records visible to a new MVCC snapshot. Nil when MVCC is off or has no versions.
         internal func mvccReport() throws -> RecordReadReport? {
             guard mvccEnabled else { return nil }

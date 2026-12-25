@@ -192,6 +192,9 @@ extension BlazeDBClient {
     /// The backup file must exist and be readable. The backup must use the same encryption
     /// key as the current database.
     ///
+    /// When a record of the backup cannot be read, restore throws and the current database stays as it is. To save
+    /// what is left of a damaged backup, use ``recoverDatabase(at:password:to:)``.
+    ///
     /// - Parameter url: URL of the backup file
     /// - Throws: BlazeDBError if restore fails (e.g., backup not found, wrong encryption key, database locked)
     ///
@@ -249,11 +252,14 @@ extension BlazeDBClient {
         do {
             try collection.close()
             try replaceFiles(withDatabaseAt: url)
-            collection = try reopenedCollection()
+            collection = try openCollection(at: fileURL, metaURL: metaURL)
+            // The catalog alone does not show that the data file is whole.
+            try collection.requireEveryRecordReadable()
         } catch {
             BlazeLogger.error("Restore failed, putting the previous database back: \(error)")
+            try? collection.close()
             try restoreDurableTransactionBackup()
-            collection = try reopenedCollection()
+            collection = try openCollection(at: fileURL, metaURL: metaURL)
             throw error
         }
         clearDurableTransactionArtifacts()
@@ -275,9 +281,10 @@ extension BlazeDBClient {
         }
     }
 
-    private func reopenedCollection() throws -> DynamicCollection {
+    /// Opens this database's files again, or a copy of a backup of it.
+    private func openCollection(at url: URL, metaURL: URL) throws -> DynamicCollection {
         let reopened = try DynamicCollection(
-            store: PageStore(fileURL: fileURL, key: encryptionKey),
+            store: PageStore(fileURL: url, key: encryptionKey),
             metaURL: metaURL,
             project: project,
             encryptionKey: encryptionKey,
@@ -577,10 +584,14 @@ extension BlazeDBClient {
     
     // MARK: - Verification
     
-    /// Verify a backup file is valid
+    /// Check that `restore(from:)` of this database would accept a backup
+    ///
+    /// Reads every record, from a temporary copy, so the backup itself is not changed.
     ///
     /// - Parameter url: Backup file URL
-    /// - Returns: True if backup is valid
+    /// - Returns: False if a file is missing, the backup belongs to a database with another key, or a record
+    ///   cannot be read
+    /// - Throws: An error if the backup could not be checked, for example because the disk is full
     ///
     /// ## Example
     /// ```swift
@@ -590,39 +601,39 @@ extension BlazeDBClient {
     /// ```
     public func verifyBackup(at url: URL) async throws -> Bool {
         BlazeLogger.info("🔍 Verifying backup at \(url.path)")
-        
+
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                do {
-                    let backupMetaURL = url.deletingPathExtension().appendingPathExtension("meta")
-
-                    // Structural validation: required files must exist and be readable.
-                    guard FileManager.default.fileExists(atPath: url.path),
-                          FileManager.default.fileExists(atPath: backupMetaURL.path) else {
-                        BlazeLogger.warn("❌ Backup verification failed: missing main or meta file")
-                        continuation.resume(returning: false)
-                        return
-                    }
-
-                    let dataFile = try Data(contentsOf: url)
-                    let metaFile = try Data(contentsOf: backupMetaURL)
-                    guard !metaFile.isEmpty else {
-                        BlazeLogger.warn("❌ Backup verification failed: empty meta file")
-                        continuation.resume(returning: false)
-                        return
-                    }
-
-                    // Ensure metadata can be decoded (secure or plain layout).
-                    _ = try StorageLayout.load(from: backupMetaURL)
-
-                    BlazeLogger.info("✅ Backup verified: data=\(dataFile.count) bytes, meta=\(metaFile.count) bytes")
-                    continuation.resume(returning: true)
-                    
-                } catch {
-                    BlazeLogger.warn("❌ Backup verification failed: \(error)")
-                    continuation.resume(returning: false)
-                }
+                continuation.resume(with: Result { try self.isIntactBackup(at: url) })
             }
+        }
+    }
+
+    private func isIntactBackup(at url: URL) throws -> Bool {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("blazedb-verify-\(UUID().uuidString)")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+
+        let copy = folder.appendingPathComponent("backup.blazedb")
+        let copyMeta = folder.appendingPathComponent("backup.meta")
+        for (source, target) in [(url, copy), (url.deletingPathExtension().appendingPathExtension("meta"), copyMeta)] {
+            guard fm.fileExists(atPath: source.path) else {
+                BlazeLogger.warn("❌ Backup verification failed: \(source.lastPathComponent) is missing")
+                return false
+            }
+            try fm.copyItem(at: source, to: target)
+        }
+        do {
+            _ = try StorageLayout.loadSecure(from: copyMeta, signingKey: encryptionKey, password: password, salt: kdfSalt)
+            let backup = try openCollection(at: copy, metaURL: copyMeta)
+            defer { try? backup.close() }
+            try backup.requireEveryRecordReadable()
+            BlazeLogger.info("✅ Backup verified")
+            return true
+        } catch {
+            BlazeLogger.warn("❌ Backup verification failed: \(error)")
+            return false
         }
     }
 }
