@@ -353,7 +353,7 @@ extension QueryBuilder {
                 
                 // Step 3: Apply sorts
                 if !sortOperations.isEmpty {
-                    records = applySorts(to: records)
+                    records = sortOperations.sorted(records)
                 }
                 
                 // Step 4: Apply offset
@@ -417,7 +417,7 @@ extension QueryBuilder {
                 
                 // Apply sorts, offset, limit
                 if !sortOperations.isEmpty {
-                    records = applySorts(to: records)
+                    records = sortOperations.sorted(records)
                 }
                 if offsetValue > 0 {
                     records = Array(records.dropFirst(Swift.min(offsetValue, records.count)))
@@ -478,7 +478,7 @@ extension QueryBuilder {
         
         // Step 3: Apply sorts
         if !sortOperations.isEmpty {
-            records = applySorts(to: records)
+            records = sortOperations.sorted(records)
         }
         
         // Step 4: Apply offset
@@ -496,26 +496,4 @@ extension QueryBuilder {
         
         return .records(records)
     }
-    
-    /// Sort records (shared helper)
-    private func applySorts(to records: [BlazeDataRecord]) -> [BlazeDataRecord] {
-        return records.sorted { (left: BlazeDataRecord, right: BlazeDataRecord) -> Bool in
-            for sortOp in sortOperations {
-                let leftValue = left.storage[sortOp.field]
-                let rightValue = right.storage[sortOp.field]
-                
-                if leftValue == nil && rightValue == nil { continue }
-                if leftValue == nil { return false }
-                if rightValue == nil { return true }
-                
-                if leftValue == rightValue { continue }
-                
-                guard let lv = leftValue, let rv = rightValue else { continue }
-                let comparison = compareFields(lv, .lessThan, rv)
-                return sortOp.descending ? !comparison : comparison
-            }
-            return false
-        }
-    }
 }
-

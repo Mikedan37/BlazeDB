@@ -116,20 +116,8 @@ extension DynamicCollection {
         switch fieldValue {
         case .data(let data):
             // Decode vector from data (array of floats)
-            let count = data.count / MemoryLayout<Float>.size
-            guard count > 0 else { return nil }
-            
-            var vector: VectorEmbedding = []
-            vector.reserveCapacity(count)
-            
-            data.withUnsafeBytes { bytes in
-                let floats = bytes.bindMemory(to: Float.self)
-                for i in 0..<count {
-                    vector.append(floats[i])
-                }
-            }
-            
-            return vector
+            let vector = data.floats()
+            return vector.isEmpty ? nil : vector
         case .array(let array):
             // Try to decode as array of doubles/floats
             var vector: VectorEmbedding = []

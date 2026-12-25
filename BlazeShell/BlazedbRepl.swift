@@ -88,15 +88,15 @@ public enum BlazedbRepl {
                     buffer.removeLast()
                     redraw()
                 }
-            case 27: // Escape sequence
+            case 27: // Escape sequence. Up and down walk through the history; left and right do nothing yet.
                 var b2: UInt8 = 0
                 var b3: UInt8 = 0
                 if read(STDIN_FILENO, &b2, 1) == 1, read(STDIN_FILENO, &b3, 1) == 1, b2 == UInt8(ascii: "[") {
-                    if b3 == UInt8(ascii: "D"), let next = nextHistoryIndex(current: historyCursor, direction: -1, count: history.count) {
+                    if b3 == UInt8(ascii: "A"), let next = nextHistoryIndex(current: historyCursor, direction: -1, count: history.count) {
                         historyCursor = next
                         buffer = history[next]
                         redraw()
-                    } else if b3 == UInt8(ascii: "C"), let next = nextHistoryIndex(current: historyCursor, direction: 1, count: history.count) {
+                    } else if b3 == UInt8(ascii: "B"), let next = nextHistoryIndex(current: historyCursor, direction: 1, count: history.count) {
                         historyCursor = next
                         buffer = history[next]
                         redraw()
@@ -113,6 +113,14 @@ public enum BlazedbRepl {
         #else
         return promptInputFallback(prompt: prompt)
         #endif
+    }
+
+    /// Runs one command. When it fails, prints why and returns nil, so that the shell goes on.
+    private static func attempt<T>(_ command: () throws -> T) -> T? {
+        do { return try command() } catch {
+            print("❌ \(error.localizedDescription)")
+            return nil
+        }
     }
 
     private static func promptInputFallback(prompt: String) -> String? {
@@ -1015,7 +1023,7 @@ public enum BlazedbRepl {
                 continue
             }
             if trimmed == "fetchAll" || trimmed == "fetchAll --raw" {
-                let records = try client.fetchAll()
+                guard let records = attempt({ try client.fetchAll() }) else { continue }
                 lastTableRecords = records
                 if trimmed == "fetchAll --raw" {
                     for r in records { printRecordJSON(r) }
@@ -1024,7 +1032,7 @@ public enum BlazedbRepl {
                     printRecordsTable(records: records, columns: 6, maxRows: nil)
                 }
             } else if trimmed == "fetchAll --json" {
-                let records = try client.fetchAll()
+                guard let records = attempt({ try client.fetchAll() }) else { continue }
                 lastTableRecords = records
                 let payload = records.map(recordPlainDictionary)
                 if JSONSerialization.isValidJSONObject(payload),
@@ -1035,7 +1043,7 @@ public enum BlazedbRepl {
                     print("[]")
                 }
             } else if trimmed == "fetchAll --ndjson" {
-                let records = try client.fetchAll()
+                guard let records = attempt({ try client.fetchAll() }) else { continue }
                 lastTableRecords = records
                 for record in records {
                     let object = recordPlainDictionary(record)
@@ -1049,7 +1057,7 @@ public enum BlazedbRepl {
                 let json = String(trimmed.dropFirst("insert ".count))
                 if let data = json.data(using: .utf8),
                    let dict = try? JSONDecoder().decode([String: BlazeDocumentField].self, from: data) {
-                    let id = try client.insert(BlazeDataRecord(dict))
+                    guard let id = attempt({ try client.insert(BlazeDataRecord(dict)) }) else { continue }
                     print("✅ Inserted with ID: \(id)")
                 } else {
                     print("❌ Invalid JSON")
@@ -1174,7 +1182,7 @@ public enum BlazedbRepl {
         print("")
 
         while let input = prompt() {
-            let parts = input.split(separator: " ", maxSplits: 2).map(String.init)
+            let parts = input.split(separator: " ", maxSplits: 3).map(String.init)
             let head = parts.first?.lowercased() ?? ""
             switch head {
             case "exit":
@@ -1202,8 +1210,9 @@ public enum BlazedbRepl {
                 }
             case "use":
                 if parts.count == 2 {
-                    try? manager.switchDatabase(to: parts[1])
-                    print("🎯 Using \(parts[1])")
+                    if attempt({ try manager.switchDatabase(to: parts[1]) }) != nil {
+                        print("🎯 Using \(parts[1])")
+                    }
                 } else {
                     print("❌ Usage: use <name>")
                 }

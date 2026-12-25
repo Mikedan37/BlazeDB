@@ -35,13 +35,13 @@ extension QueryBuilder {
             return .records([])
         }
         
-        // Apply filters with early exit optimization
+        // Without a sort the first matches are the result, so stop there. A sort needs all of them.
+        let enough = sortOperations.isEmpty ? limitValue.map { offsetValue + Swift.max(0, $0) } : nil
         var filtered: [BlazeDataRecord] = []
-        filtered.reserveCapacity(Swift.min(limitValue ?? allRecords.count, allRecords.count))
+        filtered.reserveCapacity(Swift.min(enough ?? allRecords.count, allRecords.count))
         
         for record in allRecords {
-            // Early exit if limit reached
-            if let limit = limitValue, filtered.count >= limit {
+            if let enough, filtered.count >= enough {
                 break
             }
             
@@ -61,15 +61,7 @@ extension QueryBuilder {
         
         // Apply sorting (only if needed)
         if !sortOperations.isEmpty {
-            filtered.sort { record1, record2 in
-                for sortOp in sortOperations {
-                    let result = compareRecords(record1, record2, sortOp)
-                    if result != 0 {
-                        return !sortOp.descending ? result < 0 : result > 0
-                    }
-                }
-                return false
-            }
+            filtered = sortOperations.sorted(filtered)
         }
         
         // Apply offset and limit
@@ -149,15 +141,7 @@ extension QueryBuilder {
         
         // Apply sorting
         if !sortOperations.isEmpty {
-            results.sort { record1, record2 in
-                for sortOp in self.sortOperations {
-                    let result = compareRecords(record1, record2, sortOp)
-                    if result != 0 {
-                        return !sortOp.descending ? result < 0 : result > 0
-                    }
-                }
-                return false
-            }
+            results = sortOperations.sorted(results)
         }
         
         // Apply offset and limit
@@ -177,27 +161,4 @@ extension QueryBuilder {
         
         return .records(results)
     }
-    
-    // MARK: - Helper Methods
-    
-    private func compareRecords(_ record1: BlazeDataRecord, _ record2: BlazeDataRecord, _ sortOp: SortOperation) -> Int {
-        guard let field1 = record1.storage[sortOp.field],
-              let field2 = record2.storage[sortOp.field] else {
-            return 0
-        }
-        
-        switch (field1, field2) {
-        case (.string(let v1), .string(let v2)):
-            return v1.compare(v2).rawValue
-        case (.int(let v1), .int(let v2)):
-            return v1 < v2 ? -1 : (v1 > v2 ? 1 : 0)
-        case (.double(let v1), .double(let v2)):
-            return v1 < v2 ? -1 : (v1 > v2 ? 1 : 0)
-        case (.date(let v1), .date(let v2)):
-            return v1.compare(v2).rawValue
-        default:
-            return 0
-        }
-    }
 }
-
