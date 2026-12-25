@@ -603,6 +603,35 @@ final class TransactionChangeNotificationTests: XCTestCase {
         XCTAssertEqual(results.all.count, 1)
     }
 
+    /// The closure can be the last owner of its client. Freeing it closes the client, which rolls back.
+    func testRemovingTheObserverThatKeepsAClientAliveRollsItsTransactionBack() throws {
+        // Changes that earlier tests left behind would be delivered during the wait, with a copy of the closure.
+        try assertDelivered([])
+        final class Owner: @unchecked Sendable {
+            var token: ObserverToken?
+            weak var client: BlazeDBClient?
+        }
+        let owner = Owner()
+        func openWithTransaction() throws {
+            let client = try openDatabase("kept alive by its observer")
+            owner.client = client
+            owner.token = client.observe { _ in _ = client.name }
+            try client.beginTransaction()
+            _ = try insert(into: client)
+        }
+        try openWithTransaction()
+        XCTAssertNotNil(owner.client)
+
+        // On a thread of its own, so that a deadlock fails the test.
+        let removed = expectation(description: "the observer is removed")
+        Thread.detachNewThread {
+            owner.token = nil
+            removed.fulfill()
+        }
+        wait(for: [removed], timeout: 5)
+        XCTAssertNil(owner.client)
+    }
+
     // MARK: - Helpers
 
     private func openDatabase(_ name: String) throws -> BlazeDBClient {
