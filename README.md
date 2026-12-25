@@ -4,8 +4,8 @@
 
 [![CI](https://github.com/Mikedan37/BlazeDB/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mikedan37/BlazeDB/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Mikedan37/BlazeDB?color=green)](RELEASE.md)
-[![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20macOS%20%7C%20watchOS%20%7C%20tvOS%20%7C%20Linux-blue.svg)](Docs/COMPATIBILITY.md)
-[![Swift](https://img.shields.io/badge/Swift-6.1+-orange.svg)](https://swift.org)
+[![Platforms that build on the Swift Package Index](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2FMikedan37%2FBlazeDB%2Fbadge%3Ftype%3Dplatforms)](https://swiftpackageindex.com/Mikedan37/BlazeDB/builds)
+[![Swift versions that build on the Swift Package Index](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2FMikedan37%2FBlazeDB%2Fbadge%3Ftype%3Dswift-versions)](https://swiftpackageindex.com/Mikedan37/BlazeDB/builds)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <a id="start-here-new-users"></a>
@@ -76,9 +76,10 @@ These are all by the author of BlazeDB. More about them: [Real-world usage](Docs
 
 | When | What |
 |------|------|
-| Every change | More than 600 tests on macOS and Linux. Builds for iOS, watchOS, tvOS and Android, and a short open, save and query test in the iOS Simulator and an Android emulator |
+| Every change | More than 600 tests on macOS and Linux. Builds for iOS, watchOS, tvOS, visionOS and Android, and a short open, save and query test in the iOS Simulator and an Android emulator |
 | Every night | About 1,000 more tests, and a run that looks for threading bugs |
 | Every week | Crash, stress and large-data tests |
+| Every release | The [Swift Package Index](https://swiftpackageindex.com/Mikedan37/BlazeDB), an independent service, builds BlazeDB for every Apple platform, Linux, Android and WebAssembly, each with several Swift versions. [All results and logs](https://swiftpackageindex.com/Mikedan37/BlazeDB/builds), including the builds that fail |
 
 <a id="try-blazedb-from-this-repo"></a>
 <a id="add-blazedb-to-your-app"></a>
@@ -198,7 +199,7 @@ Side by side with the alternatives: [Why not SQLite?](Docs/GettingStarted/WHY_NO
 **Good to know before you commit**
 
 - One process owns a database file at a time. A second one is refused ([why](Docs/Guarantees/WHY_SINGLE_WRITER.md)).
-- The database engine is tested on macOS and Linux for every change. iOS, watchOS and tvOS are compiled for every change, but the full test suite does not run on them. visionOS is declared but not built in CI yet, and Android is [experimental](Docs/android-status.md). Details: [Compatibility](Docs/COMPATIBILITY.md).
+- The database engine is tested on macOS and Linux for every change. iOS, watchOS, tvOS and visionOS are compiled for every change, but the full test suite does not run on them. Android is [experimental](Docs/android-status.md), and WebAssembly is not supported. Details: [Compatibility](Docs/COMPATIBILITY.md).
 - BlazeDB is young, and there has been no independent security audit yet. See [Support and limitations](Docs/Support/SUPPORT_AND_LIMITATIONS.md).
 
 ## Learn more

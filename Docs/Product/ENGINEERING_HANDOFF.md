@@ -13,7 +13,7 @@
 | Open GitHub issues | **145** — `gh issue list --state open --limit 500` (issues only) |
 | Stars | **23** — `gh repo view` |
 | GitHub About | Says “**private**” embedded DB — [GITHUB_METADATA_PROPOSAL.md](GITHUB_METADATA_PROPOSAL.md) |
-| Swift Package Index | **404** — HTTP check 2026-10-16 |
+| Swift Package Index | [Listed](https://swiftpackageindex.com/Mikedan37/BlazeDB) since 2026-12-25 |
 | RLS #334–#337 | **CLOSED** 2026-08-27 — `gh issue view`; v2.8.2 release notes claim fixes |
 | External security audit | Planned, not complete — [EXTERNAL_SECURITY_REVIEW_PLAN.md](../Status/EXTERNAL_SECURITY_REVIEW_PLAN.md) |
 | Canonical first example | [HelloBlazeDB](../../Examples/HelloBlazeDB/main.swift) |
@@ -56,7 +56,7 @@ Use aggregate signals available to maintainers; do not equate stars with active 
 ## External actions (awaiting maintainer)
 
 1. Apply [GITHUB_METADATA_PROPOSAL.md](GITHUB_METADATA_PROPOSAL.md) on GitHub  
-2. Submit package to Swift Package Index ([LAUNCH_KIT.md](../Distribution/LAUNCH_KIT.md))  
+2. ~~Submit package to Swift Package Index~~ Done, listed since 2026-12-25  
 3. Execute [LABEL_MAINTENANCE_PROPOSAL.md](../Contributing/LABEL_MAINTENANCE_PROPOSAL.md) on issues  
 
 ## Review cross-check (Phase 3)

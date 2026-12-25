@@ -197,6 +197,21 @@ See `CONTRIBUTING.md` for bug report templates and guidelines.
 
 ---
 
+## Swift Package Index
+
+The [Swift Package Index](https://swiftpackageindex.com/Mikedan37/BlazeDB) builds each release and the `main` branch with several Swift versions. It only compiles, it does not run tests. Its [build results](https://swiftpackageindex.com/Mikedan37/BlazeDB/builds) for **2.8.2**, checked on 2026-12-25:
+
+| Builds | Result | Why |
+|--------|--------|-----|
+| macOS with SwiftPM: Swift 6.2, 6.3, 6.4 | Pass | |
+| Linux: Swift 6.4 | Pass | |
+| Linux: Swift 6.2, 6.3 | Fail | The index passes `--triple`. SwiftPM 6.2 and 6.3 then leave out `-fPIC`, so the dynamic libraries (`BlazeDBC`, `BlazeDBAndroidBridge`) do not link. A plain `swift build` on Linux works, and CI does that with Swift 6.2 |
+| iOS, macOS with Xcode, tvOS, watchOS, visionOS | Fail | The index built an old `BlazeDB.xcodeproj` in the root instead of the package. Apps that add BlazeDB as a package never use that project. It is gone on `main` |
+| Android | Fail | `BlazeDBC` imports `Glibc`, which Android does not have. `BlazeDBAndroidBridge` does build for Android |
+| WebAssembly | Fail | Not supported. The engine is built on Dispatch and file locks and has not been ported |
+
+---
+
 ## Breaking Changes Policy
 
 ### Stable Release Policy (2.x)
