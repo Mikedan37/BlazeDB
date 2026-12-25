@@ -357,49 +357,125 @@ final class DamagedCatalogTests: XCTestCase {
         }
     }
 
-    /// The catalog of these backups is good, so only reading the records shows the damage.
+    /// The catalog of these backups is signed and good, so only reading the records shows the damage.
     func testABackupWithADamagedDataFileIsNotRestored() async throws {
-        let damages: [(String, (Data) -> Data)] = [
-            ("cut off", { $0.prefix(4096) }),
-            ("empty", { _ in Data() }),
-            ("one page overwritten", { $0.prefix(4096) + Data(repeating: 7, count: 4096) + $0.dropFirst(8192) }),
+        func overwrite(_ page: Int, in file: Data) -> Data {
+            var file = file
+            file.replaceSubrange(page * 4096..<(page + 1) * 4096, with: Data(repeating: 7, count: 4096))
+            return file
+        }
+        let damages: [(String, (Data, _ lastPageOfLargeRecord: Int) -> Data)] = [
+            ("cut off", { file, _ in file.prefix(4096) }),
+            ("empty", { _, _ in Data() }),
+            ("one page overwritten", { file, _ in overwrite(20, in: file) }),
+            ("last page of a large record overwritten", { file, last in overwrite(last, in: file) }),
         ]
         for (name, damage) in damages {
             for mvcc in [false, true] {
-                try FileManager.default.removeItem(at: dir)
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let records = try seed()
-                XCTAssertGreaterThan(records.count, 1)
-                var db = try open(url)
-                if mvcc { db.setMVCCEnabled(true) }
-                let backup = dir.appendingPathComponent("backup.blazedb")
-                _ = try await db.backup(to: backup)
-                let good = try await db.verifyBackup(at: backup)
-                XCTAssertTrue(good, name)
-                try await db.insert(BlazeDataRecord(["value": .int(9)]))
-
-                let damaged = damage(try Data(contentsOf: backup))
-                try damaged.write(to: backup)
-                let valid = try await db.verifyBackup(at: backup)
-                XCTAssertFalse(valid, name)
-                XCTAssertEqual(try Data(contentsOf: backup), damaged, "verifying must not change the backup")
-
-                do {
-                    try await db.restore(from: backup)
-                    XCTFail("restored a damaged backup: \(name)")
-                } catch BlazeDBError.corruptedData {
-                } catch { XCTFail("\(name): \(error)") }
-                let kept = try await db.fetchAll().count
-                XCTAssertEqual(kept, records.count + 1, name)
-                // It still takes writes.
-                try await db.insert(BlazeDataRecord(["value": .int(10)]))
-                try await db.close()
-                db = try open(url)
-                let stored = try await db.fetchAll().count
-                XCTAssertEqual(stored, records.count + 2, name)
-                try await db.close()
+                try await checkThatRestoreRefuses("\(name), MVCC \(mvcc)", mvcc: mvcc) { db, backup in
+                    let large = try XCTUnwrap(db.collection.indexMap.values.first { $0.count > 1 }?.last)
+                    try damage(try Data(contentsOf: backup), large).write(to: backup)
+                }
             }
         }
+    }
+
+    /// The signature is right, but the catalog leads to the page of another record.
+    func testABackupWhoseCatalogLeadsToAnotherRecordIsNotRestored() async throws {
+        try await checkThatRestoreRefuses("wrong page", mvcc: false) { db, backup in
+            let catalog = backup.deletingPathExtension().appendingPathExtension("meta")
+            var layout = try StorageLayout.loadSecure(from: catalog, signingKey: db.collection.encryptionKey)
+            let ids = Array(layout.indexMap.keys.prefix(2))
+            layout.indexMap[ids[0]] = layout.indexMap[ids[1]]
+            try layout.saveSecure(to: catalog, signingKey: db.collection.encryptionKey)
+        }
+    }
+
+    private func checkThatRestoreRefuses(
+        _ name: String, mvcc: Bool, damage: (BlazeDBClient, _ backup: URL) throws -> Void
+    ) async throws {
+        try FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let records = try seed()
+        var db = try open(url)
+        db.setMVCCEnabled(mvcc)
+        let folder = dir.appendingPathComponent("backup")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let backup = folder.appendingPathComponent("backup.blazedb")
+        func backupFiles() throws -> [String: Data] {
+            try FileManager.default.contentsOfDirectory(atPath: folder.path).reduce(into: [:]) {
+                $0[$1] = try Data(contentsOf: folder.appendingPathComponent($1))
+            }
+        }
+        _ = try await db.backup(to: backup)
+        let whole = try backupFiles()
+        let accepted = try await db.verifyBackup(at: backup)
+        XCTAssertTrue(accepted, name)
+        XCTAssertEqual(try backupFiles(), whole, "verifying must not change the backup")
+
+        try await db.insert(BlazeDataRecord(["value": .int(9)]))
+        let before = try await db.fetchAll().count
+        XCTAssertEqual(before, records.count + 1, name)
+        try damage(db, backup)
+        let damaged = try backupFiles()
+        XCTAssertNotEqual(damaged, whole, name)
+
+        let valid = try await db.verifyBackup(at: backup)
+        XCTAssertFalse(valid, name)
+        do {
+            try await db.restore(from: backup)
+            XCTFail("restored a damaged backup: \(name)")
+        } catch BlazeDBError.corruptedData {
+        } catch { XCTFail("\(name): \(error)") }
+        XCTAssertEqual(try backupFiles(), damaged, "\(name): a refused restore must not change the backup")
+
+        let kept = try await db.fetchAll().count
+        XCTAssertEqual(kept, before, name)
+        try await db.insert(BlazeDataRecord(["value": .int(10)]))
+        try await db.close()
+        db = try open(url)
+        let stored = try await db.fetchAll().count
+        XCTAssertEqual(stored, before + 1, name)
+        try await db.close()
+    }
+
+    /// Older versions could save stale index entries and list a page in use as free. The records are good, so
+    /// restore takes them and corrects the rest.
+    func testRestoreCorrectsACatalogThatDoesNotMatchItsRecords() async throws {
+        let records = try seed()
+        var db = try open(url)
+        let backup = dir.appendingPathComponent("backup.blazedb")
+        _ = try await db.backup(to: backup)
+        let catalog = dir.appendingPathComponent("backup.meta")
+        let key = db.collection.encryptionKey
+        var layout = try StorageLayout.loadSecure(from: catalog, signingKey: key)
+        let used = Set(layout.indexMap.values.joined())
+        layout.deletedPages = Array(used) + layout.deletedPages
+        layout.nextPageIndex = 0
+        let status = try XCTUnwrap(layout.secondaryIndexes["status"])
+        let first = try XCTUnwrap(status.first)
+        layout.secondaryIndexes["status"] = [first.key: first.value + [UUID()]]
+        try layout.saveSecure(to: catalog, signingKey: key)
+
+        let valid = try await db.verifyBackup(at: backup)
+        XCTAssertTrue(valid)
+        try await db.restore(from: backup)
+        for round in ["after the restore", "after a reopen"] {
+            for i in 0..<30 { try await db.insert(BlazeDataRecord(["value": .int(500 + i)])) }
+            for (id, record) in records {
+                let stored = try await db.fetch(id: id)
+                XCTAssertEqual(stored?.storage["value"], record.storage["value"], round)
+            }
+            for s in 0..<3 {
+                let expected = Set(records.filter { $0.value.storage["status"] == .string("s\(s)") }.keys)
+                XCTAssertFalse(expected.isEmpty)
+                let found = try db.collection.fetch(byIndexedField: "status", value: "s\(s)")
+                XCTAssertEqual(Set(found.compactMap { $0.storage["id"]?.uuidValue }), expected, round)
+            }
+            try await db.close()
+            db = try open(url)
+        }
+        try await db.close()
     }
 
     func testFailedRestoreKeepsTheCurrentDatabase() throws {

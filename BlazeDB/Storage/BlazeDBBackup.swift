@@ -253,8 +253,8 @@ extension BlazeDBClient {
             try collection.close()
             try replaceFiles(withDatabaseAt: url)
             collection = try openCollection(at: fileURL, metaURL: metaURL)
-            // The catalog alone does not show that the data file is whole.
-            try collection.requireEveryRecordReadable()
+            // The signature of the catalog does not show that the data file is whole.
+            try collection.validateRestoredContents()
         } catch {
             BlazeLogger.error("Restore failed, putting the previous database back: \(error)")
             try? collection.close()
@@ -586,7 +586,8 @@ extension BlazeDBClient {
     
     /// Check that `restore(from:)` of this database would accept a backup
     ///
-    /// Reads every record, from a temporary copy, so the backup itself is not changed.
+    /// Checks the signature of the catalog, and reads every record with all of its pages. It works on a temporary
+    /// copy, so the backup itself is not changed, and keeps one record in memory at a time.
     ///
     /// - Parameter url: Backup file URL
     /// - Returns: False if a file is missing, the backup belongs to a database with another key, or a record
@@ -628,7 +629,7 @@ extension BlazeDBClient {
             _ = try StorageLayout.loadSecure(from: copyMeta, signingKey: encryptionKey, password: password, salt: kdfSalt)
             let backup = try openCollection(at: copy, metaURL: copyMeta)
             defer { try? backup.close() }
-            try backup.requireEveryRecordReadable()
+            try backup.validateRestoredContents()
             BlazeLogger.info("✅ Backup verified")
             return true
         } catch {
