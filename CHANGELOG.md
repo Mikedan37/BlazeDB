@@ -9,13 +9,16 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ## [2.8.3] - 2026-12-25
 
-Patch release with one fix.
+Patch release with one fix, and builds that work on the Swift Package Index.
 
 ### Fixed
 
 - **Decoding an unreadable value inside a nested array no longer loops forever.** `BlazeDocumentField` kept retrying the same array element when none of its types could read it, and added a value to memory each time. The process grew until the system ran out of memory. It now throws `DecodingError.dataCorrupted` ([#635](https://github.com/Mikedan37/BlazeDB/pull/635)).
 
-**Affected versions:** 2.7.1 to 2.8.2. Versions up to 2.7.0 do not have this loop.
+- **The whole package builds for Android**, not only the Kotlin bridge ([#677](https://github.com/Mikedan37/BlazeDB/pull/677)).
+- **The Swift Package Index can build BlazeDB for every Apple platform.** The old Xcode project in the root is gone, because the index built that project instead of the package. Open the folder in Xcode as a package ([#657](https://github.com/Mikedan37/BlazeDB/pull/657)).
+
+**Versions affected by the endless loop:** 2.7.1 to 2.8.2. Versions up to 2.7.0 do not have this loop.
 
 **When it happens:** the input is JSON that holds an array inside an array, and the inner array has a value that Swift cannot read, such as a number too large for a `Double` (`[[1e999]]`). BlazeDB decodes JSON like this when it restores a dump, restores an incremental backup, opens records in the old JSON format, or loads sync state. BlazeDB does not write such values itself, so the input has to be damaged or made elsewhere. Someone who can give an application a dump to restore could use it to exhaust memory.
 

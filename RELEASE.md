@@ -3,7 +3,7 @@
 **Tag:** `v2.8.3`  
 **Date:** 2026-12-25
 
-Patch release with one fix. Update if your application restores dumps or backups, or opens records in the old JSON format.
+Patch release with one fix, and builds that work on the Swift Package Index for every Apple platform and for Android. Update if your application restores dumps or backups, or opens records in the old JSON format.
 
 ## The defect
 
@@ -28,7 +28,7 @@ Files, dumps and backups that 2.8.2 could read are read the same way. The storag
 - `UnreadableArrayElementTests` covers the defect. It fails on 2.8.2 and passes on 2.8.3, and ends by itself on both: its decoder stops after 100 looks at the same element.
 - Checked with the command line tools of both versions: each opens the database of the other and verifies and restores its dump. A dump with an unreadable value makes 2.8.2 run without end, and 2.8.3 refuses it at once.
 
-This release changes four lines of product code.
+The fix is four lines of product code. The rest is for builds: Android imports in four files, the settings for the Swift Package Index, and the old Xcode project in the root is removed. Open the folder in Xcode as a package.
 
 ## Install
 

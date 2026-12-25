@@ -92,9 +92,41 @@ install_android_sdk() {
     exit 1
   fi
 
-  if ! swift sdk list 2>/dev/null | grep -qx "$BLAZEDB_ANDROID_SDK_NAME"; then
+  local sdk_list
+  if ! sdk_list="$(swift sdk list 2>&1)"; then
+    echo "error: failed to list installed Swift SDKs" >&2
+    printf '%s\n' "$sdk_list" >&2
+    return 1
+  fi
+
+  if ! grep -Fxq -- "$BLAZEDB_ANDROID_SDK_NAME" <<< "$sdk_list"; then
+    local base bundle_dir sdk_root ndk_name
+    ndk_name="android-ndk-$BLAZEDB_ANDROID_NDK_VERSION"
+    # A partial cache restore can leave an unregistered bundle directory; SwiftPM refuses to install the same name.
+    for base in \
+      "${HOME}/.config/swiftpm/swift-sdks" \
+      "${HOME}/.swiftpm/swift-sdks" \
+      "${HOME}/Library/org.swift.swiftpm/swift-sdks"; do
+      bundle_dir="$base/${BLAZEDB_ANDROID_SDK_ARTIFACT%.tar.gz}"
+      if [[ -d "$bundle_dir" ]]; then
+        # Keep the restored NDK in the artifact cache while SwiftPM replaces its bundle.
+        if [[ -d "$bundle_dir/swift-android/$ndk_name" && ! -d "$swift_android/$ndk_name" ]]; then
+          mv "$bundle_dir/swift-android/$ndk_name" "$swift_android/"
+          echo ">>> Preserved Android NDK at $swift_android/$ndk_name"
+        fi
+        rm -rf "$bundle_dir"
+        echo ">>> Removed unregistered Android Swift SDK bundle at $bundle_dir"
+      fi
+    done
     echo ">>> Registering Android Swift SDK with SwiftPM"
     swift sdk install "$tarball_path" --checksum "$BLAZEDB_ANDROID_SDK_CHECKSUM"
+    if [[ -d "$swift_android/$ndk_name" ]]; then
+      sdk_root="$(resolve_android_sdk_root)"
+      if [[ ! -d "$sdk_root/$ndk_name" ]]; then
+        mv "$swift_android/$ndk_name" "$sdk_root/"
+        echo ">>> Restored Android NDK at $sdk_root/$ndk_name"
+      fi
+    fi
   fi
 }
 
@@ -265,5 +297,10 @@ rm -rf .build
 echo ">>> Cross-compile BlazeDBAndroidBridge for arm64 + x86_64 (CI emulator uses x86_64 on Linux KVM)"
 cross_compile_blazedb_for_triple "$BLAZEDB_ANDROID_SWIFT_TRIPLE"
 cross_compile_blazedb_for_triple "$BLAZEDB_ANDROID_SWIFT_TRIPLE_X86_64"
+
+# The Swift Package Index builds every target, not only the bridge. Without this step
+# a target that does not compile for Android is only noticed there, after a release.
+echo ">>> Build the whole package for $BLAZEDB_ANDROID_SWIFT_TRIPLE"
+swift build --swift-sdk "$BLAZEDB_ANDROID_SWIFT_TRIPLE"
 
 echo ">>> Android cross-compile: ok"
