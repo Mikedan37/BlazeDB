@@ -36,7 +36,7 @@ public class QueryOptimizer {
     
     /// Extract filter fields from query filters
     /// Uses the tracked filterFields from QueryBuilder if available, otherwise falls back to heuristic
-    private static func extractFilterFields(from query: QueryBuilder, collection: DynamicCollection) -> Set<String> {
+    private static func extractFilterFields(from query: QueryBuilder, indexes: [String: Int]) -> Set<String> {
         // Use tracked filter fields from QueryBuilder (most accurate)
         if !query.filterFields.isEmpty {
             return query.filterFields
@@ -44,9 +44,9 @@ public class QueryOptimizer {
         
         // Fallback: Try to infer fields from index structure (heuristic)
         var filterFields: Set<String> = []
-        if !query.filters.isEmpty && !collection.secondaryIndexes.isEmpty {
+        if !query.filters.isEmpty && !indexes.isEmpty {
             // Extract field names from index keys
-            for indexName in collection.secondaryIndexes.keys {
+            for indexName in indexes.keys {
                 let fields = indexName.components(separatedBy: "+")
                 filterFields.formUnion(fields)
             }
@@ -61,11 +61,10 @@ public class QueryOptimizer {
     /// Otherwise, assume higher selectivity (range queries or low cardinality)
     private static func estimateSelectivity(
         indexName: String,
-        collection: DynamicCollection,
+        indexes: [String: Int],
         totalRecords: Int
     ) -> Double {
-        let index = collection.secondaryIndexes[indexName]
-        let uniqueKeys = index?.count ?? 0
+        let uniqueKeys = indexes[indexName] ?? 0
         
         if uniqueKeys == 0 || totalRecords == 0 {
             return 1.0  // Full scan
@@ -102,7 +101,8 @@ public class QueryOptimizer {
         
         // Analyze query to determine best plan
         let filters = query.filters
-        let hasIndexes = !collection.secondaryIndexes.isEmpty
+        let indexes = collection.indexKeyCounts
+        let hasIndexes = !indexes.isEmpty
         let hasLimit = query.limitValue != nil
         let limitValue = query.limitValue ?? estimatedRecordCount
         
@@ -111,11 +111,11 @@ public class QueryOptimizer {
         if query.shouldForceIndexSelection, let hint = indexHints.first {
             // User explicitly forced an index - use it unconditionally
             let indexName = hint.indexName
-            if collection.secondaryIndexes[indexName] != nil {
+            if indexes[indexName] != nil {
                 BlazeLogger.debug("🔍 [OPTIMIZER] FORCE INDEX '\(indexName)' honored")
                 let selectivity = estimateSelectivity(
                     indexName: indexName,
-                    collection: collection,
+                    indexes: indexes,
                     totalRecords: estimatedRecordCount
                 )
                 return QueryPlan(
@@ -136,11 +136,11 @@ public class QueryOptimizer {
         // Apply index hints as preference (but don't force)
         if !indexHints.isEmpty {
             for hint in indexHints {
-                if collection.secondaryIndexes[hint.indexName] != nil {
+                if indexes[hint.indexName] != nil {
                     // Give hinted indexes a cost advantage (50% discount)
                     let selectivity = estimateSelectivity(
                         indexName: hint.indexName,
-                        collection: collection,
+                        indexes: indexes,
                         totalRecords: estimatedRecordCount
                     )
                     let resultCount = Double(estimatedRecordCount) * selectivity
@@ -157,12 +157,11 @@ public class QueryOptimizer {
         }
         
         if hasIndexes {
-            let filterFields = extractFilterFields(from: query, collection: collection)
-            BlazeLogger.debug("🔍 [OPTIMIZER] Filter fields: \(filterFields), Available indexes: \(collection.secondaryIndexes.keys)")
+            let filterFields = extractFilterFields(from: query, indexes: indexes)
+            BlazeLogger.debug("🔍 [OPTIMIZER] Filter fields: \(filterFields), Available indexes: \(indexes.keys)")
             
-            for (indexName, indexData) in collection.secondaryIndexes {
+            for (indexName, uniqueKeys) in indexes {
                 let indexFields = indexName.components(separatedBy: "+")
-                let uniqueKeys = indexData.count
                 
                 // Check if any filter fields match index fields
                 let matches = !filterFields.isDisjoint(with: Set(indexFields))
@@ -174,7 +173,7 @@ public class QueryOptimizer {
                     // Result retrieval: O(m) where m = selectivity * n
                     let selectivity = estimateSelectivity(
                         indexName: indexName,
-                        collection: collection,
+                        indexes: indexes,
                         totalRecords: estimatedRecordCount
                     )
                     let resultCount = Double(estimatedRecordCount) * selectivity
@@ -217,7 +216,7 @@ public class QueryOptimizer {
             // Use index (only if 20% better than sequential)
             let selectivity = estimateSelectivity(
                 indexName: index,
-                collection: collection,
+                indexes: indexes,
                 totalRecords: estimatedRecordCount
             )
             return QueryPlan(
@@ -260,7 +259,7 @@ public class QueryOptimizer {
     
     /// Get estimated record count (would use statistics in production)
     static func estimateRecordCount(collection: DynamicCollection) -> Int {
-        return collection.indexMap.count
+        return collection.queue.sync { collection.indexMap.count }
     }
 }
 
