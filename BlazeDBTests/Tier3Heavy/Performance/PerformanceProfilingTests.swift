@@ -43,7 +43,7 @@ final class PerformanceProfilingTests: XCTestCase {
     // MARK: - Profiling Infrastructure
     
     /// Profile with all metrics (Apple XCTest metrics; Linux runs the workload once without XCTMetric APIs)
-    private func profileWithMetrics(name: String, block: () throws -> Void) rethrows {
+    private func profileWithMetrics(name: String, fullSizeIterations: Int = 5, block: () throws -> Void) rethrows {
         #if os(Linux)
         try block()
         #else
@@ -61,7 +61,7 @@ final class PerformanceProfilingTests: XCTestCase {
             ]
 
         let options = XCTMeasureOptions()
-        options.iterationCount = small ? 1 : 5
+        options.iterationCount = small ? 1 : fullSizeIterations
 
         measure(metrics: metrics, options: options) {
             try? block()
@@ -397,7 +397,9 @@ final class PerformanceProfilingTests: XCTestCase {
         #else
         let count = small ? 10_000 : 50_000
         #endif
-        try profileWithMetrics(name: "Memory Usage Large Batch") {
+        // One iteration: each one adds its records to the same database, and insertMany compares every new record with
+        // all the others. Five iterations (250,000 records) had not finished after 40 minutes.
+        try profileWithMetrics(name: "Memory Usage Large Batch", fullSizeIterations: 1) {
             let records = (0..<count).map { i in
                 BlazeDataRecord([
                     "index": .int(i),
