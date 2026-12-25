@@ -112,6 +112,7 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
             var isNumericVector = true
 
             while !unkeyed.isAtEnd {
+                let index = unkeyed.currentIndex
                 let nested: BlazeDocumentField
                 if let decoded = try? unkeyed.decode(BlazeDocumentField.self) {
                     nested = decoded
@@ -125,6 +126,9 @@ public enum BlazeDocumentField: Codable, Equatable, Hashable, Sendable {
                     nested = .string(stringValue)
                 } else if (try? unkeyed.decodeNil()) == true {
                     nested = .null
+                } else if unkeyed.currentIndex == index {
+                    // A failed decode does not move on. Without this the loop never ends and fills memory.
+                    throw DecodingError.dataCorruptedError(in: unkeyed, debugDescription: "Unreadable value in array")
                 } else {
                     nested = .null
                 }

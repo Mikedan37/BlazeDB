@@ -1,36 +1,41 @@
-# BlazeDB v2.8.2
+# BlazeDB v2.8.3
 
-**Tag:** `v2.8.2`  
-**Date:** 2026-08-31
+**Tag:** `v2.8.3`  
+**Date:** 2026-12-25
 
-Patch release since 2.8.1. Lots of contributor commits landed: cache isolation, RLS holes closed, safer CLI passwords, docs that match the real KDF story, and CI that is less flaky on GitHub runners.
+Patch release with one fix. Update if your application restores dumps or backups, or opens records in the old JSON format.
 
-C ABI is unchanged. Same `blazedb.h`, same packaging story as 2.8.1 (dynamic `BlazeDBC` + optional static product).
+## The defect
 
-## Highlights
+Decoding an array inside an array never ended when the inner array held a value that Swift cannot read, such as `[[1e999]]`. Each pass added a value to memory, so the process kept growing until it was stopped or the system ran out. In a test with the 2.8.2 command line tool, reading a dump with one such value had not ended after 60 seconds and memory was still growing.
 
-- Async query cache invalidates on writes (no more stale `queryAsync` after update)
-- Doctor probe cleanup is durable before exit
-- LazyField / JOIN / query cache isolation across DB instances
-- RANK() ties fixed
-- RLS gaps closed on graph/update/stats paths
-- CLI prefers `BLAZEDB_PASSWORD` over argv
-- Sensitive file perms + less secret logging
-- Docs tell the truth about PBKDF2
+| | |
+|---|---|
+| Affected | 2.7.1 to 2.8.2 |
+| Not affected | 2.7.0 and earlier |
+| Reached through | dump restore, incremental backup restore, records in the old JSON format, sync state |
+| Needs | damaged input, or input made outside BlazeDB. BlazeDB does not write such values itself |
+| Now | the decode throws `DecodingError.dataCorrupted` |
+| Workaround on older versions | do not restore dumps or backups from sources you do not trust |
 
-## Validation on this tag tip
+## Compatibility
 
-- PR Gate green on `d104cf5f` (macOS, Linux Tier0, Apple/Android/KMM)
-- Nightly Confidence green on the same commit (Tier1 Linux, Tier2, Tier0 TSan, README, clean checkout)
+Files, dumps and backups that 2.8.2 could read are read the same way. The storage format, the Swift API and the C ABI (`blazedb.h`) are unchanged.
 
-Deep Validation weekly was still red on an older SHA before the CI de-flake. Default release workflow does not require that lane.
+## Validation
+
+- Tier 0, Tier 1 and Tier 2 pass on macOS (Apple silicon).
+- `UnreadableArrayElementTests` covers the defect. It fails on 2.8.2 and passes on 2.8.3, and ends by itself on both: its decoder stops after 100 looks at the same element.
+- Checked with the command line tools of both versions: each opens the database of the other and verifies and restores its dump. A dump with an unreadable value makes 2.8.2 run without end, and 2.8.3 refuses it at once.
+
+This release changes four lines of product code.
 
 ## Install
 
 SwiftPM:
 
 ```swift
-.package(url: "https://github.com/Mikedan37/BlazeDB.git", from: "2.8.2")
+.package(url: "https://github.com/Mikedan37/BlazeDB.git", from: "2.8.3")
 ```
 
 Checkout + build:
@@ -38,16 +43,12 @@ Checkout + build:
 ```bash
 git clone https://github.com/Mikedan37/BlazeDB.git
 cd BlazeDB
-git checkout v2.8.2
+git checkout v2.8.3
 swift build -c release
 ```
-
-## Thanks
-
-Nitjsefnie, Vedant Madane, Peter Z, yu010101, jlonsdalen, and everyone who filed issues and reviewed. Appreciate you.
 
 ## Full changelog
 
 See [CHANGELOG.md](CHANGELOG.md) for the detailed list, and compare:
 
-https://github.com/Mikedan37/BlazeDB/compare/v2.8.1...v2.8.2
+https://github.com/Mikedan37/BlazeDB/compare/v2.8.2...v2.8.3

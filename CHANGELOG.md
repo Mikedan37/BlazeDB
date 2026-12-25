@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 Embeddable **C ABI** ships in the same **2.x** version stream as the Swift package (starting with **2.8.0**).
 
+## [2.8.3] - 2026-12-25
+
+Patch release with one fix.
+
+### Fixed
+
+- **Decoding an unreadable value inside a nested array no longer loops forever.** `BlazeDocumentField` kept retrying the same array element when none of its types could read it, and added a value to memory each time. The process grew until the system ran out of memory. It now throws `DecodingError.dataCorrupted` ([#635](https://github.com/Mikedan37/BlazeDB/pull/635)).
+
+**Affected versions:** 2.7.1 to 2.8.2. Versions up to 2.7.0 do not have this loop.
+
+**When it happens:** the input is JSON that holds an array inside an array, and the inner array has a value that Swift cannot read, such as a number too large for a `Double` (`[[1e999]]`). BlazeDB decodes JSON like this when it restores a dump, restores an incremental backup, opens records in the old JSON format, or loads sync state. BlazeDB does not write such values itself, so the input has to be damaged or made elsewhere. Someone who can give an application a dump to restore could use it to exhaust memory.
+
+**What does not change:** files, dumps and backups that 2.8.2 could read are read the same way. The storage format, the Swift API and the C ABI (`blazedb.h`) are unchanged.
+
+---
+
 ## [2.8.2] - 2026-08-31
 
 Patch release with a lot of contributor work since 2.8.1: cache isolation, RLS holes closed, CLI password handling, docs that match what the code actually does, and CI that stops flaking on shared runners.
