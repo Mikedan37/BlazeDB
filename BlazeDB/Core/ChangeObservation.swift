@@ -111,9 +111,11 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     /// Unregister an observer
     func unregisterObserver(id: UUID) {
         lock.lock()
-        observers.removeValue(forKey: id)
+        let removed = observers.removeValue(forKey: id)
         lock.unlock()
-        
+        // Freed only now: the closure can own a client, and closing that client can take this lock again.
+        withExtendedLifetime(removed) {}
+
         BlazeLogger.debug("Observer unregistered: \(id)")
     }
     
