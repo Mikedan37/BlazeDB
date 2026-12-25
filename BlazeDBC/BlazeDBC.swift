@@ -91,7 +91,8 @@ private func openFailure(for error: Error) -> OpenFailure {
     case BlazeDBError.passwordMismatch:
         return OpenFailure(
             code: 5,
-            message: "Wrong password: it is not the one this process last opened this database with."
+            message: "Wrong password, or the catalog (.meta) was altered, or the salt (.salt) was altered or is missing. "
+                + "These cannot be told apart."
         )
     case BlazeDBError.invalidData(let reason):
         // On open only the format-version check throws invalidData.
@@ -104,12 +105,6 @@ private func openFailure(for error: Error) -> OpenFailure {
 
     let ns = error as NSError
     switch ns.domain {
-    case "StorageLayout" where ns.code == 1 || ns.code == 9001: // no key made from the password fits the signature
-        return OpenFailure(
-            code: 5,
-            message: "Wrong password, or the catalog (.meta) was altered, or the salt (.salt) was altered or is missing. "
-                + "These cannot be told apart."
-        )
     case "StorageLayout":
         return OpenFailure(code: 3, message: error.localizedDescription)
     case "WriteAheadLog": // failed system calls

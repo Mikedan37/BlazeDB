@@ -9,8 +9,7 @@ import Crypto
 
 /// A database whose .meta uses the legacy v1 secure layout (no secureLayoutVersion, no signedPayload).
 ///
-/// Contract: Docs/Guarantees/SAFETY_MODEL.md:163-167, wrong password => "Database refuses to open".
-/// The error type is not pinned: the documented `authenticationFailed` does not exist.
+/// Contract: "Wrong Password" in Docs/Guarantees/SAFETY_MODEL.md.
 final class LegacyLayoutPasswordReproTests: XCTestCase {
     private let password = "LegacyLayoutOwner-2026!"
     private let recordCount = 5
@@ -41,7 +40,9 @@ final class LegacyLayoutPasswordReproTests: XCTestCase {
         XCTAssertThrowsError(
             try BlazeDBClient(name: "Legacy", fileURL: dbURL, password: "WrongPassword-456!"),
             "a wrong password must not open a v1-layout database"
-        )
+        ) { error in
+            guard case BlazeDBError.passwordMismatch = error else { return XCTFail("got \(error)") }
+        }
         XCTAssertEqual(try Data(contentsOf: meta), metaBefore, "a wrong-password open must not rewrite .meta")
 
         BlazeDBClient.clearCachedKey()

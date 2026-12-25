@@ -74,9 +74,9 @@ extension BlazeDBError {
         case .indexNotFound:
             return "Create the missing index for better performance, or use a different query."
         case .passwordTooWeak:
-            return "Use a stronger password (8+ chars, letters, numbers, special characters)."
+            return "Use 12 or more characters, with an uppercase letter, a lowercase letter and a number."
         case .passwordMismatch:
-            return "Provide the correct password, or call BlazeDBClient.clearSessionKeys() to force full re-authentication."
+            return "Use the password that the database was created with. Its .meta and .salt files must be the ones it was last used with."
         case .permissionDenied:
             return "Check file permissions and app sandbox entitlements. On Linux, ensure directory is writable (chmod 755)."
         case .databaseLocked:

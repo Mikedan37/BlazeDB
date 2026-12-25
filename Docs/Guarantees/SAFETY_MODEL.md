@@ -177,13 +177,13 @@ The reason tells damage (`damaged`, `authenticationFailed`) from a record this v
 ### Wrong Password
 
 **What happens:**
-- Database refuses to open
-- Error: `BlazeDBError.authenticationFailed`
-- Clear message: "Invalid encryption key"
+- The database does not open, and none of its files change
+- Error: `BlazeDBError.passwordMismatch`
+- The error is the same when the `.meta` file next to the database was changed, or its `.salt` file was changed or lost. The password is checked with both, so BlazeDB cannot tell these apart
 
 **What to do:**
-- Use correct password
-- Or restore from unencrypted backup
+- Use the password that the database was created with
+- Restore `.meta` and `.salt` together with the database file when you put back a copy
 
 **Note:** BlazeDB cannot recover data with wrong password. Encryption is real.
 

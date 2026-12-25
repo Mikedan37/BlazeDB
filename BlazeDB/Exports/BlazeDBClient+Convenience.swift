@@ -44,7 +44,7 @@ extension BlazeDBClient {
     ///
     /// - Parameters:
     ///   - name: Database name (e.g., "MyApp", "UserData", "Cache")
-    ///   - password: Password for encryption (must be 8+ characters)
+    ///   - password: Password for encryption (12 or more characters, with an uppercase letter, a lowercase letter and a number)
     ///   - project: Optional project namespace (defaults to "Default")
     /// - Returns: A BlazeDBClient instance
     /// - Throws: BlazeDBError if initialization fails

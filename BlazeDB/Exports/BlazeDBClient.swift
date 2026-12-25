@@ -63,6 +63,8 @@ public enum BlazeDBError: Error, LocalizedError, CustomStringConvertible {
     case concurrentProcessAccessNotSupported(operation: String, path: URL? = nil)
     case corruptedData(location: String, reason: String)
     case passwordTooWeak(PasswordStrengthValidator.PolicyFailure)
+    /// The password does not open this database. Also thrown when its `.meta` file was changed, or its
+    /// `.salt` file was changed or lost: the password is checked with both, so these look the same.
     case passwordMismatch
     case invalidData(reason: String)
     case invalidInput(reason: String)
@@ -163,7 +165,7 @@ public enum BlazeDBError: Error, LocalizedError, CustomStringConvertible {
             return failure.userMessage
 
         case .passwordMismatch:
-            return "Password does not match the verified session for this database. Use the correct password or call clearSessionKeys() to force re-authentication."
+            return "Wrong password, or the .meta or .salt file of this database was changed or lost."
             
         case .invalidData(let reason):
             return "Invalid data: \(reason). Check input data format and types."
@@ -822,7 +824,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// - Parameters:
     ///   - name: A human-readable name for this database instance
     ///   - fileURL: The file system location where the database will be stored
-    ///   - password: Password used to derive the encryption key (must be 8+ characters)
+    ///   - password: Password used to derive the encryption key (12 or more characters, with an uppercase letter, a lowercase letter and a number)
     ///   - project: Optional project namespace (defaults to "Default")
     ///
     /// - Returns: A BlazeDBClient instance, or `nil` if initialization failed

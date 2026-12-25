@@ -234,14 +234,7 @@ private func validateDatabasePassword(path: String, password: String) -> Passwor
         if ns.code == 10 || message.localizedCaseInsensitiveContains("Concurrent process access") || message.localizedCaseInsensitiveContains("held by another process") {
             return .locked(message)
         }
-        if ns.domain == "StorageLayout" && ns.code == 1 {
-            return .signatureMismatch
-        }
-        if message.localizedCaseInsensitiveContains("signature verification failed")
-            || message.localizedCaseInsensitiveContains("signing key mismatch")
-            || message.localizedCaseInsensitiveContains("metadata may have been tampered with") {
-            return .signatureMismatch
-        }
+        if case BlazeDBError.passwordMismatch = error { return .signatureMismatch }
         return .invalid
     }
 }
@@ -295,7 +288,7 @@ private func resolvePasswordForDatabase(path: String, masterMode: Bool, fallback
 
     if fallbackPrompt {
         if sawSignatureMismatch {
-            print("⚠️ Found candidate credentials, but metadata signature verification failed for this database. Using wrong password can trigger this; enter the correct DB password to continue.")
+            print("⚠️ Found a saved password, but it does not open this database.")
         }
         print("No saved or project-resolved password found. Enter DB password:")
         let prompted = try readValidatedPasswordOrCancel()
