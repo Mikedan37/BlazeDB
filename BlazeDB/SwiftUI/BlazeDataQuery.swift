@@ -214,7 +214,7 @@ public final class BlazeQueryObserver: ObservableObject {
         refreshSink.attach(self)
 
         // Subscribe to DB change events so wrappers refresh on writes without polling.
-        self.changeObserverToken = db.observe { [refreshSink] _ in
+        self.changeObserverToken = db.observeForRefresh { [refreshSink] in
             refreshSink.notifyChange()
         }
     }
@@ -257,9 +257,7 @@ public final class BlazeQueryObserver: ObservableObject {
                     case .lessThanOrEqual:
                         query = query.where(filter.field, lessThanOrEqual: filter.value)
                     case .contains:
-                        if let stringValue = filter.value.stringValue {
-                            query = query.where(filter.field, contains: stringValue)
-                        }
+                        query = query.where(filter.field, contains: filter.value)
                     }
                 }
 

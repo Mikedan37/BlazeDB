@@ -204,14 +204,19 @@ public final class DynamicCollection {
     /// Every single step was durable when it returned, so the catalog in memory is right as it is. Records the
     /// write added are deleted again. Updates and deletes it made stay: the old contents are gone, and
     /// listing a deleted record again would hand its pages to the next insert while the catalog names them.
-    internal func undoFailedWrite(backTo backup: [UUID: [Int]]) {
+    ///
+    /// Returns whether it deleted a record.
+    internal func undoFailedWrite(backTo backup: [UUID: [Int]]) -> Bool {
+        var deletedAny = false
         for id in indexMap.keys where backup[id] == nil {
             do {
                 try _deleteNoSync(id: id)
+                deletedAny = true
             } catch {
                 BlazeLogger.error("Could not remove \(id) after the write that added it failed: \(error)")
             }
         }
+        return deletedAny
     }
 
     /// Whether every page the catalog names for this record is empty. That is what 2.8.2 left when it was
@@ -1143,11 +1148,6 @@ public final class DynamicCollection {
 
                 countChange()
                 
-                // Clear fetchAll cache after write
-                #if !BLAZEDB_LINUX_CORE
-                clearFetchAllCache()
-                #endif
-                
                 // NEW: Update search index if enabled
                 #if !BLAZEDB_LINUX_CORE
                 let record = BlazeDataRecord(document)
@@ -1623,6 +1623,19 @@ public final class DynamicCollection {
             }
         }
         
+        /// Removes the id from the entry that `record` has in each secondary index. Call it as a writer.
+        private func removeFromSecondaryIndexes(id: UUID, record: BlazeDataRecord) {
+            // Changed in place, over a copy of the names: a second reference to an index would make
+            // the change copy all of it.
+            for compound in Array(secondaryIndexes.keys) {
+                let key = CompoundIndexKey.fromFields(record.storage, fields: compound.components(separatedBy: "+"))
+                secondaryIndexes[compound]?[key]?.remove(id)
+                if secondaryIndexes[compound]?[key]?.isEmpty == true {
+                    secondaryIndexes[compound]?.removeValue(forKey: key)
+                }
+            }
+        }
+
         internal func _deleteNoSync(id: UUID, record: BlazeDataRecord? = nil) throws {
             // Capture a snapshot of indexMap to avoid concurrent modification issues
             // This prevents crashes when indexMap is being modified by other threads
@@ -1643,27 +1656,9 @@ public final class DynamicCollection {
                 // OPTIMIZATION: Only fetch record if we have indexes to update
                 let recordToUse = record ?? (try? _fetchNoSync(id: id))
                 
-                if !secondaryIndexes.isEmpty, let record = recordToUse {
-                    let oldDoc = record.storage
-                    for (compound, _) in secondaryIndexes {
-                        let fields = compound.components(separatedBy: "+")
-                        let oldKey = CompoundIndexKey.fromFields(oldDoc, fields: fields)
-                        if var inner = secondaryIndexes[compound] {
-                            if var set = inner[oldKey] {
-                                set.remove(id)
-                                if set.isEmpty {
-                                    inner.removeValue(forKey: oldKey)
-                                } else {
-                                    inner[oldKey] = set
-                                }
-                                secondaryIndexes[compound] = inner
-                            }
-                        }
-                    }
-                }
-                
-                // Deindex from B-tree indexes
                 if let record = recordToUse {
+                    removeFromSecondaryIndexes(id: id, record: record)
+                    // Deindex from B-tree indexes
                     btreeIndexManager.deindexRecord(id: id, fields: record.storage)
                 }
                 
@@ -1708,11 +1703,6 @@ public final class DynamicCollection {
                 
                 // Invalidate cache (record was deleted)
                 recordCache.remove(id: id)
-                
-                // Clear fetchAll cache to ensure consistency
-                #if !BLAZEDB_LINUX_CORE
-                clearFetchAllCache()
-                #endif
                 
                 countChange()
                 // Only save the catalog periodically: the delete itself is durable in the WAL.
@@ -1767,9 +1757,12 @@ public final class DynamicCollection {
                     // Trigger automatic GC (Phase 4)
                     gcManager.onTransactionCommit()
                     
-                    // Deindex from B-tree indexes before removing from indexMap
-                    // Get the record fields if we have them, otherwise fetch
-                    if let recordToDeindex = record ?? (try? _fetchNoSync(id: id)) {
+                    // Remove from the indexes before removing from indexMap, which the fetch needs.
+                    // `record` was read before this write, so the secondary indexes can have the id
+                    // under newer values. With such indexes it is only the fallback for the stored record.
+                    let known = secondaryIndexes.isEmpty ? record : nil
+                    if let recordToDeindex = known ?? (try? _fetchNoSync(id: id)) ?? record {
+                        removeFromSecondaryIndexes(id: id, record: recordToDeindex)
                         btreeIndexManager.deindexRecord(id: id, fields: recordToDeindex.storage)
                     }
                     
@@ -1931,7 +1924,7 @@ public final class DynamicCollection {
                 }
 
                 store.close(keepingWAL: flushError != nil)
-                RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
+                releaseCaches()
                 password = nil
                 closed = true
                 if let flushError { throw flushError }
@@ -1950,13 +1943,25 @@ public final class DynamicCollection {
         // Synchronous vacuum closes the store while it already owns this queue. Release the
         // entry we own and mark closed, so no later deinit can evict a replacement's entry.
         internal func releaseAfterDirectStoreClose() {
-            RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
+            releaseCaches()
             closed = true
+        }
+
+        /// The caches live outside this object, and would keep its records in memory after it is gone.
+        private func releaseCaches() {
+            RecordCache.release(forDatabase: store.fileURL.path, token: cacheOwnerToken)
+            #if !BLAZEDB_LINUX_CORE
+            clearFetchAllCache()
+            #endif
         }
         
         private func countChange() {
             unsavedChanges += 1
             changesInLog += 1
+            // Here, so that no kind of write can forget it.
+            #if !BLAZEDB_LINUX_CORE
+            clearFetchAllCache()
+            #endif
         }
 
         /// Saves the catalog and empties the WAL after every `metadataFlushThreshold` changes. That
@@ -2040,13 +2045,15 @@ public final class DynamicCollection {
         
         /// Dumps the raw CBOR data for each page index in the collection.
         public func rawDump() throws -> [Int: Data] {
-            var result: [Int: Data] = [:]
-            for (_, pageIndices) in indexMap {
-                guard let firstPageIndex = pageIndices.first else { continue }
-                let data = try store.readPageWithOverflow(index: firstPageIndex)
-                result[firstPageIndex] = data
+            try queue.sync {
+                try requireOpen()
+                var result: [Int: Data] = [:]
+                for (_, pageIndices) in indexMap {
+                    guard let firstPageIndex = pageIndices.first else { continue }
+                    result[firstPageIndex] = try store.readPageWithOverflow(index: firstPageIndex)
+                }
+                return result
             }
-            return result
         }
         
         /// Soft-deletes a record by marking it as deleted.
@@ -2079,7 +2086,9 @@ public final class DynamicCollection {
 
         /// Permanently removes the specified soft-deleted records. Passing nil
         /// preserves the public API's "purge all" behavior.
-        internal func purge(ids: Set<UUID>?) throws {
+        ///
+        /// `onDelete` is called after each delete, because the deletes stay when this throws at the end.
+        internal func purge(ids: Set<UUID>?, onDelete: (UUID) -> Void = { _ in }) throws {
             try queue.sync(flags: .barrier) {
                 // Use snapshot to avoid concurrent modification issues
                 // Note: We're in a barrier block, but still use snapshot for safety
@@ -2092,6 +2101,7 @@ public final class DynamicCollection {
                         if let record = try _fetchNoSync(id: id),
                            let isDeleted = record.storage["isDeleted"]?.boolValue, isDeleted {
                             try _deleteNoSync(id: id)
+                            onDelete(id)
                         }
                     } catch {
                         // CRITICAL: Collect errors instead of silently suppressing them
@@ -2506,6 +2516,14 @@ public final class DynamicCollection {
         
         /// Get total count of records without loading them all
         /// - Returns: Total number of records in the collection
+        /// The name of every index and how many keys it has.
+        ///
+        /// Queries use this instead of `secondaryIndexes`: writes change that on `queue`, and reading it at the
+        /// same moment can crash. Do not call it on `queue`.
+        internal var indexKeyCounts: [String: Int] {
+            queue.sync { secondaryIndexes.mapValues(\.count) }
+        }
+
         public func count() -> Int {
             // MVCC Path: Use indexMap as source of truth (it's updated on every insert/delete)
             // The version manager is for MVCC isolation, but indexMap tracks what's actually in the DB

@@ -117,7 +117,7 @@ extension BlazeDBClient {
                 pageCount = Int(fileSize / 4096) // Approximate
             }
             // Fallback index count from collection (read-only access)
-            indexCount = collection.secondaryIndexes.count
+            indexCount = collection.indexKeyCounts.count
         }
         
         // Get WAL size if exists

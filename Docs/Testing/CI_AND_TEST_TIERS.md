@@ -86,14 +86,14 @@ In short: the nightly workflow optimizes for coverage visibility and time-to-sig
 
 - **Secondary (blocking):** `Apple platforms — cross-compile BlazeDBCore`
 - Runner: `macos-15`; uses **Xcode’s** `swift` (same constraint as the primary macOS job — OSS Swift breaks Apple SDK cross-compilation).
-- Runs `./Scripts/ci-apple-cross-compile.sh`: compile-only `swift build --target BlazeDBCore` for **iOS** (simulator + device), **watchOS** (simulator + device), and **tvOS** (simulator + device). **visionOS** (device) is built with `xcodebuild`, because SwiftPM cannot build for its triples yet. All of them block the pull request. The script asserts `Package.swift` `platforms:` are covered — add targets there when Apple ships another OS.
+- Runs `./Scripts/ci-apple-cross-compile.sh`: compile-only `swift build --target BlazeDBCore` for **iOS** (simulator + device), **watchOS** (simulator + device), and **tvOS** (simulator + device). Then it repeats the builds of the [Swift Package Index](https://swiftpackageindex.com/Mikedan37/BlazeDB/builds) with `xcodebuild`, using the scheme named in `.spi.yml`, for **iOS**, **macOS**, **tvOS**, **watchOS** and **visionOS**. SwiftPM alone does not notice a wrong scheme or a stray Xcode project in the root, and cannot build for visionOS at all. All of them block the pull request. The script asserts `Package.swift` `platforms:` are covered — add targets there when Apple ships another OS.
 - **Compile-only:** no XCTest or simulator runtime in this job. macOS-hosted Tier0/Tier1 remain the behavioral gate; optional Phase 2 is nightly iOS Simulator Tier0 after this lane is stable.
 
 - **Secondary (blocking):** `Android — Cross-Compile`
 - Runner: `ubuntu-22.04`
 - OSS Swift **6.3.2** via `./Scripts/install-android-swift.sh` (must match Android SDK bundle in `Scripts/android-swift-config.sh` — **not** Xcode Swift)
 - Caches `.build`, `~/.swiftpm/swift-sdks`, and NDK under the SDK bundle
-- Runs `./Scripts/ci-android-cross-compile.sh` (arm64 + x86_64 `libBlazeDBAndroidBridge.so`)
+- Runs `./Scripts/ci-android-cross-compile.sh` (arm64 + x86_64: `libBlazeDBAndroidBridge.so`, then the whole package, as the Swift Package Index builds it, and a check that all four library products are there)
 - Verifies both `.build/aarch64-unknown-linux-android28/debug/` and `.build/x86_64-unknown-linux-android28/debug/` bridge libs
 - **KMM Android compile-only (Linux):** Java 17 + `./Scripts/setup-android-gradle-sdk-linux.sh`, then `./gradlew :shared:compileDebugKotlinAndroid`. Uploads native libs for downstream KMM jobs.
 - **`KMM Android — x86_64 Emulator Runtime`:** Job `kmm-android-emulator` — `ubuntu-latest` + Linux KVM + `reactivecircus/android-emulator-runner` (`arch: x86_64`) + `./Scripts/ci-kmm-android-emulator-smoke.sh` (`connectedDebugAndroidTest` with `-PBLAZEDB_ANDROID_ABIS=x86_64`).

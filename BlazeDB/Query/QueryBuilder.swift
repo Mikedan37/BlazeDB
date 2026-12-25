@@ -220,6 +220,13 @@ public final class QueryBuilder: @unchecked Sendable {
         return self
     }
     
+    /// `contains` compares text. A value that is not text is contained in none, so nothing matches.
+    internal func `where`(_ field: String, contains value: BlazeDocumentField) -> QueryBuilder {
+        if let text = value.stringValue { return self.where(field, contains: text) }
+        BlazeLogger.warn("The filter '\(field) contains' needs text, so it matches nothing")
+        return self.where { _ in false }
+    }
+
     /// Filter records where field contains value (for strings)
     @discardableResult
     public func `where`(_ field: String, contains substring: String) -> QueryBuilder {
@@ -511,6 +518,10 @@ public final class QueryBuilder: @unchecked Sendable {
     /// Internal: Execute standard query (non-deprecated).
     /// Routes through `QueryBuilder.standardQueryExecutor` (LegacyQueryExecutor by default).
     private func _executeStandard() throws -> [BlazeDataRecord] {
+        try _executeStandard(offset: offsetValue, limit: limitValue)
+    }
+
+    private func _executeStandard(offset: Int, limit: Int?) throws -> [BlazeDataRecord] {
         guard collection != nil else {
             BlazeLogger.error("Query execution failed: Collection has been deallocated")
             throw BlazeDBError.invalidData(reason: "Query builder's collection has been deallocated. Recreate the query from a live database.")
@@ -526,8 +537,8 @@ public final class QueryBuilder: @unchecked Sendable {
             },
             filters: filters,
             sortOperations: sortOperations,
-            offset: offsetValue,
-            limit: limitValue
+            offset: offset,
+            limit: limit
         )
 
         return try Self.standardQueryExecutor.execute(request).records
@@ -601,7 +612,7 @@ public final class QueryBuilder: @unchecked Sendable {
         // Step 3: Apply sorts on joined records
         if !sortOperations.isEmpty {
             BlazeLogger.debug("Sorting joined results by \(sortOperations.count) field(s)")
-            joinedResults = applySortsToJoined(joinedResults)
+            joinedResults = sortOperations.sorted(joinedResults)
         }
         
         // Step 4: Apply offset
@@ -843,49 +854,6 @@ public final class QueryBuilder: @unchecked Sendable {
 
     internal static func isSoftDeleted(_ record: BlazeDataRecord) -> Bool {
         record.storage["isDeleted"]?.boolValue == true
-    }
-    
-    private func applySorts(to records: [BlazeDataRecord]) -> [BlazeDataRecord] {
-        return records.sorted { (left: BlazeDataRecord, right: BlazeDataRecord) -> Bool in
-            for sortOp in sortOperations {
-                let leftValue = left.storage[sortOp.field]
-                let rightValue = right.storage[sortOp.field]
-                
-                // Handle nil values (nil sorts last)
-                if leftValue == nil && rightValue == nil { continue }
-                if leftValue == nil { return false }
-                if rightValue == nil { return true }
-                
-                // Compare values
-                if leftValue == rightValue { continue }
-                
-                guard let lv = leftValue, let rv = rightValue else { continue }
-                let comparison = compareFields(lv, .lessThan, rv)
-                return sortOp.descending ? !comparison : comparison
-            }
-            return false
-        }
-    }
-    
-    private func applySortsToJoined(_ records: [JoinedRecord]) -> [JoinedRecord] {
-        return records.sorted { (left: JoinedRecord, right: JoinedRecord) -> Bool in
-            for sortOp in sortOperations {
-                // Check left record first, then right
-                let leftValue: BlazeDocumentField? = left.left.storage[sortOp.field] ?? left.right?.storage[sortOp.field]
-                let rightValue: BlazeDocumentField? = right.left.storage[sortOp.field] ?? right.right?.storage[sortOp.field]
-                
-                if leftValue == nil && rightValue == nil { continue }
-                if leftValue == nil { return false }
-                if rightValue == nil { return true }
-                
-                if leftValue == rightValue { continue }
-                
-                guard let lv = leftValue, let rv = rightValue else { continue }
-                let comparison = compareFields(lv, .lessThan, rv)
-                return sortOp.descending ? !comparison : comparison
-            }
-            return false
-        }
     }
     
     private func performJoin(records: [BlazeDataRecord], operation: JoinOperation) throws -> [JoinedRecord] {
@@ -1213,21 +1181,10 @@ extension QueryBuilder {
             throw BlazeDBError.invalidInput(reason: "Page must be >= 1 and size must be > 0")
         }
         
-        let skipCount = (page - 1) * size
-        
-        // Use existing offset/limit functionality
-        let originalOffset = offsetValue
-        let originalLimit = limitValue
-        
-        offsetValue = skipCount
-        limitValue = size
-        
-        defer {
-            offsetValue = originalOffset
-            limitValue = originalLimit
-        }
-        
-        let result = try execute()
-        return try result.records
+        // Only a plain query has pages of records. For the others `records` throws.
+        guard aggregations.isEmpty, joinOperations.isEmpty else { return try execute().records }
+        try validateQuery()
+        // Passed on, not set on this query: another thread can be reading a page of it too.
+        return try _executeStandard(offset: (page - 1) * size, limit: size)
     }
 }

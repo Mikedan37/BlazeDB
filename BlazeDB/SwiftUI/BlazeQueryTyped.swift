@@ -108,7 +108,7 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
     }
 
     private func subscribeToChanges(db: BlazeDBClient) {
-        changeObserverToken = db.observe { [refreshSink] _ in
+        changeObserverToken = db.observeForRefresh { [refreshSink] in
             refreshSink.notifyChange()
         }
     }
@@ -154,9 +154,7 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
                     case .lessThanOrEqual:
                         query = query.where(filter.field, lessThanOrEqual: filter.value)
                     case .contains:
-                        if let stringValue = filter.value.stringValue {
-                            query = query.where(filter.field, contains: stringValue)
-                        }
+                        query = query.where(filter.field, contains: filter.value)
                     }
                 }
                 

@@ -97,6 +97,26 @@ final class LegacyWALMidLogTests: XCTestCase {
         XCTAssertEqual(try reopened.readPage(index: 1), Data("waiting".utf8))
     }
 
+    /// The checksum of a page record covers only its data. The one of the commit covers the page number too.
+    func testAPageRecordWithAnotherPageNumberIsNotReplayed() throws {
+        for changed in 0..<3 {
+            let walURL = tempDir.appendingPathComponent("page-number-\(changed).wal")
+            try writeEntries((1...3).map { Data(repeating: UInt8($0), count: 32) }, to: walURL)
+            let stride = 16 + 32 + WriteAheadLog.commitRecordSize
+            try flipByte(at: changed * stride + 4, in: walURL)
+
+            let wal = try WriteAheadLog(logURL: walURL)
+            defer { wal.close() }
+            if changed == 2 {
+                XCTAssertEqual(try wal.replay().map(\.pageIndex), [0, 1], "like a torn last commit")
+            } else {
+                XCTAssertThrowsError(try wal.replay()) { error in
+                    guard case WALError.midLogCorruption = error else { return XCTFail("\(error)") }
+                }
+            }
+        }
+    }
+
     func testReplayStopsOnFinalCRCFailureWithoutATail() throws {
         let walURL = tempDir.appendingPathComponent("tail-crc.wal")
         try writeEntries([

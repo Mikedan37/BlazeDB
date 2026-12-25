@@ -76,18 +76,7 @@ extension QueryBuilder {
     /// Helper: Decode vector from data
     private func decodeVector(from data: Data) throws -> VectorEmbedding {
         // Simple implementation: assume data is array of floats
-        let count = data.count / MemoryLayout<Float>.size
-        var vector: VectorEmbedding = []
-        vector.reserveCapacity(count)
-        
-        data.withUnsafeBytes { bytes in
-            let floats = bytes.bindMemory(to: Float.self)
-            for i in 0..<count {
-                vector.append(floats[i])
-            }
-        }
-        
-        return vector
+        return data.floats()
     }
     
     /// Helper: Calculate cosine similarity

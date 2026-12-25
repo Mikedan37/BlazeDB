@@ -128,7 +128,7 @@ public final class BlazeTransaction {
         }
 
         if unified {
-            try _commitUnified()
+            try store.queue.sync(flags: .barrier) { try _commitUnified() }
         } else {
             try _commitLegacy()
         }
@@ -137,6 +137,7 @@ public final class BlazeTransaction {
 
     /// Unified commit: WAL writes → WAL commit (fsync) → pwrite pages → fsync main.
     /// The ordering invariant WAL-durable-before-page-write is enforced here.
+    /// Must be called under barrier on the store's `queue`.
     private func _commitUnified() throws {
         guard let dm = store.durabilityManager else {
             throw NSError(domain: "BlazeTransaction", code: 1010, userInfo: [
@@ -144,11 +145,14 @@ public final class BlazeTransaction {
             ])
         }
 
+        // Earlier unsynchronized writes go first, or they would overwrite these pages later.
+        try store._commitPendingUnifiedAutoTransactionIfNeededLocked()
+        try store._writeCommittedUnifiedPagesLocked()
+
         let stagedPages = context.pagesForUnifiedCommit().sorted { $0.key < $1.key }
 
         // Phase 1: Encrypt all pages and append to WAL
-        var encryptedBuffers: [(index: Int, buffer: Data)] = []
-        var deletedPageIDs: [Int] = []
+        var pages: [(index: Int, buffer: Data)] = []
         for (pageID, plaintext) in stagedPages {
             guard pageID >= 0 && pageID <= Int(UInt32.max) else {
                 throw NSError(
@@ -161,12 +165,12 @@ public final class BlazeTransaction {
             if plaintext.isEmpty {
                 // Delete operation — skip encryption, just record in WAL
                 try dm.appendDelete(transactionID: txID, pageIndex: pageIndex)
-                deletedPageIDs.append(pageID)
+                pages.append((index: pageID, buffer: Data(repeating: 0, count: store.pageSize)))
                 continue
             }
             let buffer = try store._encryptPageBuffer(plaintext: plaintext)
             try dm.appendWrite(transactionID: txID, pageIndex: pageIndex, data: buffer)
-            encryptedBuffers.append((index: pageID, buffer: buffer))
+            pages.append((index: pageID, buffer: buffer))
         }
 
         // Phase 2: WAL commit — this fsyncs the WAL. Durability guarantee.
@@ -175,12 +179,7 @@ public final class BlazeTransaction {
         state = .committed
 
         // Phase 3: Apply pages to the main file (WAL is now durable)
-        for pageID in deletedPageIDs {
-            try store._zeroMainFilePage(index: pageID)
-        }
-        for (pageID, buffer) in encryptedBuffers {
-            try store._writeEncryptedBuffer(index: pageID, buffer: buffer)
-        }
+        try store._writeCommittedUnifiedPagesLocked(adding: pages)
 
         // Phase 4: fsync main file
         try store.fileHandle.compatSynchronize()
