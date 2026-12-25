@@ -258,6 +258,35 @@ resolve_ndk_clang_binary() {
   return 1
 }
 
+# The library products of Package.swift that an Android app can link.
+ANDROID_LIBRARIES=(
+  libBlazeDBAndroidBridge.so
+  libBlazeDBC.so
+  libBlazeDBKMMBridgeStatic.a
+  libBlazeDBCStatic.a
+)
+
+# The Swift Package Index builds every target, not only the bridge. Without this step
+# a target that does not compile for Android is only noticed there, after a release.
+build_whole_package() {
+  local triple="$1"
+  local library
+  local missing=0
+
+  echo ">>> Build the whole package for $triple"
+  swift build --swift-sdk "$triple"
+
+  for library in "${ANDROID_LIBRARIES[@]}"; do
+    if [[ -s ".build/$triple/debug/$library" ]]; then
+      echo "    $library"
+    else
+      echo "error: $library was not built for $triple" >&2
+      missing=1
+    fi
+  done
+  return "$missing"
+}
+
 cross_compile_blazedb_for_triple() {
   local triple="$1"
   local ndk_clang ndk_clangxx
@@ -286,6 +315,8 @@ cross_compile_blazedb_for_triple() {
   swift build \
     --product BlazeDBAndroidBridge \
     --swift-sdk "$triple"
+
+  build_whole_package "$triple"
 }
 
 echo ">>> Android toolchain smoke (hello world for $BLAZEDB_ANDROID_SWIFT_TRIPLE)"
@@ -297,10 +328,5 @@ rm -rf .build
 echo ">>> Cross-compile BlazeDBAndroidBridge for arm64 + x86_64 (CI emulator uses x86_64 on Linux KVM)"
 cross_compile_blazedb_for_triple "$BLAZEDB_ANDROID_SWIFT_TRIPLE"
 cross_compile_blazedb_for_triple "$BLAZEDB_ANDROID_SWIFT_TRIPLE_X86_64"
-
-# The Swift Package Index builds every target, not only the bridge. Without this step
-# a target that does not compile for Android is only noticed there, after a release.
-echo ">>> Build the whole package for $BLAZEDB_ANDROID_SWIFT_TRIPLE"
-swift build --swift-sdk "$BLAZEDB_ANDROID_SWIFT_TRIPLE"
 
 echo ">>> Android cross-compile: ok"
