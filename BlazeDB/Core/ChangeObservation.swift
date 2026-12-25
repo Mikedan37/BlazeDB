@@ -73,9 +73,16 @@ public final class ObserverToken {
 /// Thread-safe: Uses NSLock for synchronization (legacy pattern, acceptable for notification system)
 internal final class ChangeNotificationManager: @unchecked Sendable {
     
-    private var observers: [UUID: ChangeObserver] = [:]
+    private struct Registration {
+        let observer: ChangeObserver
+        /// The client whose rollbacks the observer wants too. It must stay alive while this is registered.
+        let rollbackClient: ObjectIdentifier?
+    }
+
+    private var observers: [UUID: Registration] = [:]
     private let lock = NSLock()
     private var pendingChanges: [DatabaseChange] = []
+    private var pendingRollbacks: Set<ObjectIdentifier> = []
     private var pendingFlushWorkItem: DispatchWorkItem?
     private let batchDelay: TimeInterval = 0.05  // 50ms batching
     
@@ -85,11 +92,16 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     private init() {}
     
     /// Register an observer
-    func registerObserver(_ observer: @escaping ChangeObserver) -> UUID {
+    ///
+    /// With a `client`, it is also called after rows of that client were taken back. The list can then be empty.
+    func registerObserver(
+        alsoForRollbacksOf client: BlazeDBClient? = nil,
+        _ observer: @escaping ChangeObserver
+    ) -> UUID {
         let id = UUID()
         
         lock.lock()
-        observers[id] = observer
+        observers[id] = Registration(observer: observer, rollbackClient: client.map { ObjectIdentifier($0) })
         lock.unlock()
         
         BlazeLogger.debug("Observer registered: \(id)")
@@ -99,9 +111,11 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     /// Unregister an observer
     func unregisterObserver(id: UUID) {
         lock.lock()
-        observers.removeValue(forKey: id)
+        let removed = observers.removeValue(forKey: id)
         lock.unlock()
-        
+        // Freed only now: the closure can own a client, and closing that client can take this lock again.
+        withExtendedLifetime(removed) {}
+
         BlazeLogger.debug("Observer unregistered: \(id)")
     }
     
@@ -111,34 +125,51 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         
         lock.lock()
         pendingChanges.append(contentsOf: changes)
-        
-        // Schedule batch notification if not already scheduled
-        if pendingFlushWorkItem == nil {
-            let manager = self
-            let workItem = DispatchWorkItem {
-                manager.flushPendingChanges()
-            }
-            pendingFlushWorkItem = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + batchDelay, execute: workItem)
-        }
+        scheduleFlushLocked()
         lock.unlock()
+    }
+    
+    /// Notify the observers registered for it that rows of `client` were taken back.
+    ///
+    /// Call it when the restored rows can be read. It shares the batch with the changes.
+    func notifyRollback(of client: BlazeDBClient) {
+        lock.lock()
+        pendingRollbacks.insert(ObjectIdentifier(client))
+        scheduleFlushLocked()
+        lock.unlock()
+    }
+    
+    /// Schedule batch notification if not already scheduled. The caller holds `lock`.
+    private func scheduleFlushLocked() {
+        guard pendingFlushWorkItem == nil else { return }
+        let manager = self
+        let workItem = DispatchWorkItem {
+            manager.flushPendingChanges()
+        }
+        pendingFlushWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + batchDelay, execute: workItem)
     }
     
     /// Immediately flush pending changes to observers
     private func flushPendingChanges() {
         lock.lock()
         let changesToNotify = pendingChanges
+        let rollbacks = pendingRollbacks
         let currentObservers = observers
         pendingChanges.removeAll()
+        pendingRollbacks.removeAll()
         pendingFlushWorkItem = nil
         lock.unlock()
         
-        guard !changesToNotify.isEmpty && !currentObservers.isEmpty else { return }
-        
-        BlazeLogger.trace("Notifying \(currentObservers.count) observers of \(changesToNotify.count) changes")
-        
         // Copy observers to avoid data race
-        let observersCopy = Array(currentObservers.values)
+        let observersCopy = currentObservers.values.compactMap { registration -> ChangeObserver? in
+            let wantsRollback = registration.rollbackClient.map { rollbacks.contains($0) } ?? false
+            return changesToNotify.isEmpty && !wantsRollback ? nil : registration.observer
+        }
+        guard !observersCopy.isEmpty else { return }
+        
+        BlazeLogger.trace("Notifying \(observersCopy.count) observers of \(changesToNotify.count) changes")
+        
         let changesCopy = changesToNotify
         
         // Notify on main thread for UI safety
@@ -216,7 +247,10 @@ extension BlazeDBClient {
     /// Changes made in a transaction are delivered after it was committed, each once and in the order they
     /// were written. Changes that the transaction rolls back, also to a savepoint, are not delivered.
     ///
-    /// `updateMany(where:set:)`, `deleteMany(where:)`, `softDelete(id:)` and `purge()` do not notify observers.
+    /// The changes of `upsertMany`, `updateMany(ids:set:)`, `updateMany(where:set:)`, `deleteMany(where:)` and
+    /// `purge()` are delivered after the last write of the call. If it throws half way, the changes that stay in
+    /// the database are delivered. Records that a failed `upsertMany` had added are removed again outside a
+    /// transaction, and are not delivered then.
     ///
     /// - Parameter observer: Closure called when changes occur
     /// - Returns: Token to manage observer lifetime
@@ -313,6 +347,19 @@ extension BlazeDBClient {
     
     // MARK: - Internal Notification Methods
     
+    /// Calls `refresh` after every batch of changes, as `observe(_:)` does, and also after rows of this database
+    /// were taken back. A query can have read those while they were there, and no change is delivered for them.
+    internal func observeForRefresh(_ refresh: @escaping @Sendable () -> Void) -> ObserverToken {
+        let id = ChangeNotificationManager.shared.registerObserver(alsoForRollbacksOf: self) { [weak self] changes in
+            // `close()` rolls an open transaction back too, and then nothing can be read any more.
+            if changes.isEmpty, self?.isClosed != false { return }
+            refresh()
+        }
+        return ObserverToken(id: id) { id in
+            ChangeNotificationManager.shared.unregisterObserver(id: id)
+        }
+    }
+    
     /// Queue a single insert for the observers
     internal func notifyInsert(id: UUID) {
         notifyBatchChanges([DatabaseChange(type: .insert(id), collectionName: name)])
@@ -330,16 +377,25 @@ extension BlazeDBClient {
     
     /// Queue changes for the observers
     ///
-    /// Call this and the methods above as the last statement of a `performSafeWrite` block. Its lock decides
-    /// whether the change belongs to a transaction, and a write that throws must notify nobody.
+    /// Call this and the methods above in a `performSafeWrite` block, right after the store write that made the
+    /// change. The block's lock decides whether the change belongs to a transaction. When the block throws later,
+    /// the changes queued so far are delivered, except those of records that were taken back.
     internal func notifyBatchChanges(_ changes: [DatabaseChange]) {
         pendingChanges += changes
     }
 
-    /// Hand the pending changes to the observers. The caller holds `writeLock`.
-    internal func publishPendingChanges() {
-        ChangeNotificationManager.shared.notifyChanges(pendingChanges)
+    /// From here on no transaction can roll the pending changes back. The caller holds `writeLock`.
+    internal func settlePendingChanges() {
+        settledChanges += pendingChanges
         pendingChanges = []
+    }
+
+    /// Hand the settled changes to the observers, or leave that to the end of the write that is still running
+    /// and can yet take them back. The caller holds `writeLock`.
+    internal func publishSettledChanges() {
+        guard safeWriteDepth == 0 else { return }
+        ChangeNotificationManager.shared.notifyChanges(settledChanges)
+        settledChanges = []
     }
 }
 

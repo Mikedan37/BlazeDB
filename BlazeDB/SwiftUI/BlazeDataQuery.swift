@@ -214,7 +214,7 @@ public final class BlazeQueryObserver: ObservableObject {
         refreshSink.attach(self)
 
         // Subscribe to DB change events so wrappers refresh on writes without polling.
-        self.changeObserverToken = db.observe { [refreshSink] _ in
+        self.changeObserverToken = db.observeForRefresh { [refreshSink] in
             refreshSink.notifyChange()
         }
     }

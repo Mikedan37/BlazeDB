@@ -523,7 +523,13 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionRangeIndexFieldsSnapshot: [String] = []
     var transactionFreePagesSnapshot: [Int] = []
     var transactionNextPageIndexSnapshot: Int = 0
-    /// Changes no observer was told of yet, in write order. Guarded by `writeLock`.
+    /// How many `performSafeWrite` calls are running inside each other. Guarded by `writeLock`.
+    var safeWriteDepth = 0
+    /// Changes before `pendingChanges`, which no transaction rollback drops. They wait only for the outermost
+    /// `performSafeWrite` to end. Guarded by `writeLock`.
+    var settledChanges: [DatabaseChange] = []
+    /// Changes of the open transaction or, without one, of the running write, in write order. A rollback drops
+    /// them. Guarded by `writeLock`.
     var pendingChanges: [DatabaseChange] = []
     /// How often `savepoint()` ran since the last `endAllSavepoints()`. The next savepoint's files get the next number.
     /// Guarded by `writeLock`.
@@ -1317,6 +1323,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                 // WITH CHECK: resulting row must also pass UPDATE policy (#335)
                 try enforceRLS(.update, record: updated)
                 try collection.update(id: id, with: updated)
+                notifyUpdate(id: id)
                 updateCount += 1
             }
         }
@@ -1419,6 +1426,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             for id in matching {
                 try collection.delete(id: id)
+                notifyDelete(id: id)
                 deleteCount += 1
             }
         }
@@ -1832,6 +1840,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             record.storage["isDeleted"] = .bool(true)
             try collection.update(id: id, with: record)
+            notifyUpdate(id: id)
         }
     }
 
@@ -1852,7 +1861,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         try ensureNotClosed()
         try performSafeWrite {
             guard shouldEnforceRLS else {
-                try collection.purge()
+                try collection.purge(ids: nil) { notifyDelete(id: $0) }
                 return
             }
 
@@ -1863,7 +1872,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             for candidate in candidates {
                 try enforceRLS(.delete, record: candidate.record)
             }
-            try collection.purge(ids: Set(candidates.map(\.id)))
+            try collection.purge(ids: Set(candidates.map(\.id))) { notifyDelete(id: $0) }
         }
     }
 
@@ -2085,16 +2094,31 @@ public final class BlazeDBClient: @unchecked Sendable {
         defer { writeLock.unlock() }
         try ensureNotClosed()
 
+        safeWriteDepth += 1
+        // Last, after the invalidation, so an observer cannot get a cached result from before the write. A trigger
+        // of a nested write can have begun or ended a transaction, so ask again whether one is open.
+        defer {
+            safeWriteDepth -= 1
+            if transactionIndexMapSnapshot == nil { settlePendingChanges() }
+            publishSettledChanges()
+        }
+
         // When an explicit transaction is active, rollback is handled by
         // the transaction snapshot. Skip per-write overhead.
         if transactionIndexMapSnapshot != nil {
+            // Also when the block throws, because what it wrote before that stays in the transaction.
+            defer {
+                QueryCache.shared.notifyWrite()
+                #if !BLAZEDB_LINUX_CORE
+                collection.invalidateQueryCacheSync()
+                #endif
+            }
             try block()
-            QueryCache.shared.notifyWrite()
-            #if !BLAZEDB_LINUX_CORE
-            collection.invalidateQueryCacheSync()
-            #endif
             return
         }
+
+        // What was settled before this write, by the earlier writes of an enclosing batch, stays when it fails.
+        let settledBefore = settledChanges.count
 
         // Snapshot indexMap on the collection queue so rollback does not race with fetch().
         let indexMapBackup = collection.queue.sync(flags: .barrier) {
@@ -2108,20 +2132,28 @@ public final class BlazeDBClient: @unchecked Sendable {
             #if !BLAZEDB_LINUX_CORE
             collection.invalidateQueryCacheSync()
             #endif
-            // After the invalidation, so an observer cannot get a cached result from before the write.
-            // A trigger of a nested write can have begun a transaction, whose changes must wait.
-            if transactionIndexMapSnapshot == nil { publishPendingChanges() }
         } catch {
             BlazeLogger.error("Rolling back write due to error: \(error)")
-            collection.queue.sync(flags: .barrier) {
-                collection.undoFailedWrite(backTo: indexMapBackup)
+            let (tookRecordsBack, stored) = collection.queue.sync(flags: .barrier) { () -> (Bool, [UUID: [Int]]) in
+                let tookRecordsBack = collection.undoFailedWrite(backTo: indexMapBackup)
                 collection.store.pageCache.clear()
                 collection.recordCache.clear()
+                return (tookRecordsBack, collection.indexMap)
             }
             QueryCache.shared.clearAll()
             #if !BLAZEDB_LINUX_CORE
             collection.invalidateQueryCacheSync()
             #endif
+
+            // Drop this write's changes of the records it had added. Known limit: if a trigger left a transaction
+            // open, rolling that back later brings the records added before it back, without a change.
+            let stays = { (change: DatabaseChange) -> Bool in
+                guard let id = change.recordID else { return true }
+                return indexMapBackup[id] != nil || stored[id] != nil
+            }
+            settledChanges.replaceSubrange(settledBefore..., with: settledChanges[settledBefore...].filter(stays))
+            pendingChanges = pendingChanges.filter(stays)
+            if tookRecordsBack { ChangeNotificationManager.shared.notifyRollback(of: self) }
             throw error
         }
     }
@@ -2305,7 +2337,8 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         // Observers hear of the changes only after this: until then, the next open after a crash would undo the commit.
         clearDurableTransactionArtifacts()
-        publishPendingChanges()
+        settlePendingChanges()
+        publishSettledChanges()
 
         // Discard snapshot — changes are now permanent
         clearInMemoryTransactionState()
@@ -2318,6 +2351,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///
     /// Restores the database to the state it was in when `beginTransaction()` was called.
     /// All operations performed during the transaction are undone, and observers are not told of them.
+    /// Live queries on this client refresh, because they can have read the undone rows.
     ///
     /// - Throws: BlazeDBError.transactionFailed if no transaction is active or rollback fails
     ///
@@ -2429,6 +2463,7 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         clearDurableTransactionArtifacts()
         rollbackSucceeded = true
+        ChangeNotificationManager.shared.notifyRollback(of: self)
 
         metrics.incrementTransactionsAborted()
         BlazeLogger.info("Transaction rolled back (indexMap restored to \(snapshot.count) records)")
