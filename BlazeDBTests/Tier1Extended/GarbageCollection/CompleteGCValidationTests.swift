@@ -50,11 +50,6 @@ final class CompleteGCValidationTests: XCTestCase {
         ProcessInfo.processInfo.environment["TEST_SLOW_CONCURRENCY"] == "1"
     }
 
-    /// GitHub-hosted macOS runners are memory- and time-bounded; the full “6×1000” simulation can abort the XCTest worker without a normal assertion failure (nightly Tier1 extended then exits non-zero right after this test starts).
-    private var isCI: Bool {
-        ProcessInfo.processInfo.environment["CI"] == "true"
-    }
-
     private func scaled(_ value: Int, floor: Int = 1) -> Int {
         if isHeavyStressMode { return value }
         return max(floor, Int(Double(value) * 0.35))
@@ -108,11 +103,11 @@ final class CompleteGCValidationTests: XCTestCase {
         )
         print("\n📊 Initial file size: \(sizeInitial / 1000) KB (warmup inserts: \(warmupPads))")
         
-        // Simulate months of heavy usage (full scale locally / stress; reduced on CI for bounded time + memory).
-        let monthCount = isHeavyStressMode ? 6 : (isCI ? 3 : 6)
-        let insertsPerMonth = isHeavyStressMode ? 1000 : (isCI ? scaled(600, floor: 220) : 1000)
-        let updatesPerMonth = isHeavyStressMode ? 500 : (isCI ? scaled(300, floor: 100) : 500)
-        let deletesPerMonth = isHeavyStressMode ? 300 : (isCI ? scaled(180, floor: 60) : 300)
+        // Simulate months of heavy usage (full scale on request only: RUN_HEAVY_STRESS=1).
+        let monthCount = isHeavyStressMode ? 6 : 3
+        let insertsPerMonth = isHeavyStressMode ? 1000 : scaled(600, floor: 220)
+        let updatesPerMonth = isHeavyStressMode ? 500 : scaled(300, floor: 100)
+        let deletesPerMonth = isHeavyStressMode ? 300 : scaled(180, floor: 60)
 
         print("\n🔄 Simulating \(monthCount) months of heavy usage (inserts/mo=\(insertsPerMonth), updates/mo=\(updatesPerMonth), deletes/mo=\(deletesPerMonth))...")
         
