@@ -49,6 +49,54 @@ final class LegacyWALMidLogTests: XCTestCase {
         }
     }
 
+    /// The log used to go on at its old position after that, behind a hole of zeros. Open then took the
+    /// hole for damage and refused a database that had confirmed every write.
+    func testDatabaseOpensAfterTheSyncOfTheEmptiedLogFailed() throws {
+        let password = "Emptied-Log-2026!"
+        let url = tempDir.appendingPathComponent("live/app.blazedb")
+        let killed = tempDir.appendingPathComponent("killed")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let db = try BlazeDBClient(name: "app", fileURL: url, password: password)
+        for i in 0..<60 { _ = try db.insert(BlazeDataRecord(["value": .int(i)])) }
+        WriteAheadLog.nextClearSyncFails = true
+        defer { WriteAheadLog.nextClearSyncFails = false }
+        for i in 60..<200 { _ = try db.insert(BlazeDataRecord(["value": .int(i)])) }
+        XCTAssertFalse(WriteAheadLog.nextClearSyncFails, "the log was never emptied")
+        // What a killed process leaves behind, and then a normal close.
+        try FileManager.default.copyItem(at: url.deletingLastPathComponent(), to: killed)
+        try db.close()
+
+        for file in [killed.appendingPathComponent("app.blazedb"), url] {
+            let reopened = try BlazeDBClient(name: "app", fileURL: file, password: password)
+            let values = try reopened.fetchAll().compactMap { $0.storage["value"]?.intValue }
+            XCTAssertEqual(values.sorted(), Array(0..<200), file.path)
+            try reopened.close()
+        }
+    }
+
+    /// Pages that wait for their commit have to be in the emptied log, or the commit is confirmed without them.
+    func testWaitingPagesSurviveACheckpointWhoseLogSyncFailed() throws {
+        let key = SymmetricKey(size: .bits256)
+        let url = tempDir.appendingPathComponent("waiting/app.blazedb")
+        let killed = tempDir.appendingPathComponent("killed")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let store = try PageStore(fileURL: url, key: key)
+        defer { store.close() }
+        try store.writePage(index: 0, plaintext: Data("committed".utf8))
+        try store.writePageUnsynchronized(index: 1, plaintext: Data("waiting".utf8))
+        WriteAheadLog.nextClearSyncFails = true
+        defer { WriteAheadLog.nextClearSyncFails = false }
+        XCTAssertNoThrow(try store.checkpoint(), "the main file has everything, so nothing failed")
+        XCTAssertFalse(WriteAheadLog.nextClearSyncFails, "the log was not emptied")
+        try store.synchronize()
+        try FileManager.default.copyItem(at: url.deletingLastPathComponent(), to: killed)
+
+        let reopened = try PageStore(fileURL: killed.appendingPathComponent("app.blazedb"), key: key)
+        defer { reopened.close() }
+        XCTAssertEqual(try reopened.readPage(index: 0), Data("committed".utf8))
+        XCTAssertEqual(try reopened.readPage(index: 1), Data("waiting".utf8))
+    }
+
     func testReplayStopsOnFinalCRCFailureWithoutATail() throws {
         let walURL = tempDir.appendingPathComponent("tail-crc.wal")
         try writeEntries([
