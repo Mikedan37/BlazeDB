@@ -104,4 +104,41 @@ final class RangeQueryTests: XCTestCase {
         group.wait()
         XCTAssertEqual(try count(db, .int(0), .int(2)), 500)
     }
+
+    /// These describe or plan a query from the names and sizes of the indexes, which a write changes (#681).
+    func testPlanningQueriesWhileAnotherThreadWritesIndexedValues() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.createIndex(on: "value")
+        try db.createIndex(on: "other")
+        let ids = try db.insertMany((0..<500).map { BlazeDataRecord(["value": .int($0 % 50), "other": .int($0)]) })
+        let reads: [(name: String, read: (QueryBuilder) throws -> Void)] = [
+            ("explainCost", { _ = try $0.explainCost() }),
+            ("explain", { _ = try $0.explain() }),
+            ("executeOptimized", { _ = try $0.executeOptimized() }),
+            ("lazy", { _ = try $0.lazy() }),
+            ("plan", { _ = try QueryPlanner.plan(query: $0, collection: db.collection) }),
+        ]
+        for (name, read) in reads {
+            nonisolated(unsafe) let shared = db
+            nonisolated(unsafe) let read = read
+            let end = Date().addingTimeInterval(0.7)
+            let group = DispatchGroup()
+            DispatchQueue.global().async(group: group) {
+                var n = 0
+                while Date() < end {
+                    _ = try? shared.updateFields(id: ids[n % 500], fields: ["value": .int(n % 53), "other": .int(n)])
+                    n += 1
+                }
+            }
+            for _ in 0..<2 {
+                DispatchQueue.global().async(group: group) {
+                    while Date() < end {
+                        do { try read(shared.query().where("value", equals: .int(5))) } catch { XCTFail("\(name): \(error)") }
+                    }
+                }
+            }
+            group.wait()
+        }
+    }
 }

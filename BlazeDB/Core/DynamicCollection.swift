@@ -2508,6 +2508,14 @@ public final class DynamicCollection {
         
         /// Get total count of records without loading them all
         /// - Returns: Total number of records in the collection
+        /// The name of every index and how many keys it has.
+        ///
+        /// Queries use this instead of `secondaryIndexes`: writes change that on `queue`, and reading it at the
+        /// same moment can crash. Do not call it on `queue`.
+        internal var indexKeyCounts: [String: Int] {
+            queue.sync { secondaryIndexes.mapValues(\.count) }
+        }
+
         public func count() -> Int {
             // MVCC Path: Use indexMap as source of truth (it's updated on every insert/delete)
             // The version manager is for MVCC isolation, but indexMap tracks what's actually in the DB
