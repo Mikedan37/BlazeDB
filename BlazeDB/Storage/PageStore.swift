@@ -116,7 +116,7 @@ public final class PageStore: @unchecked Sendable {
     /// Pages whose commit is in the unified WAL, but that are not in the main file yet.
     /// The WAL must not be emptied while a page is listed here.
     private var committedUnifiedWrites: [(index: Int, buffer: Data)] = []
-    /// Legacy WAL images that are not known to be safe in the main file. Commit is durable
+    /// Committed images that are not known to be safe in the main file. Commit is durable
     /// once the WAL is synced; checkpoint/close/recovery apply these bytes.
     /// Always the newest image of a page. Reads use it before the main file, which can hold an older one.
     private var uncheckpointedPageImages: [Int: Data] = [:]
@@ -138,8 +138,13 @@ public final class PageStore: @unchecked Sendable {
     /// Main-file bytes were written and still need an fsync (overflow / non-WAL).
     internal var mainFileNeedsSync = false
     /// The last sync of the main file failed. See `_syncMainFileLocked()`.
-    /// With a legacy WAL, only a checkpoint syncs the main file again after that.
+    /// With a WAL, only a checkpoint syncs the main file again after that.
     private var mainFileSyncFailed = false
+    /// The last checkpoint failed, so the WAL grows until one works.
+    private var checkpointFailed = false
+    /// How long the legacy WAL may get then, before writes are refused. A disk that never recovers must not go
+    /// unnoticed, or fill the memory.
+    nonisolated(unsafe) internal static var maxWALSizeAfterFailedCheckpoint = 64 * 1024 * 1024
     /// A failed sync of the legacy WAL cut the staged pages off it, so the next commit has to append them again.
     private var stagedPagesLeftWAL = false
     
@@ -508,6 +513,12 @@ public final class PageStore: @unchecked Sendable {
     /// sync would report success without them. A crash would then lose them and every commit after them.
     private func _commitWALGroupLocked(_ wal: WriteAheadLog) throws {
         do {
+            if checkpointFailed, wal.hasPendingGroup, wal.getStats().logFileSize > Self.maxWALSizeAfterFailedCheckpoint {
+                throw NSError(domain: "PageStore", code: 4006, userInfo: [
+                    NSLocalizedDescriptionKey: "The database file cannot be written, and the write-ahead log has grown too long. "
+                        + "Nothing that was confirmed is lost. Check the disk, then call persist() or open the database again."
+                ])
+            }
             try wal.commitPendingGroup()
             try wal.sync()
         } catch {
@@ -543,14 +554,16 @@ public final class PageStore: @unchecked Sendable {
 
     /// Syncs the main file. The WAL may be emptied only after this returned.
     ///
-    /// When a sync fails, the system may drop the pages it could not write, and report success the next time.
-    /// So they have to be written again before another sync counts. The WAL still has them: it is only emptied
-    /// after a sync that worked.
-    /// - Legacy: a checkpoint writes every page of the WAL before it calls this, and nothing else calls it after
-    ///   a failure. Reads use `uncheckpointedPageImages`, which holds what was written since the last good sync.
-    /// - Unified: the WAL writes its pages again here, at once for the next read, and before the next sync.
+    /// When a sync fails, the system may drop the pages it could not write, and report success the next time. So
+    /// every page written since the last good sync stays in `uncheckpointedPageImages`. Reads use it, and the next
+    /// checkpoint writes the pages again before it calls this. Nothing else calls it after a failure.
     private func _syncMainFileLocked() throws {
-        if mainFileSyncFailed, wal == nil { try _rewriteMainFileFromWALLocked() }
+        guard hasWAL || !mainFileSyncFailed else {
+            throw NSError(domain: "PageStore", code: 4005, userInfo: [
+                NSLocalizedDescriptionKey: "An earlier sync of the database file failed. Without a write-ahead log "
+                    + "the pages written before it cannot be written again. Open the database again and repeat them."
+            ])
+        }
         do {
             #if DEBUG
             try Self.mainFileSyncForTests?(fileURL)
@@ -565,17 +578,12 @@ public final class PageStore: @unchecked Sendable {
             try fileHandle.compatSynchronize()
         } catch {
             mainFileSyncFailed = true
-            if durabilityManager != nil {
-                do {
-                    try _rewriteMainFileFromWALLocked()
-                } catch {
-                    BlazeLogger.error("📜 Could not write the pages of the WAL again after a failed sync: \(error.localizedDescription)")
-                }
-            }
             throw error
         }
         mainFileSyncFailed = false
         mainFileNeedsSync = false
+        // The unified mode wrote all of them before this sync.
+        if durabilityManager != nil { uncheckpointedPageImages.removeAll() }
     }
 
     /// Syncs the main file after a commit.
@@ -584,7 +592,7 @@ public final class PageStore: @unchecked Sendable {
     /// take the write for undone and use its pages again. The WAL is kept until a later sync works.
     internal func _syncMainFileAfterCommitLocked() throws {
         // The next checkpoint writes the pages again and syncs them.
-        if wal != nil, mainFileSyncFailed { return }
+        if hasWAL, mainFileSyncFailed { return }
         do {
             try _syncMainFileLocked()
         } catch {
@@ -602,17 +610,6 @@ public final class PageStore: @unchecked Sendable {
     /// Test-only: runs before every page written to a main file, and fails that write when it throws.
     nonisolated(unsafe) static var mainFileWriteForTests: (() throws -> Void)?
     #endif
-
-    private func _rewriteMainFileFromWALLocked() throws {
-        if durabilityManager != nil {
-            try _applyCommittedUnifiedWALLocked(onlyNewest: true)
-        } else {
-            throw NSError(domain: "PageStore", code: 4005, userInfo: [
-                NSLocalizedDescriptionKey: "An earlier sync of the database file failed. Without a write-ahead log "
-                    + "the pages written before it cannot be written again. Open the database again and repeat them."
-            ])
-        }
-    }
 
     /// Copy WAL-only pages into the main file. Does not fsync and does not discard the WAL.
     private func _applyUncheckpointedPagesLocked() throws {
@@ -757,23 +754,13 @@ public final class PageStore: @unchecked Sendable {
     }
 
     /// Copy committed unified WAL pages into the main file, in commit order. Does not fsync or truncate.
-    ///
-    /// - Parameter onlyNewest: Leaves out older versions of a page. For a store in use: if this stops half way,
-    ///   a read must not find a version that was replaced long ago.
-    @discardableResult
-    private func _applyCommittedUnifiedWALLocked(onlyNewest: Bool = false) throws -> Int {
+    private func _applyCommittedUnifiedWALLocked() throws -> Int {
         guard let dm = durabilityManager else { return 0 }
         let result = RecoveryManager.processEntries(try dm.readAllEntries())
         guard !result.committedWrites.isEmpty else { return 0 }
-        var writes = result.committedWrites
-        if onlyNewest {
-            var seen: Set<UInt32> = []
-            writes = Array(writes.reversed().filter { seen.insert($0.pageIndex).inserted }.reversed())
-        }
+        BlazeLogger.info("📜 Writing \(result.committedWrites.count) committed writes of the WAL to the main file (unified), \(result.uncommittedTransactions) uncommitted transactions left out")
 
-        BlazeLogger.info("📜 Writing \(writes.count) committed writes of the WAL to the main file (unified), \(result.uncommittedTransactions) uncommitted transactions left out")
-
-        for (entryIndex, entry) in writes.enumerated() {
+        for (entryIndex, entry) in result.committedWrites.enumerated() {
             #if DEBUG
             if let failAt = Self.replayFailureEntryIndexForTests(), failAt == entryIndex {
                 throw RecoveryError.walReplayInjectedFailure(entryIndex: entryIndex)
@@ -829,7 +816,7 @@ public final class PageStore: @unchecked Sendable {
             }
         }
 
-        return writes.count
+        return result.committedWrites.count
     }
     
     // MARK: - File Locking
@@ -1291,6 +1278,8 @@ public final class PageStore: @unchecked Sendable {
         for entry in committedUnifiedWrites {
             try _writeEncryptedBuffer(index: entry.index, buffer: entry.buffer)
         }
+        // Kept until the main file is synced.
+        for entry in committedUnifiedWrites { uncheckpointedPageImages[entry.index] = entry.buffer }
         committedUnifiedWrites.removeAll(keepingCapacity: false)
     }
 
@@ -1618,6 +1607,7 @@ public final class PageStore: @unchecked Sendable {
     /// Call this periodically or after batches of writes to limit WAL size
     public func checkpoint() throws {
         try queue.sync(flags: .barrier) {
+            checkpointFailed = true
             try _commitPendingUnifiedAutoTransactionIfNeededLocked()
             try _writeCommittedUnifiedPagesLocked()
             if walMode == .legacy {
@@ -1637,6 +1627,7 @@ public final class PageStore: @unchecked Sendable {
                 guard let dm = durabilityManager else { return }
                 try dm.checkpoint()
             }
+            checkpointFailed = false
             BlazeLogger.debug("📜 WAL checkpoint complete")
         }
     }
@@ -1718,6 +1709,7 @@ public final class PageStore: @unchecked Sendable {
                     var mainSyncSucceeded = false
                     do {
                         try _writeCommittedUnifiedPagesLocked()
+                        try _applyUncheckpointedPagesLocked()
                         try _syncMainFileLocked()
                         IOTraceSink.record(operation: "fsync_main", path: fileURL.path, fd: fd, resultCode: 0, context: ["phase": "close"])
                         mainSyncSucceeded = true

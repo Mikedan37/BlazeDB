@@ -212,6 +212,7 @@ public final class BlazeTransaction {
 
         case .open:
             if unified {
+                try store.durabilityManager?.makeCutDurable()
                 context.rollbackUnified()
                 // Recovery leaves out what has no commit record, so this needs no fsync.
                 if let dm = store.durabilityManager {

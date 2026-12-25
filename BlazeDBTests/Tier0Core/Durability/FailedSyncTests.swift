@@ -108,16 +108,19 @@ final class FailedSyncTests: XCTestCase {
         }
     }
 
-    /// The log holds two versions of the page. Writing them again stops after the first one.
+    /// The log holds two versions of the page, the data file lost both, and writing them again fails too.
     func testAnOlderVersionDoesNotComeBackWhenThePagesCannotAllBeWrittenAgain() throws {
         let store = try storeWithSyncedPage(.unified)
         try store.writePage(index: 0, plaintext: new)
         try store.writePage(index: 0, plaintext: newer)
         let syncedFile = try Data(contentsOf: file)
-        PageStore._setReplayFailureForTests(entryIndex: 1)
+        try store.writePageUnsynchronized(index: 1, plaintext: old)
+        try store.synchronize()
         try failingDataFileSync(synced: syncedFile) { XCTAssertThrowsError(try store.checkpoint()) }
+        PageStore.mainFileWriteForTests = { throw Injected() }
+        XCTAssertThrowsError(try store.checkpoint())
         XCTAssertEqual(try store.readPage(index: 0), newer)
-        PageStore._setReplayFailureForTests(entryIndex: nil)
+        PageStore.mainFileWriteForTests = nil
         store.close()
         XCTAssertEqual(try pageAfterReopen(.unified), newer)
     }
@@ -419,6 +422,43 @@ final class FailedSyncTests: XCTestCase {
         PageStore.mainFileSyncForTests = nil
         PageStore.mainFileWriteForTests = nil
         let expected = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, 1_200 + $0) })
+        XCTAssertEqual(try valuesAfterACrash(of: db), expected)
+    }
+
+    /// The entries of the failed commit can have reached the disk. A power loss must not bring them back after the
+    /// rollback was confirmed.
+    func testARolledBackTransactionStaysAwayWhenItsCommitReachedTheDisk() throws {
+        let store = try storeWithSyncedPage(.unified)
+        let transaction = BlazeTransaction(store: store)
+        try transaction.write(pageID: 0, data: new)
+        DurabilityManager._setSyncFailureForTests(true)
+        XCTAssertThrowsError(try transaction.commit())
+        XCTAssertThrowsError(try transaction.rollback(), "the log cannot be synced, so the commit can come back")
+        DurabilityManager._setSyncFailureForTests(false)
+        try transaction.rollback()
+        store.simulateCrashForTests()
+        XCTAssertEqual(try pageAfterReopen(.unified), old)
+    }
+
+    /// A disk that never recovers must be reported, and must not fill the memory.
+    func testWritesAreRefusedWhenTheLogCannotBeEmptiedForTooLong() throws {
+        let limit = PageStore.maxWALSizeAfterFailedCheckpoint
+        PageStore.maxWALSizeAfterFailedCheckpoint = 1_000_000
+        defer { PageStore.maxWALSizeAfterFailedCheckpoint = limit }
+        let db = try freshClient()
+        PageStore.mainFileSyncForTests = { _ in throw Injected() }
+        var expected: [UUID: Int] = [:]
+        var refused = 0
+        for i in 0..<400 {
+            do { expected[try db.insert(BlazeDataRecord(["value": .int(i)]))] = i } catch { refused += 1 }
+        }
+        XCTAssertGreaterThan(expected.count, 200)
+        XCTAssertGreaterThan(refused, 0, "the application was never told")
+        XCTAssertLessThan(try Data(contentsOf: clientLog).count, 1_100_000)
+        XCTAssertThrowsError(try db.persist())
+        PageStore.mainFileSyncForTests = nil
+        try db.persist()
+        expected[try db.insert(BlazeDataRecord(["value": .int(1_000)]))] = 1_000
         XCTAssertEqual(try valuesAfterACrash(of: db), expected)
     }
 

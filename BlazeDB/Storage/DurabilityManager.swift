@@ -34,6 +34,8 @@ public final class DurabilityManager: @unchecked Sendable {
     private var entriesSinceCheckpoint: Int = 0
     /// End of the last entry that a sync covered. A sync that fails cuts the WAL off here.
     private var durableOffset: off_t = 0
+    /// Entries were cut off the WAL, but no sync has made that durable yet.
+    private var cutNeedsSync = false
 
     // MARK: - Init
 
@@ -105,6 +107,16 @@ public final class DurabilityManager: @unchecked Sendable {
         try appendEntry(operation: .abort, transactionID: transactionID, pageIndex: 0, payload: Data())
     }
 
+    /// Call before a transaction whose commit failed is reported as rolled back. Its commit entry can have reached
+    /// the disk although the sync failed, and until the cut is synced, a power loss brings it back.
+    internal func makeCutDurable() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard cutNeedsSync, let fh = fileHandle else { return }
+        try Self.synchronize(fh)
+        cutNeedsSync = false
+    }
+
     // MARK: - Core append
 
     /// Central append path. Locks, increments LSN, serializes, writes, and optionally fsyncs.
@@ -166,9 +178,11 @@ public final class DurabilityManager: @unchecked Sendable {
                 // The caller will report a failure, so recovery must not find the record either. The system may
                 // have dropped the entries before it too, and a second sync would report success without them.
                 takeBackEntry(at: durableOffset, in: fh)
+                cutNeedsSync = true
                 throw error
             }
             durableOffset = appendOffset + off_t(data.count)
+            cutNeedsSync = false
         }
 
         entriesSinceCheckpoint += 1
@@ -275,6 +289,7 @@ public final class DurabilityManager: @unchecked Sendable {
         }
         durableOffset = 0
         try Self.synchronize(fh)
+        cutNeedsSync = false
 
         _lastCheckpointLSN = checkpointLSN
         entriesSinceCheckpoint = 0

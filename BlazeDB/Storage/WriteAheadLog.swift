@@ -124,6 +124,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
         needsFsync = true
     }
 
+    /// Whether pages were appended that no commit record covers yet.
+    var hasPendingGroup: Bool { !openGroupRaw.isEmpty }
+
     /// Drop page records that were appended but not committed.
     /// Also undoes a commit whose sync failed, so an operation that threw does not take effect later.
     func abortPendingGroup() {
