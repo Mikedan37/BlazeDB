@@ -162,6 +162,12 @@ jobs:
           set -euo pipefail
           ./Scripts/verify-readme-samples.sh 2>&1 | tee .logs/verify-readme-samples.log
 
+      - name: Build the Journal example app
+        run: |
+          set -euo pipefail
+          xcodebuild build -project Examples/JournalApp/JournalApp.xcodeproj -scheme JournalApp \
+            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 -quiet 2>&1 | tee .logs/journal-app.log
+
       - name: Dump diagnostics on failure
         if: failure()
         run: |

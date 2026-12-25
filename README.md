@@ -63,7 +63,7 @@ CI compiles and runs exactly this code. To try it yourself, paste it into the `m
 | [daemon-inspector](https://github.com/Mikedan37/daemon-inspector), which watches background programs | Snapshots over time | Mac |
 | A job runner written in Go, through the [C interface](Docs/Architecture/C_ABI_BYTE_KV.md) ([small public example](Examples/Go/README.md)) | Queued jobs, results and history. After a restart it continues with the jobs that were still queued | Linux server or Raspberry Pi, Mac |
 
-These are all by the author of BlazeDB. More about them: [Real-world usage](Docs/Adoption/REAL_WORLD_USAGE.md). Do you use BlazeDB too? [Open an issue](https://github.com/Mikedan37/BlazeDB/issues/new/choose) and we will add you.
+These are all by the author of BlazeDB. More about them: [Real-world usage](Docs/Adoption/REAL_WORLD_USAGE.md). Do you use BlazeDB too? Tell us in [Show and tell](https://github.com/Mikedan37/BlazeDB/discussions/categories/show-and-tell) and we will add you.
 
 ## What you can rely on
 
@@ -124,7 +124,11 @@ swift run HelloBlazeDB
 
 ## SwiftUI
 
-Put the `Note` struct from above in a file of its own. This list updates by itself when a note is added, changed or deleted:
+[Journal](Examples/JournalApp/README.md) is a small finished app: an encrypted database, its password in the Keychain, a live list, search and filters. Open it in Xcode and press Run.
+
+<a href="Examples/JournalApp/README.md"><img src="Docs/Assets/journal-example.webp" width="420" alt="The Journal example app in light and in dark mode"></a>
+
+To start from nothing instead, put the `Note` struct from above in a file of its own. This list updates by itself when a note is added, changed or deleted:
 
 ```swift
 import SwiftUI
@@ -198,7 +202,7 @@ Side by side with the alternatives: [Why not SQLite?](Docs/GettingStarted/WHY_NO
 **Good to know before you commit**
 
 - One process owns a database file at a time. A second one is refused ([why](Docs/Guarantees/WHY_SINGLE_WRITER.md)).
-- The database engine is tested on macOS and Linux for every change. iOS, watchOS and tvOS are compiled for every change, but the full test suite does not run on them. visionOS is declared but not built in CI yet, and Android is [experimental](Docs/android-status.md). Details: [Compatibility](Docs/COMPATIBILITY.md).
+- The database engine is tested on macOS and Linux for every change. iOS, watchOS, tvOS and visionOS are compiled for every change, but the full test suite does not run on them. Android is [experimental](Docs/android-status.md). Details: [Compatibility](Docs/COMPATIBILITY.md).
 - BlazeDB is young, and there has been no independent security audit yet. See [Support and limitations](Docs/Support/SUPPORT_AND_LIMITATIONS.md).
 
 ## Learn more
@@ -209,6 +213,7 @@ Side by side with the alternatives: [Why not SQLite?](Docs/GettingStarted/WHY_NO
 | Build a SwiftUI app | [SwiftUI database patterns](Docs/GettingStarted/SWIFTUI_DATABASE_PATTERNS.md) |
 | Look up a method | [API reference](Docs/API/API_REFERENCE.md) |
 | Run more examples | [Examples](Examples/README.md) |
+| Ask a question or share an idea | [Discussions](https://github.com/Mikedan37/BlazeDB/discussions) |
 | Use it from C or Go | [C interface](Docs/Architecture/C_ABI_BYTE_KV.md) |
 | Understand how it works | [Architecture](Docs/Architecture/README.md) |
 | See measured performance | [Honest performance](Docs/Benchmarks/HONEST_PERFORMANCE.md), or run `./bench` (or `./dev bench`) |
@@ -218,4 +223,4 @@ Side by side with the alternatives: [Why not SQLite?](Docs/GettingStarted/WHY_NO
 
 [Release notes](RELEASE.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Report a security problem](SECURITY.md) · [MIT license](LICENSE)
 
-Contributions are welcome, and small ones too. Start with the [starter tasks](Docs/Contributing/STARTER_TASKS.md) and [CONTRIBUTING.md](CONTRIBUTING.md). Found a bug or got stuck? [Open an issue](https://github.com/Mikedan37/BlazeDB/issues/new/choose).
+Contributions are welcome, and small ones too. Start with the [starter tasks](Docs/Contributing/STARTER_TASKS.md) and [CONTRIBUTING.md](CONTRIBUTING.md). Found a bug? [Open an issue](https://github.com/Mikedan37/BlazeDB/issues/new/choose).

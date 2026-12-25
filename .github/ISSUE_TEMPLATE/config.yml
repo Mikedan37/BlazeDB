@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Question or idea
+    url: https://github.com/Mikedan37/BlazeDB/discussions
+    about: Ask how to do something, suggest something, or show what you built.
   - name: Security vulnerability
     url: https://github.com/Mikedan37/BlazeDB/blob/main/SECURITY.md
     about: Do not open a public issue for security vulnerabilities. Follow SECURITY.md (email founder@danylchukstudios.dev).
