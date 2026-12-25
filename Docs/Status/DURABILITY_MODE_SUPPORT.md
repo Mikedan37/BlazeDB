@@ -69,7 +69,7 @@ not treat a failed rollback as a successful save or delete the backup.
 After a rollback fails, the client rejects guarded reads, transactions, ordinary CRUD writes, index creation and explicit persistence until it is closed and reopened. Closing skips the normal client flush; reopening restores the durable transaction backup before accepting new writes. The sync and async transaction helpers, `performTransaction`, and import restoration report `BlazeTransactionRecoveryError` when both the operation and rollback fail, retaining both underlying errors. A successful rollback preserves the original operation error.
 
 - **Legacy durability path (default for `BlazeDBClient`):** `WriteAheadLog` + encrypted page writes. WAL replay runs during `PageStore` init.
-- **Unified durability path (optional):** `DurabilityManager` + `RecoveryManager` — selected by constructing `PageStore` with `walMode: .unified`. Use one mode consistently per database file.
+- **Unified durability path (optional):** `DurabilityManager` + `RecoveryManager` — selected by constructing `PageStore` with `walMode: .unified`. Use one mode consistently per database file. `deletePage` commits the delete to the log before it changes the data file, and first commits `writePageUnsynchronized` calls that are still waiting. The log is emptied only when every committed page is in the data file. If such a page cannot be written, for example on a full disk, the next `writePage`, `deletePage`, `synchronize()` or `checkpoint()` tries again and throws while it fails. `close()` then keeps the log. The next open writes the page, and throws and keeps the log while that is still not possible.
 
 ## Configuration summary
 

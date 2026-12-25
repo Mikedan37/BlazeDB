@@ -145,6 +145,8 @@ public final class DurabilityManager: @unchecked Sendable {
             return pwrite(fd, base, data.count, appendOffset)
         }
         guard written == data.count else {
+            // Recovery cannot read past a piece of an entry.
+            takeBackEntry(at: appendOffset, in: fh)
             throw WALError.recoveryFailed("pwrite failed while appending WAL entry")
         }
 
@@ -154,11 +156,7 @@ public final class DurabilityManager: @unchecked Sendable {
                 try Self.synchronize(fh)
             } catch {
                 // The caller will report a failure, so recovery must not find the record either.
-                // If it cannot be taken back, stop using this WAL: the outcome is open until the next recovery.
-                if ftruncate(fd, appendOffset) != 0 {
-                    fileHandle = nil
-                    try? fh.close()
-                }
+                takeBackEntry(at: appendOffset, in: fh)
                 throw error
             }
         }
@@ -166,6 +164,15 @@ public final class DurabilityManager: @unchecked Sendable {
         entriesSinceCheckpoint += 1
 
         return newLSN
+    }
+
+    /// Cuts a failed entry off the end of the WAL. Caller must hold `lock`.
+    private func takeBackEntry(at offset: off_t, in fh: FileHandle) {
+        // If it cannot be taken back, stop using this WAL: the outcome is open until the next recovery.
+        if ftruncate(fh.fileDescriptor, offset) != 0 {
+            fileHandle = nil
+            try? fh.close()
+        }
     }
 
     // MARK: - Read
