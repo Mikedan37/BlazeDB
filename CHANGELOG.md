@@ -67,6 +67,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - On Linux, reading with MVCC enabled while another thread writes no longer crashes. Writes did not exclude readers there.
 - An `insertMany` that throws no longer leaves its records in the secondary indexes. After such an id was inserted again with other values, a lookup by the old value returned it.
 - `insertMany` and `deleteMany(ids:)` are one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- The whole package compiles for Android, including the C library `BlazeDBC` and the command line tools. Before, only `BlazeDBAndroidBridge` did.
 - Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
 - `fetchAll`, `fetchBatch` and `fetch(id:)` throw `BlazeDBError.permissionDenied` when the file cannot be read right now, for example on a locked iPhone. They could return an empty result or "not found", and large records stayed "not found" after the device was unlocked.
 - `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.
