@@ -58,7 +58,8 @@ internal class QueryPlanner {
         #endif
         // Check for search index via StorageLayout
         _ = (try? StorageLayout.load(from: collection.metaURL))?.searchIndex != nil
-        let hasRegularIndexes = !collection.secondaryIndexes.isEmpty
+        let indexes = collection.indexKeyCounts
+        let hasRegularIndexes = !indexes.isEmpty
         
         // Detect query types (spatial/vector builder state is omitted on Linux core builds)
         #if !BLAZEDB_LINUX_CORE
@@ -91,7 +92,7 @@ internal class QueryPlanner {
         if hasRegularIndexes {
             // Find best index for query filters
             // Simplified: use first available index
-            if let (indexName, _) = collection.secondaryIndexes.first {
+            if let (indexName, _) = indexes.first {
                 let selectivity = stats.indexStats[indexName]?.averageSelectivity ?? 0.5
                 let cost = StatisticsCollector.costIndexLookup(rowCount: rowCount, selectivity: selectivity)
                 candidatePlans.append((

@@ -187,7 +187,7 @@ extension QueryBuilder {
         guard !filterFields.isEmpty else { return [] }
         
         // Get available indexes from collection
-        let availableIndexes = collection.secondaryIndexes.keys
+        let availableIndexes = collection.indexKeyCounts.keys
         
         var indexed: [String] = []
         
