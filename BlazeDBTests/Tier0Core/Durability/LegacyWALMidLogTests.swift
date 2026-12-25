@@ -58,10 +58,10 @@ final class LegacyWALMidLogTests: XCTestCase {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let db = try BlazeDBClient(name: "app", fileURL: url, password: password)
         for i in 0..<60 { _ = try db.insert(BlazeDataRecord(["value": .int(i)])) }
-        WriteAheadLog.nextClearSyncFails = true
-        defer { WriteAheadLog.nextClearSyncFails = false }
+        WriteAheadLog.emptiedLogSyncsToFail = 1
+        defer { WriteAheadLog.emptiedLogSyncsToFail = 0 }
         for i in 60..<200 { _ = try db.insert(BlazeDataRecord(["value": .int(i)])) }
-        XCTAssertFalse(WriteAheadLog.nextClearSyncFails, "the log was never emptied")
+        XCTAssertEqual(WriteAheadLog.emptiedLogSyncsToFail, 0, "the log was never emptied")
         // What a killed process leaves behind, and then a normal close.
         try FileManager.default.copyItem(at: url.deletingLastPathComponent(), to: killed)
         try db.close()
@@ -84,10 +84,10 @@ final class LegacyWALMidLogTests: XCTestCase {
         defer { store.close() }
         try store.writePage(index: 0, plaintext: Data("committed".utf8))
         try store.writePageUnsynchronized(index: 1, plaintext: Data("waiting".utf8))
-        WriteAheadLog.nextClearSyncFails = true
-        defer { WriteAheadLog.nextClearSyncFails = false }
+        WriteAheadLog.emptiedLogSyncsToFail = 1
+        defer { WriteAheadLog.emptiedLogSyncsToFail = 0 }
         XCTAssertNoThrow(try store.checkpoint(), "the main file has everything, so nothing failed")
-        XCTAssertFalse(WriteAheadLog.nextClearSyncFails, "the log was not emptied")
+        XCTAssertEqual(WriteAheadLog.emptiedLogSyncsToFail, 0, "the log was not emptied")
         try store.synchronize()
         try FileManager.default.copyItem(at: url.deletingLastPathComponent(), to: killed)
 
@@ -95,6 +95,56 @@ final class LegacyWALMidLogTests: XCTestCase {
         defer { reopened.close() }
         XCTAssertEqual(try reopened.readPage(index: 0), Data("committed".utf8))
         XCTAssertEqual(try reopened.readPage(index: 1), Data("waiting".utf8))
+    }
+
+    /// Both replace the data file. If the emptied log is not synced before that, a power loss brings the old log back,
+    /// and the next open replays it over the new file. After vacuum() no record was left.
+    func testVacuumAndRestoreStopWhenTheEmptiedLogCannotBeSynced() throws {
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+        defer {
+            KeyManager.setTestPBKDF2IterationsOverride(nil)
+            WriteAheadLog.emptiedLogSyncsToFail = 0
+        }
+        for (name, failures) in [("vacuum", 1), ("vacuum", 1_000), ("restore", 1), ("restore", 1_000)] {
+            let what = "\(name), \(failures) failed syncs"
+            let folder = tempDir.appendingPathComponent("replace-\(name)-\(failures)")
+            let url = folder.appendingPathComponent("app.blazedb"), log = folder.appendingPathComponent("app.wal")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            func values(_ db: BlazeDBClient) throws -> [Int] {
+                try db.fetchAll().compactMap { $0.storage["value"]?.intValue }.sorted()
+            }
+            let db = try BlazeDBClient(name: "app", fileURL: url, password: "Emptied-Log-2026!")
+            let ids = try (0..<12).map { try db.insert(BlazeDataRecord(["value": .int($0)])) }
+            try db.persist()
+            let backup = tempDir.appendingPathComponent("backup-\(failures)/app.blazedb")
+            if name == "restore" {
+                try FileManager.default.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+                _ = try db.backup(to: backup)
+            }
+            for id in ids.prefix(6) { try db.delete(id: id) }
+            let syncedLog = try Data(contentsOf: log)
+            XCTAssertGreaterThan(syncedLog.count, 0, "\(what): the log holds nothing")
+
+            WriteAheadLog.emptiedLogSyncsToFail = failures
+            var threw = false
+            do {
+                if name == "vacuum" { let _: Int = try db.vacuum() } else { try db.restore(from: backup) }
+            } catch { threw = true }
+            XCTAssertLessThan(WriteAheadLog.emptiedLogSyncsToFail, failures, "\(what): no sync failed")
+            XCTAssertEqual(threw, failures > 1, what)
+            let expected = threw || name == "vacuum" ? Array(6..<12) : Array(0..<12)
+            XCTAssertEqual(try values(db), expected, what)
+
+            // The power fails now. If no sync of the emptied log worked, the old log is still on the disk.
+            let lost = tempDir.appendingPathComponent("lost-\(name)-\(failures)")
+            try FileManager.default.copyItem(at: folder, to: lost)
+            if WriteAheadLog.emptiedLogSyncsToFail > 0 { try syncedLog.write(to: lost.appendingPathComponent("app.wal")) }
+            WriteAheadLog.emptiedLogSyncsToFail = 0
+            try db.close()
+            let reopened = try BlazeDBClient(name: "app", fileURL: lost.appendingPathComponent("app.blazedb"), password: "Emptied-Log-2026!")
+            defer { try? reopened.close() }
+            XCTAssertEqual(try values(reopened), expected, "\(what), after the power loss")
+        }
     }
 
     /// The checksum of a page record covers only its data. The one of the commit covers the page number too.

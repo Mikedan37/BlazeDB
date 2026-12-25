@@ -177,6 +177,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
     func sync() throws {
         guard fd >= 0, needsFsync else { return }
         try WriteProfileCollector.measure("wal.fsync") {
+            #if DEBUG
+            if Self.emptiedLogSyncsToFail > 0, currentOffset == 0 {
+                Self.emptiedLogSyncsToFail -= 1
+                throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
+            }
+            #endif
             if fsync(fd) != 0 {
                 let err = errno
                 IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: -1, errnoValue: err)
@@ -543,23 +549,18 @@ internal final class WriteAheadLog: @unchecked Sendable {
         openGroupRaw.removeAll()
         needsFsync = true
         do {
-            #if DEBUG
-            if Self.nextClearSyncFails {
-                Self.nextClearSyncFails = false
-                throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
-            }
-            #endif
             try sync()
         } catch {
             // Nothing is lost: the main file has what the log held. Until the next commit syncs the truncate,
-            // a power loss can bring the old log back, and replaying it again changes nothing.
+            // a power loss can bring the old log back, and replaying it again changes nothing. Who replaces the
+            // main file has to call `sync()` first, or the old log would be replayed over the new file.
             BlazeLogger.warn("The WAL is empty, but that is not synced yet: \(error.localizedDescription)")
         }
     }
 
     #if DEBUG
-    /// Test-only: the next `clear()` empties the file, and then its sync fails.
-    nonisolated(unsafe) static var nextClearSyncFails = false
+    /// Test-only: how many syncs of the emptied log fail.
+    nonisolated(unsafe) static var emptiedLogSyncsToFail = 0
     #endif
 
     // MARK: - Stats
