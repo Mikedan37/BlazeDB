@@ -71,6 +71,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - An `insertMany` that throws no longer leaves its records in the secondary indexes. After such an id was inserted again with other values, a lookup by the old value returned it.
 - With MVCC enabled (experimental), `delete(id:)` and `deleteMany(where:)` remove the record from the secondary indexes. After a deleted id was inserted again with other values, `whereRange` on the old value returned it, also after a reopen ([#648](https://github.com/Mikedan37/BlazeDB/issues/648)). Opening the database does not remove an id that an earlier version left in an index; `vacuum()` does, because it rebuilds the indexes.
 - `insertMany` and `deleteMany(ids:)` are one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
+- The whole package compiles for Android, including the C library `BlazeDBC` and the command line tools. Before, only `BlazeDBAndroidBridge` did.
 - Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
 - `fetchAll`, `fetchBatch` and `fetch(id:)` throw `BlazeDBError.permissionDenied` when the file cannot be read right now, for example on a locked iPhone. They could return an empty result or "not found", and large records stayed "not found" after the device was unlocked.
 - `fetch(id:)` throws for a record whose page was overwritten or cut off. It returned nil, as for a record that does not exist.

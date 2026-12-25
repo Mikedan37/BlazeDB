@@ -298,4 +298,9 @@ echo ">>> Cross-compile BlazeDBAndroidBridge for arm64 + x86_64 (CI emulator use
 cross_compile_blazedb_for_triple "$BLAZEDB_ANDROID_SWIFT_TRIPLE"
 cross_compile_blazedb_for_triple "$BLAZEDB_ANDROID_SWIFT_TRIPLE_X86_64"
 
+# The Swift Package Index builds every target, not only the bridge. Without this step
+# a target that does not compile for Android is only noticed there, after a release.
+echo ">>> Build the whole package for $BLAZEDB_ANDROID_SWIFT_TRIPLE"
+swift build --swift-sdk "$BLAZEDB_ANDROID_SWIFT_TRIPLE"
+
 echo ">>> Android cross-compile: ok"
