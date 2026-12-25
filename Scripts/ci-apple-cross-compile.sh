@@ -146,7 +146,7 @@ build_required_platform() {
 }
 
 # label:sdk:triple — minimum OS versions match Package.swift platforms.
-# Add new targets here when Package.swift grows.
+# Add new targets here, and to PACKAGE_INDEX_DESTINATIONS, when Package.swift grows.
 APPLE_CROSS_COMPILE_TARGETS=(
   "iOS Simulator:iphonesimulator:arm64-apple-ios15.0-simulator"
   "iOS Device:iphoneos:arm64-apple-ios15.0"
@@ -156,24 +156,44 @@ APPLE_CROSS_COMPILE_TARGETS=(
   "tvOS Device:appletvos:arm64-apple-tvos15.0"
 )
 
-# SwiftPM cannot build for the visionOS triples ("unknown os"), Xcode's own
-# build system can. It is also what an app that adds the package uses.
-build_visionos() {
-  local log_file
-  log_file="$(mktemp "${TMPDIR:-/tmp}/blazedb-apple-visionos.XXXXXX")"
+# The same builds as the Swift Package Index (https://swiftpackageindex.com/docs/builds).
+# The builds above use SwiftPM and never look at schemes or at an Xcode project in the
+# root, so they passed while all of the index's Xcode builds of 2.8.2 failed. This is also
+# what an app that adds the package uses, and the only way to build for visionOS: SwiftPM
+# does not know its triples.
+PACKAGE_INDEX_DESTINATIONS=(
+  "iOS|generic/platform=iOS"
+  "macOS|platform=macOS,arch=arm64"
+  "tvOS|generic/platform=tvOS"
+  "watchOS|generic/platform=watchOS"
+  "visionOS|generic/platform=visionOS"
+)
 
-  echo ">>> Build BlazeDB for visionOS (xcodebuild)"
-  if xcodebuild build -scheme BlazeDB -destination "generic/platform=visionOS" \
-    -derivedDataPath "$ROOT/.build/visionos" 2>&1 | tee "$log_file" | tail -5; then
-    record_status "✅ visionOS Device"
+package_index_scheme() {
+  sed -nE 's/^[[:space:]]*(- )?scheme:[[:space:]]*([^[:space:]#]+).*/\2/p' "$ROOT/.spi.yml" | sort -u
+}
+
+build_like_package_index() {
+  local label="$1"
+  local destination="$2"
+  local scheme="$3"
+  local log_file
+  log_file="$(mktemp "${TMPDIR:-/tmp}/blazedb-package-index.XXXXXX")"
+
+  echo ">>> xcodebuild ${scheme} for ${label} (as the Swift Package Index does)"
+  if xcodebuild \
+    -skipMacroValidation -skipPackagePluginValidation \
+    -derivedDataPath "$ROOT/.build/package-index" \
+    build -scheme "$scheme" -destination "$destination" 2>&1 | tee "$log_file" | tail -3; then
+    record_status "✅ ${label} (xcodebuild)"
     rm -f "$log_file"
     return 0
   fi
 
-  echo "error: visionOS build FAILED. Errors and last log lines:" >&2
+  echo "error: xcodebuild for ${label} FAILED. Errors and last log lines:" >&2
   grep -E "error:" "$log_file" | sort -u | head -20 >&2 || true
   tail -20 "$log_file" >&2
-  record_status "❌ visionOS Device failed"
+  record_status "❌ ${label} (xcodebuild) failed"
   rm -f "$log_file"
   fail_with_summary
 }
@@ -185,7 +205,15 @@ for entry in "${APPLE_CROSS_COMPILE_TARGETS[@]}"; do
   build_required_platform "$label" "$sdk" "$triple"
 done
 
-build_visionos
+scheme="$(package_index_scheme)"
+if [[ -z "$scheme" || "$scheme" == *$'\n'* ]]; then
+  echo "error: expected exactly one scheme in .spi.yml, found: '${scheme}'" >&2
+  exit 1
+fi
+
+for entry in "${PACKAGE_INDEX_DESTINATIONS[@]}"; do
+  build_like_package_index "${entry%%|*}" "${entry#*|}" "$scheme"
+done
 
 print_summary
 echo ">>> Apple cross-compile: ok"
