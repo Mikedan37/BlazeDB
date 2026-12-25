@@ -192,6 +192,7 @@ public final class BlazeQueryObserver: ObservableObject {
     private var changeObserverToken: ObserverToken?
     @MainActor private var autoRefreshTimer: Timer?
     private let refreshSink = BlazeQueryRefreshSink()
+    private let reads = UncommittedReads()
 
     // MARK: - Initialization
 
@@ -214,7 +215,7 @@ public final class BlazeQueryObserver: ObservableObject {
         refreshSink.attach(self)
 
         // Subscribe to DB change events so wrappers refresh on writes without polling.
-        self.changeObserverToken = db.observeForRefresh { [refreshSink] in
+        self.changeObserverToken = db.observeForRefresh(reads: reads) { [refreshSink] in
             refreshSink.notifyChange()
         }
     }
@@ -238,6 +239,9 @@ public final class BlazeQueryObserver: ObservableObject {
         refreshTask = Task { @MainActor in
             self.isLoading = true
             self.error = nil
+            let read = reads.begin(db.uncommittedRows)
+            var shown = false
+            defer { if !shown { read.drop() } }
 
             do {
                 var query = db.query()
@@ -270,10 +274,13 @@ public final class BlazeQueryObserver: ObservableObject {
                 }
 
                 let result = try await query.execute()
+                read.end()
                 let records = try result.records
 
                 BlazeLogger.debug("@BlazeDataQuery fetched \(records.count) records")
 
+                shown = true
+                read.show()
                 self.results = records
                 self.isLoading = false
 

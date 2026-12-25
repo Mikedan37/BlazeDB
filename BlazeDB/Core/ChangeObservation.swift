@@ -67,6 +67,82 @@ public final class ObserverToken {
     }
 }
 
+// MARK: - Reads of uncommitted rows
+
+/// Says when rows can be read that a rollback may still take back. It has its own lock, because readers must
+/// not wait for `writeLock`.
+internal final class UncommittedRows: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open = 0
+    private var begun = 0
+
+    func begin() { lock.lock(); open += 1; begun += 1; lock.unlock() }
+    func end() { lock.lock(); open -= 1; lock.unlock() }
+
+    /// `begun` tells two moments apart even when a transaction began and ended between them.
+    var state: (isOpen: Bool, begun: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (open > 0, begun)
+    }
+}
+
+/// Remembers for one live query whether the result it shows can hold rows that were not committed.
+///
+/// A rollback refreshes only those queries. The others show nothing it took back, and refreshing them would
+/// start an endless loop when their handler itself begins a transaction and rolls it back.
+internal final class UncommittedReads: @unchecked Sendable {
+    /// One refresh, from before it reads until its result is shown. Results are shown on the main thread, one
+    /// after the other, and not always in the order in which they were read.
+    final class Read: @unchecked Sendable {
+        private let reads: UncommittedReads
+        private let rows: UncommittedRows
+        private let start: (isOpen: Bool, begun: Int)
+        private var overlapped = true
+
+        fileprivate init(_ reads: UncommittedReads, _ rows: UncommittedRows) {
+            self.reads = reads
+            self.rows = rows
+            start = rows.state
+        }
+
+        /// The rows have been read.
+        func end() { overlapped = start.isOpen || rows.state.begun != start.begun }
+
+        /// Call this right before the result is shown, because showing it can lead to the next rollback.
+        func show() { reads.finish(isStale: overlapped) }
+
+        /// The result will not be shown. What was shown before stays.
+        func drop() { reads.finish(isStale: nil) }
+    }
+
+    private let lock = NSLock()
+    private var running = 0
+    private var stale = false
+
+    /// Every read must end with `show()` or `drop()`.
+    func begin(_ rows: UncommittedRows) -> Read {
+        lock.lock()
+        running += 1
+        lock.unlock()
+        return Read(self, rows)
+    }
+
+    private func finish(isStale: Bool?) {
+        lock.lock()
+        running -= 1
+        if let isStale { stale = isStale }
+        lock.unlock()
+    }
+
+    /// Also true until the result of a running refresh is shown, because it may hold such rows.
+    var canBeStale: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stale || running > 0
+    }
+}
+
 // MARK: - Change Notification Manager
 
 /// Internal class managing change observers
@@ -77,12 +153,15 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         let observer: ChangeObserver
         /// The client whose rollbacks the observer wants too. It must stay alive while this is registered.
         let rollbackClient: ObjectIdentifier?
+        /// Whether the observer can have read rows that a rollback took back.
+        let reads: UncommittedReads?
     }
 
     private var observers: [UUID: Registration] = [:]
     private let lock = NSLock()
     private var pendingChanges: [DatabaseChange] = []
-    private var pendingRollbacks: Set<ObjectIdentifier> = []
+    /// The clients that rolled back, and whether all their live queries have to refresh.
+    private var pendingRollbacks: [ObjectIdentifier: Bool] = [:]
     private var pendingFlushWorkItem: DispatchWorkItem?
     private let batchDelay: TimeInterval = 0.05  // 50ms batching
     
@@ -96,12 +175,13 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     /// With a `client`, it is also called after rows of that client were taken back. The list can then be empty.
     func registerObserver(
         alsoForRollbacksOf client: BlazeDBClient? = nil,
+        ifReadBy reads: UncommittedReads? = nil,
         _ observer: @escaping ChangeObserver
     ) -> UUID {
         let id = UUID()
         
         lock.lock()
-        observers[id] = Registration(observer: observer, rollbackClient: client.map { ObjectIdentifier($0) })
+        observers[id] = Registration(observer: observer, rollbackClient: client.map { ObjectIdentifier($0) }, reads: reads)
         lock.unlock()
         
         BlazeLogger.debug("Observer registered: \(id)")
@@ -132,9 +212,11 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     /// Notify the observers registered for it that rows of `client` were taken back.
     ///
     /// Call it when the restored rows can be read. It shares the batch with the changes.
-    func notifyRollback(of client: BlazeDBClient) {
+    ///
+    /// - Parameter toAll: Also those that show nothing that was taken back, because rows came back that they miss.
+    func notifyRollback(of client: BlazeDBClient, toAll: Bool = false) {
         lock.lock()
-        pendingRollbacks.insert(ObjectIdentifier(client))
+        pendingRollbacks[ObjectIdentifier(client), default: false] = pendingRollbacks[ObjectIdentifier(client)] == true || toAll
         scheduleFlushLocked()
         lock.unlock()
     }
@@ -163,7 +245,10 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         
         // Copy observers to avoid data race
         let observersCopy = currentObservers.values.compactMap { registration -> ChangeObserver? in
-            let wantsRollback = registration.rollbackClient.map { rollbacks.contains($0) } ?? false
+            var wantsRollback = false
+            if let client = registration.rollbackClient, let toAll = rollbacks[client] {
+                wantsRollback = toAll || registration.reads?.canBeStale ?? true
+            }
             return changesToNotify.isEmpty && !wantsRollback ? nil : registration.observer
         }
         guard !observersCopy.isEmpty else { return }
@@ -349,8 +434,13 @@ extension BlazeDBClient {
     
     /// Calls `refresh` after every batch of changes, as `observe(_:)` does, and also after rows of this database
     /// were taken back. A query can have read those while they were there, and no change is delivered for them.
-    internal func observeForRefresh(_ refresh: @escaping @Sendable () -> Void) -> ObserverToken {
-        let id = ChangeNotificationManager.shared.registerObserver(alsoForRollbacksOf: self) { [weak self] changes in
+    ///
+    /// - Parameter reads: What the query reports its reads to. Rows that were taken back refresh it only if it can
+    ///   show them. Without this, they always do.
+    internal func observeForRefresh(
+        reads: UncommittedReads? = nil, _ refresh: @escaping @Sendable () -> Void
+    ) -> ObserverToken {
+        let id = ChangeNotificationManager.shared.registerObserver(alsoForRollbacksOf: self, ifReadBy: reads) { [weak self] changes in
             // `close()` rolls an open transaction back too, and then nothing can be read any more.
             if changes.isEmpty, self?.isClosed != false { return }
             refresh()
