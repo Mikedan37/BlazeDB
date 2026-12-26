@@ -2521,7 +2521,7 @@ public final class DynamicCollection {
         /// - Parameter ids: Array of UUIDs to fetch
         /// - Returns: Dictionary mapping UUID to record (nil for missing records)
         public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord] {
-            let records = try queue.sync {
+            let records = try reading {
                 try requireOpen()
                 return try RecordReadReport(reading: Set(ids).filter { indexMap[$0] != nil }, with: _fetchNoSync).readableRecords()
             }
@@ -2563,7 +2563,8 @@ public final class DynamicCollection {
         ///   - primaryKey: Field name in the other collection to match against (typically "id")
         ///   - type: Type of join (inner, left, right, full)
         /// - Returns: Array of joined records
-        /// - Note: Uses batch fetching for optimal performance (O(N+M) not O(N*M))
+        /// - Note: Uses batch fetching for optimal performance (O(N+M) not O(N*M)). The two sides are read one after the
+        ///   other, so a write that comes in between can show in one of them only.
         public func join(
             with other: DynamicCollection,
             on foreignKey: String,
