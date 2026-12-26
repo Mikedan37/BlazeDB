@@ -94,7 +94,7 @@ extension BlazeDBError {
         case .migrationFailed:
             return "Restore from backup. Migration cannot proceed safely."
         case .transactionFailed:
-            return "All changes have been rolled back. Check the underlying error and retry."
+            return "Check the underlying error and retry."
         default:
             return "See error message for details."
         }

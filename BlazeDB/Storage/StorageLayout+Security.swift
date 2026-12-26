@@ -298,7 +298,7 @@ extension StorageLayout {
         let encodingFormat = object["encodingFormat"] as? String ?? "blazeBinary"
 
         let fieldTypes = object["fieldTypes"] as? [String: String] ?? [:]
-        let secondaryIndexDefinitions = object["secondaryIndexDefinitions"] as? [String: [String]] ?? [:]
+        let secondaryIndexDefinitions = fieldOrderFromNames(object["secondaryIndexDefinitions"] as? [String: [String]] ?? [:])
         let searchIndexedFields = object["searchIndexedFields"] as? [String] ?? []
         let deletedPages = normalizedPageList(from: object["deletedPages"] ?? [])
 
@@ -377,9 +377,9 @@ extension StorageLayout {
         let fieldTypes = canonical.fieldTypes.reduce(into: [String: String]()) { acc, entry in
             acc[entry.key] = entry.value
         }
-        let secondaryIndexDefinitions = canonical.secondaryIndexDefinitions.reduce(into: [String: [String]]()) { acc, entry in
+        let secondaryIndexDefinitions = fieldOrderFromNames(canonical.secondaryIndexDefinitions.reduce(into: [:]) { acc, entry in
             acc[entry.key] = entry.value
-        }
+        })
 
         var layout = StorageLayout(
             indexMap: indexMap,
@@ -406,6 +406,15 @@ extension StorageLayout {
             guard let pages = unsigned.indexMap[id], pages != signed,
                   pages.sorted() == signed, Set(pages).count == pages.count else { continue }
             indexMap[id] = pages
+        }
+    }
+
+    /// The signed payload lists the fields of an index sorted; only the name of the index has their order.
+    static func fieldOrderFromNames(_ definitions: [String: [String]]) -> [String: [String]] {
+        definitions.reduce(into: [:]) { result, index in
+            let named = index.key.components(separatedBy: "+")
+            // A field name can hold a plus itself. The parts are then not the fields.
+            result[index.key] = named.sorted() == index.value.sorted() ? named : index.value
         }
     }
 

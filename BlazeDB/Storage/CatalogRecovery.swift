@@ -66,8 +66,8 @@ extension PageStore {
         free += emptied.subtracting(used).subtracting(free).sorted()
         result.deletedPages = free
         result.nextPageIndex = max(layout.nextPageIndex, try nextAvailablePageIndex())
-        for name in layout.secondaryIndexes.keys where result.secondaryIndexDefinitions[name] == nil {
-            result.secondaryIndexDefinitions[name] = name.components(separatedBy: "+")
+        for (name, entries) in layout.secondaryIndexes where result.secondaryIndexDefinitions[name] == nil {
+            result.secondaryIndexDefinitions[name] = DynamicCollection.fields(ofIndex: name, oneOfItsKeys: entries.keys.first)
         }
         // Present but empty: open fills them, and inserts only maintain indexes that are present.
         result.secondaryIndexes = result.secondaryIndexDefinitions.mapValues { _ in [:] }

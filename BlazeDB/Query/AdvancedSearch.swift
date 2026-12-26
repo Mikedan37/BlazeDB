@@ -221,7 +221,7 @@ extension DynamicCollection {
     ) throws -> [AdvancedSearchResult] {
         BlazeLogger.info("🔍 Advanced search: '\(query)' in \(fields)")
         
-        let allRecords = try _fetchAllNoSync()
+        let allRecords = try reading { try _fetchAllNoSync() }
         var results: [AdvancedSearchResult] = []
         
         // Tokenize query

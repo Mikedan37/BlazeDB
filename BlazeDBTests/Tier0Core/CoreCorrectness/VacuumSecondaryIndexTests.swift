@@ -26,32 +26,44 @@ final class VacuumSecondaryIndexTests: XCTestCase {
     }
 
     /// 2.8.2 saved the definitions of the indexes only on `close()`. After a kill, the catalog has the entries of an
-    /// index and no definition.
+    /// index and no definition. The order of the fields counts, and one field can have a plus in its name.
     func testVacuumKeepsAnIndexWithoutADefinition() throws {
-        func open() throws -> BlazeDBClient { try BlazeDBClient(name: "vacuum-secondary-index", fileURL: databaseURL, password: password) }
-        func found(_ db: BlazeDBClient) throws -> Int {
-            try db.collection.fetch(byIndexedFields: ["area", "status"], values: ["west", "open"]).count
-        }
-        let db = try open()
-        try db.createIndex(on: ["area", "status"])
-        let record = BlazeDataRecord(["area": .string("west"), "status": .string("open")])
-        for _ in 0..<3 { _ = try db.insert(record) }
-        var layout = db.collection.mutationLayoutFromMemory()
-        XCTAssertEqual(layout.secondaryIndexes.count, 1)
-        layout.secondaryIndexDefinitions = [:]
-        try db.close()
-        try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
+        for (fields, before) in [(["area", "status"], "nothing"), (["status", "area"], "nothing"), (["status", "area"], "an open"),
+                                 (["status", "area"], "a crash"), (["a+b"], "nothing"), (["a+b"], "a crash")] {
+            tearDown()
+            setUp()
+            func open() throws -> BlazeDBClient { try BlazeDBClient(name: "vacuum-secondary-index", fileURL: databaseURL, password: password) }
+            let values = ["status": "open", "area": "west", "a+b": "both"], what = "\(fields), \(before) before the vacuum"
+            func found(_ db: BlazeDBClient) throws -> Int {
+                try db.collection.fetch(byIndexedFields: fields, values: fields.map { values[$0]! }).count
+            }
+            let record = BlazeDataRecord(values.mapValues { .string($0) })
+            var db = try open()
+            for _ in 0..<3 { _ = try db.insert(record) }
+            try db.createIndex(on: fields)
+            var layout = db.collection.mutationLayoutFromMemory()
+            XCTAssertEqual(layout.secondaryIndexes.count, 1)
+            layout.secondaryIndexDefinitions = [:]
+            try db.close()
+            try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
 
-        let reopened = try open()
-        XCTAssertEqual(reopened.collection.secondaryIndexDefinitions, ["area+status": ["area", "status"]])
-        XCTAssertEqual(try found(reopened), 3)
-        _ = try reopened.vacuum() as Int
-        XCTAssertEqual(try found(reopened), 3)
-        _ = try reopened.insert(record)
-        try reopened.close()
-        let last = try open()
-        defer { try? last.close() }
-        XCTAssertEqual(try found(last), 4)
+            db = try open()
+            XCTAssertEqual(db.collection.secondaryIndexDefinitions, [fields.joined(separator: "+"): fields], what)
+            if before != "nothing" {
+                try db.persist()
+                let dead = db
+                if before == "a crash" { dead.collection.store.simulateCrashForTests() } else { try dead.close() }
+                db = try open()
+            }
+            XCTAssertEqual(try found(db), 3, what)
+            _ = try db.vacuum() as Int
+            XCTAssertEqual(try found(db), 3, what)
+            if fields.count > 1 { _ = try db.insert(record) }
+            try db.close()
+            let last = try open()
+            XCTAssertEqual(try found(last), fields.count > 1 ? 4 : 3, "\(what), opened again")
+            try last.close()
+        }
     }
 
     func testVacuumKeepsSecondaryIndexLookups() throws {

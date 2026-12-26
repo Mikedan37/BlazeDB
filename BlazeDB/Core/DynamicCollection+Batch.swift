@@ -623,9 +623,14 @@ extension DynamicCollection {
     /// ```
     @discardableResult
     public func deleteBatch(_ ids: [UUID]) throws -> Int {
+        try deleteBatchReturningIDs(ids).count
+    }
+
+    /// Does the work of `deleteBatch(_:)` and returns the ids of the deleted records, each once and in the order of `ids`.
+    internal func deleteBatchReturningIDs(_ ids: [UUID]) throws -> [UUID] {
         // CRITICAL: Validate input size to prevent DoS attacks
         guard ids.count > 0 else {
-            return 0  // Empty batch is valid
+            return []  // Empty batch is valid
         }
         guard ids.count <= 100_000 else {
             throw BlazeDBError.invalidQuery(reason: "Batch delete too large: \(ids.count) records (max: 100,000). Split into smaller batches.")
@@ -639,9 +644,10 @@ extension DynamicCollection {
             var pagesToDelete: [Int] = []
             var idsToDelete: [UUID] = []
             var recordsForIndexUpdate: [UUID: BlazeDataRecord] = [:]
+            var seen: Set<UUID> = []
             
             for id in ids {
-                guard let pageIndices = indexMap[id] else { continue }
+                guard let pageIndices = indexMap[id], seen.insert(id).inserted else { continue }
                 pagesToDelete.append(contentsOf: pageIndices)
                 if mvccEnabled {
                     pagesToDelete.append(contentsOf: Set(versionManager.pages(of: id)).subtracting(pageIndices))
@@ -727,7 +733,7 @@ extension DynamicCollection {
             
             let duration = Date().timeIntervalSince(startTime)
             BlazeLogger.info("Batch delete complete: \(idsToDelete.count) records in \(String(format: "%.2f", duration * 1000))ms")
-            return idsToDelete.count
+            return idsToDelete
         }
     }
 }
