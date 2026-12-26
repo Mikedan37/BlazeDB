@@ -50,11 +50,12 @@ final class SecureLayoutSignatureTests: XCTestCase {
         for page in 0..<2_000 { layout.indexMap[UUID()] = [page + 10] }
 
         try autoreleasepool {       // stands for the caller's pool: it ends after all saves, not after each
-            try layout.saveSecure(to: url, signingKey: key)
+            for _ in 0..<3 { try layout.saveSecure(to: url, signingKey: key) }      // what is created once
             let before = bytesInUse()
-            for _ in 0..<20 { try layout.saveSecure(to: url, signingKey: key) }
+            for _ in 0..<40 { try layout.saveSecure(to: url, signingKey: key) }
             let grown = Double(bytesInUse() - before) / 1_048_576
-            XCTAssertLessThan(grown, 2, "20 saves of a catalog with 2,000 records left \(grown) MB behind")
+            print("40 saves of a catalog with 2,000 records left \(grown) MB behind")
+            XCTAssertLessThan(grown, 2, "without a pool of its own it was 17 MB")
         }
         XCTAssertEqual(try StorageLayout.loadSecure(from: url, signingKey: key).indexMap.count, 2_003)
     }
