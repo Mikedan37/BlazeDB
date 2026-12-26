@@ -60,7 +60,8 @@ final class CLISmokeTests: XCTestCase {
     // MARK: - Helper Methods
     
     private func resolveExecutablePath(_ executable: String) -> String? {
-        let projectRoot = URL(fileURLWithPath: #file)
+        let projectRoot = URL(fileURLWithPath: #filePath)    // BlazeDBTests/Tier1Core/Integration/<this file>
+            .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -105,6 +106,7 @@ final class CLISmokeTests: XCTestCase {
         
         process.executableURL = URL(fileURLWithPath: finalPath)
         process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(["BLAZEDB_PASSWORD": "TestPass123!"]) { $1 }
         return runProcess(process)
     }
     
