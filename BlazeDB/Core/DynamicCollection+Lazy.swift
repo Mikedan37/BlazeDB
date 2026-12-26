@@ -17,7 +17,7 @@ extension DynamicCollection {
     ///   - useLazy: Force lazy decoding (overrides collection setting)
     /// - Returns: LazyBlazeRecord if lazy decoding enabled, otherwise full BlazeDataRecord
     public func fetchLazy(id: UUID, useLazy: Bool? = nil) throws -> LazyBlazeRecord? {
-        guard let pageIndices = indexMap[id], !pageIndices.isEmpty else {
+        guard let pageIndices = reading({ indexMap[id] }), !pageIndices.isEmpty else {
             return nil
         }
         
