@@ -34,12 +34,16 @@ extension BlazeDBClient {
     /// - Throws: If indexing fails
     public func enableSpatialIndex(on latField: String = "latitude", lonField: String = "longitude") throws {
         BlazeLogger.info("Enabling spatial index on fields: \(latField), \(lonField)")
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try collection.enableSpatialIndex(on: latField, lonField: lonField)
     }
     
     /// Disable spatial indexing
     public func disableSpatialIndex() {
         BlazeLogger.info("Disabling spatial index")
+        writeLock.lock()
+        defer { writeLock.unlock() }
         collection.disableSpatialIndex()
     }
     
@@ -56,6 +60,8 @@ extension BlazeDBClient {
     /// Rebuild spatial index (useful after bulk updates)
     public func rebuildSpatialIndex() throws {
         BlazeLogger.info("Rebuilding spatial index")
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try collection.rebuildSpatialIndex()
     }
 }

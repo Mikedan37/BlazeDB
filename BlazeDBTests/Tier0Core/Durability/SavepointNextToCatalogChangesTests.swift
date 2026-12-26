@@ -60,6 +60,14 @@ final class SavepointNextToCatalogChangesTests: XCTestCase {
         try assertRollbackKeepsEverything("index") { try $0.createUniqueIndex(on: "n") }
     }
 
+    func testAUniqueIndexOnTwoFieldsIsAdded() throws {
+        try assertRollbackKeepsEverything("compound") { try $0.createUniqueCompoundIndex(on: ["n", "kind"]) }
+    }
+
+    func testWorkspaceIndexesAreAdded() throws {
+        try assertRollbackKeepsEverything("workspace") { try WorkspaceIndexing.createWorkspaceIndexes(client: $0, workspaceTypeField: "kind") }
+    }
+
     func testAPageListIsCleared() throws {
         try assertRollbackKeepsEverything("pages") { try $0.clearReuseablePages() }
     }
@@ -71,6 +79,38 @@ final class SavepointNextToCatalogChangesTests: XCTestCase {
     #if !BLAZEDB_LINUX_CORE
     func testATriggerIsAdded() throws {
         try assertRollbackKeepsEverything("trigger") { $0.onInsert("none", name: "added") { _, _, _ in } }
+    }
+
+    /// `vacuum()` puts a new collection in place of the old one. A call that waited behind it worked on the old one: it
+    /// returned without an error, and the index was not there.
+    func testAnIndexThatIsEnabledBehindAVacuumIsThere() throws {
+        for kind in ["spatial", "vector"] {
+            let db = try open("vacuum-\(kind)")
+            for n in 0..<10 {
+                try db.insert(BlazeDataRecord(["n": .int(n), "la": .double(1), "lo": .double(Double(n) / 1000), "v": .vector([1, Double(n)])]))
+            }
+            nonisolated(unsafe) let shared = db
+            let reading = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            db.collection.queue.async(group: group) { reading.signal(); finish.wait() }
+            reading.wait()
+            group.enter()
+            Thread.detachNewThread { defer { group.leave() }; do { _ = try shared.vacuum() as Int } catch { XCTFail("\(error)") } }
+            usleep(50_000)
+            let enabled = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                defer { enabled.signal() }
+                do {
+                    if kind == "spatial" { try shared.enableSpatialIndex(on: "la", lonField: "lo") } else { try shared.enableVectorIndex(fieldName: "v") }
+                } catch { XCTFail("\(error)") }
+            }
+            usleep(50_000)
+            finish.signal()
+            group.wait()
+            enabled.wait()
+            XCTAssertNotNil(kind == "spatial" ? db.getSpatialIndexStats() as Any? : db.getVectorIndexStats() as Any?, kind)
+            try db.close()
+        }
     }
 
     /// Each one read the list, added itself and saved the list. Two at once lost one of them.
