@@ -117,17 +117,56 @@ final class WriteAheadLogNoteTests: XCTestCase {
         }
     }
 
-    /// An open MVCC transaction has pages in the log that are not confirmed yet.
-    func testPersistNextToAnOpenMVCCTransactionKeepsItsPages() throws {
+    /// Another thread can write a page for an open MVCC transaction after the checkpoint of `persist()`, and before its last
+    /// step. The page waits in the log for its commit.
+    func testPersistKeepsPagesThatWaitForTheirCommit() throws {
         let db = try open()
         try insert(0..<5, into: db)
-        let store = db.collection.store
-        try store.writePageUnsynchronized(index: 900, plaintext: Data("open".utf8))
-        try db.persist()
-        try insert(5..<8, into: db)
-        XCTAssertEqual(try store.readPage(index: 900), Data("open".utf8))
+        let store = db.collection.store, waiting = Data("waiting".utf8)
+        try db.collection.persist(keepingLog: true)
+        try store.writePageUnsynchronized(index: 900, plaintext: waiting)
+        store.finishWAL(catalog: url("app", "meta"))
+        XCTAssertEqual(note()?.isNeeded, true)
+        XCTAssertEqual(try store.readPage(index: 900), waiting)
+        try store.synchronize()  // Their commit.
         store.simulateCrashForTests()
-        withExtendedLifetime(db) { assertHolds(0..<8) }
+        try withExtendedLifetime(db) {
+            let again = try open()
+            XCTAssertEqual(try again.collection.store.readPage(index: 900), waiting)
+            XCTAssertEqual(try numbers(again), Array(0..<5))
+            try again.close()
+        }
+    }
+
+    /// The catalog needs the log all through a transaction. The copy in a backup must not say so.
+    func testABackupInATransactionNeedsNoLog() throws {
+        let db = try open()
+        try insert(0..<5, into: db)
+        try db.beginTransaction()
+        try insert(5..<8, into: db)
+        _ = try db.backup(to: url("backup", "blazedb"))
+        XCTAssertEqual(note()?.isNeeded, true)
+        XCTAssertEqual(note("backup")?.isNeeded, false)
+        assertHolds(0..<8, "backup")
+        try db.rollbackTransaction()
+        XCTAssertEqual(try numbers(db), Array(0..<5))
+        try db.close()
+    }
+
+    /// The catalog cannot be changed, so the log goes on without a start. It must not stay in the file either.
+    func testALogThatIsNotNotedHasNoStart() throws {
+        let first = try open()
+        try insert(0..<3, into: first)
+        try first.close()
+        let db = try open()
+        setenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE", "1", 1)
+        try insert(3..<4, into: db)
+        unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
+        let log = try Data(contentsOf: url("app", "wal"))
+        XCTAssertEqual(WriteAheadLog.firstRecord(in: log), 0)
+        XCTAssertEqual(log.count, 16 + 4_096 + WriteAheadLog.commitRecordSize, "one record and nothing else")
+        db.collection.store.simulateCrashForTests()
+        withExtendedLifetime(db) { assertHolds(0..<4) }
     }
 
     // MARK: - The order of the steps

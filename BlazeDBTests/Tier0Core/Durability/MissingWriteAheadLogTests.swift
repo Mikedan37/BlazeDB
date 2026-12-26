@@ -325,6 +325,11 @@ final class MissingWriteAheadLogTests: XCTestCase {
                     files[ext] = try Data(contentsOf: copy)
                 }
                 assertOpens(files, with: model, "writes before \(writesBefore), savepoint \(savepoint)")
+                // A recovery must not bring back what the transaction wrote.
+                try place(files, as: "copy")
+                try place([:], as: "recovered")
+                _ = try BlazeDBClient.recoverDatabase(at: url("copy", "blazedb"), password: password, to: url("recovered", "blazedb"))
+                assertOpens(try self.files("recovered"), with: model, "recovered, writes before \(writesBefore), savepoint \(savepoint)")
                 // The log of something else is still refused, and one that is gone is fine.
                 files["wal"] = other
                 try assertRefused(files, "another log", saying: "move copy.wal away")
@@ -542,9 +547,10 @@ final class MissingWriteAheadLogTests: XCTestCase {
         let db = try open()
         for n in 0..<5 { _ = try db.insert(record(n)) }
         let model = try values(db)
-        let mark = try XCTUnwrap(try files()["wal"])[4_096..<start]
+        let full = try XCTUnwrap(try files()["wal"]), mark = full[4_096..<start]
         BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = EIO
         XCTAssertThrowsError(try db.persist())
+        XCTAssertEqual(try files()["wal"]?.count, full.count, "the log was cut before its mark was set back")
         assertOpens(try files(), with: model, "after the failed checkpoint")
         // What the drive still has, once the system dropped the block it could not write.
         let handle = try FileHandle(forUpdating: url("app", "wal"))
