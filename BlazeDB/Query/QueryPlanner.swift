@@ -52,9 +52,9 @@ internal class QueryPlanner {
         let rowCount = stats.totalRows
         
         #if !BLAZEDB_LINUX_CORE
-        let hasSpatial = collection.spatialIndex != nil
+        let spatial = collection.spatialSettings
         #else
-        let hasSpatial = false
+        let spatial: (index: Void, latField: String, lonField: String)? = nil
         #endif
         // Check for search index via StorageLayout
         _ = (try? StorageLayout.load(from: collection.metaURL))?.searchIndex != nil
@@ -74,7 +74,7 @@ internal class QueryPlanner {
         var candidatePlans: [(plan: AdvancedQueryPlan, cost: Double)] = []
         
         // Strategy 1: Spatial index (if available and used)
-        if hasSpatial && hasSpatialQuery, let (latField, lonField) = collection.cachedSpatialIndexedFields {
+        if hasSpatialQuery, let (_, latField, lonField) = spatial {
             let estimatedResults = min(100, rowCount / 10)  // Estimate 10% of rows
             let cost = StatisticsCollector.costSpatialQuery(rowCount: rowCount, estimatedResults: estimatedResults)
             candidatePlans.append((

@@ -156,7 +156,7 @@ extension DynamicCollection {
         }
         
         // Fetch from storage
-        guard let pageIndices = indexMap[id], !pageIndices.isEmpty else {
+        guard let pageIndices = reading({ indexMap[id] }), !pageIndices.isEmpty else {
             return nil
         }
         

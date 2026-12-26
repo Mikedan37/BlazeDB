@@ -181,6 +181,13 @@ public final class DynamicCollection {
         if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
         return try queue.sync(flags: .barrier, execute: body)
     }
+
+    /// Runs `body` as a reader. Writes change the catalog and the indexes on `queue`, and reading them anywhere else
+    /// at that moment can crash. Safe to call from code that is already on `queue`.
+    internal func reading<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
+        return try queue.sync(execute: body)
+    }
     
     // Track whether layout signature verification succeeded (`internal` for init recovery helper in extension file)
     internal var layoutSignatureVerified: Bool = true
@@ -1393,8 +1400,9 @@ public final class DynamicCollection {
             guard mvccEnabled else { return nil }
             let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
             let ids = versionManager.getAllVisibleRecordIDs(snapshot: tx.snapshotVersion)
-            if ids.isEmpty, !indexMap.isEmpty {
-                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(indexMap.count) entries. Reading the ones in indexMap.")
+            let listed = ids.isEmpty ? reading { indexMap.count } : 0
+            if listed > 0 {
+                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(listed) entries. Reading the ones in indexMap.")
                 return nil
             }
             var report = RecordReadReport(reading: ids, with: tx.read)
@@ -2521,16 +2529,13 @@ public final class DynamicCollection {
             }
         }
         
-        /// Get total count of records without loading them all
-        /// - Returns: Total number of records in the collection
-        /// The name of every index and how many keys it has.
-        ///
-        /// Queries use this instead of `secondaryIndexes`: writes change that on `queue`, and reading it at the
-        /// same moment can crash. Do not call it on `queue`.
+        /// The name of every index and how many keys it has. Queries use this instead of `secondaryIndexes`.
         internal var indexKeyCounts: [String: Int] {
-            queue.sync { secondaryIndexes.mapValues(\.count) }
+            reading { secondaryIndexes.mapValues(\.count) }
         }
 
+        /// Get total count of records without loading them all
+        /// - Returns: Total number of records in the collection
         public func count() -> Int {
             // MVCC Path: Use indexMap as source of truth (it's updated on every insert/delete)
             // The version manager is for MVCC isolation, but indexMap tracks what's actually in the DB
