@@ -60,7 +60,7 @@ CI compiles and runs exactly this code. To try it yourself, paste it into the `m
 
 | Project | What it keeps in BlazeDB | Runs on |
 |---------|--------------------------|---------|
-| [Seeker for iPhone](https://www.seekerscore.com/iphone) (TestFlight beta) | Résumés, the profile and saved jobs | iPhone |
+| [Seeker for iPhone](https://www.seekerscore.com/iphone) (TestFlight beta) | Resumes, the profile and saved jobs | iPhone |
 | [Blaze](https://github.com/Mikedan37/blaze-releases), a coding agent for the terminal | The agent's memory | Mac |
 | [Blaze Radar](https://github.com/Mikedan37/blaze-radar), a shared board for AI coding agents | The board of each repository. One background service owns the file | Mac |
 | [daemon-inspector](https://github.com/Mikedan37/daemon-inspector), which watches background programs | Snapshots over time | Mac |
