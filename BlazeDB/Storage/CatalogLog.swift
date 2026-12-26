@@ -138,7 +138,10 @@ struct CatalogLog: Equatable, Sendable {
         defer { handle.compatClose() }
         // All of it is in the first block of the file, so a power loss leaves the old note or this one.
         let note = Data(text.utf8)
-        let written = note.withUnsafeBytes { pwrite(handle.fileDescriptor, $0.baseAddress, note.count, off_t(Self.opening.count)) }
+        let written = note.withUnsafeBytes { bytes -> Int in
+            guard let base = bytes.baseAddress else { return 0 }
+            return pwrite(handle.fileDescriptor, base, note.count, off_t(Self.opening.count))
+        }
         let failure = CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: catalog.path])
         guard written >= 0 else { throw failure }
         do {

@@ -209,7 +209,10 @@ internal final class WriteAheadLog: @unchecked Sendable {
     }
 
     private func overwrite(_ data: Data, at offset: off_t) throws {
-        let written = data.withUnsafeBytes { pwrite(fd, $0.baseAddress, data.count, offset) }
+        let written = data.withUnsafeBytes { bytes -> Int in
+            guard let base = bytes.baseAddress else { return 0 }
+            return pwrite(fd, base, data.count, offset)
+        }
         guard written == data.count else { throw systemError("Could not write the start of the WAL", written < 0 ? errno : EIO) }
     }
 
