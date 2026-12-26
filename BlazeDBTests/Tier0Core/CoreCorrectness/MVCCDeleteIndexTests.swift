@@ -211,6 +211,27 @@ final class MVCCDeleteIndexTests: XCTestCase {
         XCTAssertEqual(try beginTransaction(on: db).read(recordID: id)?.storage["priority"]?.intValue, 20)
     }
 
+    /// The second commit is on disk before it finds the record gone, so it must still publish its write.
+    func testTransactionCommitsWhenAnotherOneAlreadyDeletedTheSameRecord() throws {
+        let db = try openDB(mvcc: true)
+        defer { try? db.close() }
+        let (deleted, written) = (UUID(), UUID())
+        for id in [deleted, written] { try db.insert(record(priority: 10), id: id) }
+
+        // The older one commits first. The other way round, its snapshot would still show the record.
+        let first = beginTransaction(on: db)
+        let second = beginTransaction(on: db)
+        try first.delete(recordID: deleted)
+        try second.delete(recordID: deleted)
+        try second.write(recordID: written, record: record(priority: 20))
+        try first.commit()
+        XCTAssertNoThrow(try second.commit())
+
+        let later = beginTransaction(on: db)
+        XCTAssertNil(try later.read(recordID: deleted))
+        XCTAssertEqual(try later.read(recordID: written)?.storage["priority"]?.intValue, 20)
+    }
+
     #if DEBUG
     private func assertDeleteFailsToCommit(_ id: UUID, in db: BlazeDBClient, line: UInt = #line) {
         PageStore._setSynchronizeFailureForTests(true)
