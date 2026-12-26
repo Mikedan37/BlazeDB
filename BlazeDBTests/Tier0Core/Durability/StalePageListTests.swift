@@ -111,8 +111,8 @@ final class StalePageListTests: XCTestCase {
                 let large = try XCTUnwrap(db.collection.indexMap.values.first { $0.count > 1 })
                 var layout = db.collection.mutationLayoutFromMemory()
                 layout.indexMap = layout.indexMap.mapValues { [$0[0]] }
-                // Also a page that is really free, and two that were never written: a large record could get them twice.
-                layout.deletedPages = large + emptied + [layout.nextPageIndex, layout.nextPageIndex + 1]
+                // Also a page that is really free.
+                layout.deletedPages = large + emptied
                 try db.close()
                 try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
 
@@ -133,6 +133,31 @@ final class StalePageListTests: XCTestCase {
                 XCTAssertEqual(try again.fetchAll().compactMap { $0.storage["s"]?.stringValue?.count }.max(), 9_000, what)
                 try again.close()
             }
+        }
+    }
+
+    /// With MVCC on, a large record could get such a page twice: from the list, and as the next new page.
+    func testAPageThatWasNeverWrittenIsNotGivenOutTwice() throws {
+        for offset in [0, 1] {
+            try FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let db = try open()
+            _ = try db.insert(BlazeDataRecord(["v": .int(0)]))
+            try db.persist()
+            var layout = db.collection.mutationLayoutFromMemory()
+            layout.deletedPages = [layout.nextPageIndex + offset]
+            try db.close()
+            try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
+
+            let reopened = try open()
+            reopened.setMVCCEnabled(true)
+            for i in 1..<5 { _ = try reopened.insert(BlazeDataRecord(["v": .int(i), "s": .string(String(repeating: "x", count: 9_000))])) }
+            let used = reopened.collection.indexMap.values.joined()
+            XCTAssertEqual(Set(used).count, Array(used).count, "two records share a page")
+            try reopened.close()
+            let again = try open()
+            XCTAssertEqual(try values(again), Array(0..<5), "\(offset) behind the last page")
+            try again.close()
         }
     }
 
