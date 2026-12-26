@@ -164,6 +164,41 @@ final class UnfinishedLogWriteTests: XCTestCase {
         }
     }
 
+    /// Something else changes the log while the store is open. An older version of the page that is still in the log
+    /// must not replace the confirmed one.
+    func testACheckpointTakesNothingFromALogWhoseEndIsDamaged() throws {
+        let key = SymmetricKey(size: .bits256)
+        for cut in [false, true] {
+            for direct in [false, true] {
+                try place([:], log: Data())
+                let what = "\(cut ? "cut" : "zeros"), \(direct ? "writePage" : "synchronize")"
+                let store = try PageStore(fileURL: file, key: key)
+                try store.writePageUnsynchronized(index: 0, plaintext: Data("old".utf8))
+                try store.synchronize()
+                let start = try Data(contentsOf: log).count
+                if direct {
+                    try store.writePage(index: 0, plaintext: Data("new".utf8))
+                } else {
+                    try store.writePageUnsynchronized(index: 0, plaintext: Data("new".utf8))
+                    try store.synchronize()
+                }
+                let handle = try FileHandle(forUpdating: log)
+                let size = Int(try handle.seekToEnd())
+                XCTAssertGreaterThan(size, start)
+                try handle.truncate(atOffset: UInt64(start))
+                if !cut { try handle.truncate(atOffset: UInt64(size)) }
+                try handle.close()
+
+                try store.checkpoint()
+                XCTAssertEqual(try store.readPage(index: 0), Data("new".utf8), what)
+                store.simulateCrashForTests()
+                let reopened = try PageStore(fileURL: file, key: key)
+                XCTAssertEqual(try reopened.readPage(index: 0), Data("new".utf8), what)
+                reopened.close()
+            }
+        }
+    }
+
     /// Through the client: the second insert is not confirmed yet when the power goes.
     func testTheDatabaseOpensAfterAPowerLossDuringAnInsert() throws {
         for size in [10, 6_000] {

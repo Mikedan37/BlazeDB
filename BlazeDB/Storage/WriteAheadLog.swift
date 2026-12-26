@@ -532,6 +532,10 @@ internal final class WriteAheadLog: @unchecked Sendable {
         }
     }
 
+    /// Whether the last replay found every commit that this log synced or found when it was opened. A store that is
+    /// open has nothing unfinished in front of this point, so a commit that is missing there was damaged.
+    var replayFoundEverythingConfirmed: Bool { committedEnd >= durableOffset }
+
     /// Cuts off what a crash left behind the last complete commit. Call it after a replay that did not throw,
     /// before anything is appended: a commit behind a torn record would make it look like damage in the middle.
     func cutTornTail() throws {

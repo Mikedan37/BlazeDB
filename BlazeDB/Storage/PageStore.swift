@@ -465,6 +465,12 @@ public final class PageStore: @unchecked Sendable {
     private func _applyCommittedLegacyWALLocked() throws -> Int {
         guard let wal = wal else { return 0 }
         let entries = try wal.replay()
+        guard wal.replayFoundEverythingConfirmed else {
+            // Something outside damaged the end of the log. The newest version of every page is in memory or in the
+            // data file. What is left of the log is older, and must not replace it.
+            BlazeLogger.error("The end of the write-ahead log is damaged. Nothing is taken from it; the pages are written from memory.")
+            return 0
+        }
         var newest: [Int: Data] = [:]
         for entry in entries {
             if pagesEmptiedInWALOnly.contains(entry.pageIndex), entry.data.allSatisfy({ $0 == 0 }) { continue }
