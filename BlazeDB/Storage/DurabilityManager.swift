@@ -116,7 +116,7 @@ public final class DurabilityManager: @unchecked Sendable {
         guard cutNeedsSync else { return }
         guard let fh = fileHandle else {
             throw WALError.recoveryFailed(
-                "The WAL could not be cut off after a failed commit. Whether the transaction counts is open until the store is opened again"
+                "The WAL could not be cut off after a failed commit. It is not known whether the transaction counts until the store is opened again"
             )
         }
         do {
