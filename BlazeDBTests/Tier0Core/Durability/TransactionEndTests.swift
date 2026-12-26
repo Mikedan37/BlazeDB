@@ -79,18 +79,20 @@ final class TransactionEndTests: XCTestCase {
     }
 
     #if !BLAZEDB_LINUX_CORE
-    /// Search, location and vector queries find the records as they were, after a rollback of the whole transaction and
-    /// after one to a savepoint.
-    func testSearchLocationAndVectorQueriesAfterARollback() throws {
-        for toSavepoint in [false, true] {
+    /// Search, range, location and vector queries find the records as they were after a rollback of the whole transaction,
+    /// after one to a savepoint, and after `restore(from:)`. `vacuum()` changes nothing for them.
+    func testQueriesWithIndexesAfterTheRecordsWerePutBack() throws {
+        for way in ["rollback", "savepoint", "restore", "vacuum"] {
+            let toSavepoint = way == "savepoint"
             let db = try open()
             func place(_ title: String, _ position: Double, _ vector: [Double]) -> BlazeDataRecord {
-                BlazeDataRecord(["title": .string(title), "latitude": .double(position), "longitude": .double(position), "e": .vector(vector)])
+                BlazeDataRecord(["title": .string(title), "n": .int(Int(position)), "lat": .double(position), "lon": .double(position), "e": .vector(vector)])
             }
             let changed = try db.insert(place("apple", 10, [1, 0]))
             let deleted = try db.insert(place("cherry", 20, [0, 1]))
             try db.collection.enableSearch(on: ["title"])
-            try db.enableSpatialIndex()
+            try db.enableSpatialIndex(on: "lat", lonField: "lon")
+            try db.collection.createRangeIndex(on: "n")
             try db.enableVectorIndex(fieldName: "e")
             func check(_ what: String, _ expected: [String: Int], line: UInt = #line) throws {
                 for (word, count) in expected where Double(word) == nil {
@@ -100,22 +102,35 @@ final class TransactionEndTests: XCTestCase {
                     guard let position = Double(position) else { continue }
                     let near = try db.query().withinRadius(latitude: position, longitude: position, radiusMeters: 1_000).execute().records
                     XCTAssertEqual(near.count, count, "\(what): records near \(position)", line: line)
+                    let range = try db.query().whereRange("n", min: .int(Int(position) - 1), max: .int(Int(position) + 1)).execute().records
+                    XCTAssertEqual(range.count, count, "\(what): records from \(position - 1) to \(position + 1)", line: line)
                 }
             }
             let before = ["apple": 1, "banana": 0, "cherry": 1, "date": 0, "10": 1, "20": 1, "50": 0, "60": 0]
             try check("before", before)
-            try db.beginTransaction()
+            let backup = dir.appendingPathComponent("indexes.blazedb")
+            if way == "restore" { let _: BackupStats = try db.backup(to: backup) } else if way != "vacuum" { try db.beginTransaction() }
             if toSavepoint { try db.savepoint("start") }
             try db.update(id: changed, with: place("banana", 50, [0, 5]))
             try db.delete(id: deleted)
             _ = try db.insert(place("date", 60, [5, 5]))
-            try check("in the transaction", ["apple": 0, "banana": 1, "cherry": 0, "date": 1, "10": 0, "20": 0, "50": 1, "60": 1])
-            if toSavepoint { try db.rollbackToSavepoint("start") } else { try db.rollbackTransaction() }
-            try check(toSavepoint ? "after the savepoint" : "after the rollback", before)
+            let changedTo = ["apple": 0, "banana": 1, "cherry": 0, "date": 1, "10": 0, "20": 0, "50": 1, "60": 1]
+            try check("changed", changedTo)
+            switch way {
+            case "savepoint": try db.rollbackToSavepoint("start")
+            case "restore": try db.restore(from: backup)
+            case "vacuum": let _: Int = try db.vacuum()
+            default: try db.rollbackTransaction()
+            }
+            let after = way == "vacuum" ? changedTo : before
+            try check("after \(way)", after)
             XCTAssertNotNil(db.collection.cachedSpatialIndex)
+            XCTAssertTrue(db.collection.hasRangeIndex(for: "n"), way)
             XCTAssertEqual(db.collection.vectorIndex?.getStats().totalVectors, 2)
             if toSavepoint { try db.commitTransaction() }
-            try check("later", before)
+            try check("later", after)
+            _ = try db.insert(place("elder", 70, [1, 1]))
+            try check("after another insert", after.merging(["elder": 1, "70": 1]) { $1 })
             _ = try db.deleteMany(where: { _ in true })
             try db.close()
         }

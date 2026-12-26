@@ -223,14 +223,24 @@ public final class DynamicCollection {
         #endif
     }
 
-    /// These two live only in memory, so a collection that replaces another one has to build them again.
-    internal func takeOverSpatialAndVectorIndexes(of old: DynamicCollection) throws {
-        let (spatialFields, vectorField) = old.exclusively { (old.cachedSpatialIndexedFields, old.cachedVectorIndexedField) }
-        guard spatialFields != nil || vectorField != nil else { return }
+    /// Range, spatial and vector indexes live only in memory. A collection that replaces another one, because its files
+    /// were replaced, has to build them again. Without the spatial index, location queries look for other field names
+    /// and find nothing.
+    internal func takeOverMemoryOnlyIndexes(of old: DynamicCollection) throws {
+        let (rangeFields, spatialFields, vectorField) = old.exclusively {
+            (old.btreeIndexManager.indexNames, old.cachedSpatialIndexedFields, old.cachedVectorIndexedField)
+        }
+        guard !rangeFields.isEmpty || spatialFields != nil || vectorField != nil else { return }
         try exclusively {
+            let records = try _readAllNoSync().records
+            for field in rangeFields { _ = btreeIndexManager.getOrCreateIndex(for: field) }
+            for record in records {
+                guard let id = record.storage["id"]?.uuidValue else { continue }
+                btreeIndexManager.indexRecord(id: id, fields: record.storage)
+            }
             cachedSpatialIndexedFields = spatialFields
             cachedVectorIndexedField = vectorField
-            refillSearchSpatialAndVectorIndexes(from: try _fetchAllNoSync())
+            refillSearchSpatialAndVectorIndexes(from: records)
         }
     }
 

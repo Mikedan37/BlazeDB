@@ -2177,7 +2177,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         func use(_ reloaded: DynamicCollection) throws {
             reloaded.mvccEnabled = mvccEnabled
             reloaded.resyncMVCCWithCatalog()
-            try reloaded.takeOverSpatialAndVectorIndexes(of: collection)
+            try reloaded.takeOverMemoryOnlyIndexes(of: collection)
             collection = reloaded
         }
 

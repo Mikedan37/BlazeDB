@@ -60,6 +60,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - A write that threw, such as `insertMany` with an existing id, no longer takes effect after a crash.
 - `rollbackToSavepoint` no longer loses records that were deleted or updated after the savepoint.
 - A rollback also restores the schema version and other settings, index definitions, and the search, spatial and vector indexes. A migration that was rolled back used to count as done, and searches missed restored records.
+- `rollbackToSavepoint`, `vacuum()` and `restore(from:)` keep the range, spatial and vector indexes of the open database. Location queries on other fields than `latitude` and `longitude` found nothing afterwards, without an error.
 - A disk failure at the end of a transaction or a restore no longer lets a later open undo confirmed writes. A commit, rollback or restore reports success only once its result stays, and a client whose rollback failed refuses every call until the database is opened again.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
 - Opening a database whose write-ahead log cannot be read right now throws and keeps the log, so the writes in it are back at the next open that can read it. It used to take the failed read for the end of the log and empty it, and acknowledged writes were lost. `persist()`, and starting or committing a transaction, also throw while the log cannot be read ([#618](https://github.com/Mikedan37/BlazeDB/issues/618)).
