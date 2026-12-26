@@ -12,26 +12,19 @@ public final class StorageManager {
         self.fileURL = fileURL
     }
 
-    /// Perform garbage cleanup by deleting any orphaned records not present in the active store.
+    /// Removes entries of the catalog that a delete left behind when the process was killed: records whose pages are
+    /// all empty. Every other record stays, also one that cannot be read.
     public func performCleanup() throws {
-        let allIDs = try collection.fetchAllIDs()
-        let allRecords = try collection.fetchAll()
-        let usedIDs = Set(
-            allRecords.compactMap {
-                if case let .string(id) = $0.storage["id"] {
-                    return UUID(uuidString: id)
-                }
-                return nil
-            }
-        )
-        let garbage = allIDs.filter { !usedIDs.contains($0) }
+        // Only what a delete left behind. A record that cannot be read may still be recovered.
+        let unreadable = try collection.readAll().unreadable.map(\.id)
+        let garbage = collection.queue.sync { unreadable.filter(collection.isLeftoverOfDelete) }
 
         for id in garbage {
-            try? collection.delete(id: id)
-            BlazeLogger.debug("Deleted orphaned record: \(id)")
+            try collection.delete(id: id)
+            BlazeLogger.debug("Removed what was left of deleted record \(id)")
         }
 
-        BlazeLogger.info("Cleanup complete. Removed \(garbage.count) unused records.")
+        BlazeLogger.info("Cleanup complete. Removed \(garbage.count) leftovers of deleted records.")
     }
 
     /// Returns disk usage of the database file in bytes.
