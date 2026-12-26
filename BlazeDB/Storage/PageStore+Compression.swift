@@ -120,7 +120,7 @@ extension PageStore {
     public func readPageCompressed(index: Int) throws -> Data? {
         // Read stored page metadata to detect v0x03 format.
         let storedPage = try queue.sync {
-            try atomicRead(offset: off_t(index * pageSize), count: pageSize)
+            try _storedPage(index) ?? Data()
         }
         
         guard storedPage.count >= 9 else { return try readPage(index: index) }

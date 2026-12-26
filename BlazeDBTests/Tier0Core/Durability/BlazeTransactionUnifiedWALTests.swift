@@ -56,16 +56,16 @@ final class BlazeTransactionUnifiedWALTests: XCTestCase {
         store.close()
     }
 
-    func testFailedAbortAndCheckpointSyncAreReported() throws {
+    /// An abort needs no sync: recovery leaves out a transaction without a commit record.
+    func testAFailedCheckpointSyncIsReportedAndAnAbortNeedsNone() throws {
         defer { DurabilityManager._setSyncFailureForTests(false) }
         let dm = try DurabilityManager(walURL: tempDir.appendingPathComponent("test.wal"))
         let txID = UUID()
         try dm.appendBegin(transactionID: txID)
         DurabilityManager._setSyncFailureForTests(true)
-        XCTAssertThrowsError(try dm.appendAbort(transactionID: txID))
+        try dm.appendAbort(transactionID: txID)
         XCTAssertThrowsError(try dm.checkpoint())
         DurabilityManager._setSyncFailureForTests(false)
-        try dm.appendAbort(transactionID: txID)
         try dm.checkpoint()
         XCTAssertEqual(try dm.readAllEntries().count, 0)
         try dm.close()

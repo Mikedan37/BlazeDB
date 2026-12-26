@@ -169,6 +169,9 @@ extension BlazeDBClient {
             try collection.store.synchronize()
             try collection.saveLayout()
             try collection.store.checkpoint()
+            // The emptied WAL has to be synced before the files are replaced. After a power loss, the old one would
+            // be replayed over the compacted file.
+            try collection.store.synchronize()
 
             // Remove leftovers before the intent log exists. Recovery acts on these files only
             // when it finds the log, and must never see a backup from an earlier run.
