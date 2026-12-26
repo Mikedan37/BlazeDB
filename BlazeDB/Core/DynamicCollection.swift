@@ -547,6 +547,7 @@ public final class DynamicCollection {
                     }
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
+                try attachToLog(afterRollback: false)
                 layoutSignatureVerified = true
                 let recovered = !store.recoveredCommits.isEmpty
                 if recovered {
@@ -718,6 +719,9 @@ public final class DynamicCollection {
                     try saveLayout()
                     try store.checkpoint()
                 }
+                // After a kill, nothing is only in the log any more. Until the first write the files are as complete as after
+                // a close, and that write begins a log with an id of its own.
+                store.finishWAL(catalog: metaURL)
             } catch {
                 BlazeLogger.error("Failed to load layout from disk: \(error.localizedDescription) (type: \(type(of: error)), domain: \((error as NSError).domain), code: \((error as NSError).code))")
                 BlazeLogger.error("Meta file path: \(metaURL.path), exists: \(FileManager.default.fileExists(atPath: metaURL.path))")
@@ -740,10 +744,11 @@ public final class DynamicCollection {
                 self.cachedSearchIndex = nil
                 self.cachedSearchIndexedFields = []
                 try saveLayout()
+                try attachToLog(afterRollback: false)
             }
         }
         
-        /// Initializes a DynamicCollection using a preloaded StorageLayout.
+        /// Initializes a DynamicCollection using a preloaded StorageLayout, after a rollback to a savepoint.
         internal init(
             store: PageStore,
             layout: StorageLayout,
@@ -752,7 +757,7 @@ public final class DynamicCollection {
             encryptionKey: SymmetricKey,
             password: String? = nil,
             kdfSalt: Data? = nil
-        ) {
+        ) throws {
             // Initialize all stored properties first
             self.store = store
             self.metaURL = metaURL
@@ -791,6 +796,7 @@ public final class DynamicCollection {
             // Cache search index (stored property)
             self.cachedSearchIndex = layout.searchIndex
             self.cachedSearchIndexedFields = layout.searchIndexedFields
+            do { try attachToLog(afterRollback: true) } catch { layoutSignatureVerified = false; throw error }
             
             // Now we can access computed properties (spatial and vector indexes)
             // Cache spatial index (computed property via extension)
@@ -2019,7 +2025,14 @@ public final class DynamicCollection {
             }
         }
         
+        /// Saves everything. After it, a copy of the data file, the catalog and the salt is complete, until the next write.
         public func persist() throws {
+            try persist(keepingLog: false)
+        }
+
+        /// - Parameter keepingLog: True when more follows at once, as in a transaction. The log then keeps its start, which
+        ///   saves writing it again, and the other files still need it.
+        internal func persist(keepingLog: Bool) throws {
             try queue.sync(flags: .barrier) {
                 guard layoutSignatureVerified else {
                     let reason = "Cannot persist metadata: layout signature verification failed (read-only mode). Open the database with the correct password to persist changes."
@@ -2039,6 +2052,7 @@ public final class DynamicCollection {
                 unsavedChanges = 0
                 try store.checkpoint()
                 changesInLog = 0
+                if !keepingLog { store.finishWAL(catalog: metaURL) }
             }
         }
 
@@ -2055,7 +2069,7 @@ public final class DynamicCollection {
                     } catch { flushError = error }  // release first, surface after
                 }
 
-                store.close(keepingWAL: flushError != nil)
+                store.close(keepingWAL: flushError != nil, catalog: layoutSignatureVerified && !needsReopen ? metaURL : nil)
                 releaseCaches()
                 password = nil
                 closed = true
@@ -2132,6 +2146,21 @@ public final class DynamicCollection {
                 try store.checkpoint()
             } catch {
                 BlazeLogger.warn("Could not empty the WAL, will retry: \(error)")
+            }
+        }
+
+        /// Has the first record of the log noted in the catalog. That happens in the middle of a write, whose changes are
+        /// in memory and not confirmed yet, so a catalog that has to be saved for it is the one from the disk.
+        private func attachToLog(afterRollback: Bool) throws {
+            try store.attachCatalog(at: metaURL, afterRollback: afterRollback) { [metaURL, encryptionKey, password, kdfSalt] in
+                let layout = try StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt)
+                try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                do {
+                    try BlazeAuthoritativeFileOps.syncFolder(of: metaURL)
+                } catch {
+                    // The catalog is in place. Only a power loss could bring the one before it back.
+                    BlazeLogger.warn("Could not sync the folder of the catalog: \(error)")
+                }
             }
         }
 

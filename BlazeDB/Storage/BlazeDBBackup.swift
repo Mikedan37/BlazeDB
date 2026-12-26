@@ -94,7 +94,7 @@ extension BlazeDBClient {
         try persist()
 
         // What is there is removed below, and a folder would go with everything in it.
-        for target in [url] + ["meta", "indexes", "salt"].map(url.deletingPathExtension().appendingPathExtension) {
+        for target in [url] + ["meta", "indexes", "salt", "wal"].map(url.deletingPathExtension().appendingPathExtension) {
             try refuseOwnFile(target)
             var isFolder: ObjCBool = false
             if FileManager.default.fileExists(atPath: target.path, isDirectory: &isFolder), isFolder.boolValue {
@@ -110,6 +110,9 @@ extension BlazeDBClient {
             // Best-effort remove to avoid TOCTOU races in parallel test environments.
             BlazeAuthoritativeFileOps.removeItemIfExists(at: url, context: "backup(overwrite destination)")
         }
+        // Left when the backup before this one was opened and not closed. It does not belong to this one.
+        let oldWALURL = url.deletingPathExtension().appendingPathExtension("wal")
+        if FileManager.default.fileExists(atPath: oldWALURL.path) { try BlazeAuthoritativeFileOps.removeForGood(oldWALURL) }
         
         // Copy database file
         try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: url)
@@ -120,7 +123,7 @@ extension BlazeDBClient {
             if FileManager.default.fileExists(atPath: backupMetaURL.path) {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: backupMetaURL, context: "backup(stale meta)")
             }
-            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: backupMetaURL)
+            try CatalogLog.copyCatalog(at: metaURL, to: backupMetaURL, undoing: false)
         }
         
         // Copy indexes if they exist
@@ -246,6 +249,7 @@ extension BlazeDBClient {
         } catch {
             throw StorageLayout.openFailure(for: error, metaURL: backupMetaURL)
         }
+        try requireNoLogOf(backupAt: url)
         // Then all of it, on a copy, so that a damaged backup is refused while this database is open and stays untouched.
         do {
             if let problem = try problemOfBackup(at: url) { throw problem }
@@ -262,7 +266,7 @@ extension BlazeDBClient {
 
         // Keep the current database as a transaction backup until the restored one is open. After
         // a crash or an error in between, that backup is put back.
-        try persist()
+        try persist(keepingLog: true)
         // As in vacuum(): the emptied WAL has to be synced before the files are replaced.
         try collection.store.synchronize()
         try createDurableTransactionBackups()
@@ -647,8 +651,8 @@ extension BlazeDBClient {
     /// copy, so the backup itself is not changed, and keeps one record in memory at a time.
     ///
     /// - Parameter url: Backup file URL
-    /// - Returns: False if a file is missing, the backup belongs to a database with another key, or a record
-    ///   cannot be read
+    /// - Returns: False if a file is missing, the backup belongs to a database with another key, a record
+    ///   cannot be read, or the files are a copy of a database that was not closed
     /// - Throws: An error if the backup could not be checked, for example because the disk is full
     ///
     /// ## Example
@@ -680,6 +684,19 @@ extension BlazeDBClient {
         return true
     }
 
+    /// The files can be a copy of a database that was open or was killed. A restore uses only the data file and the catalog.
+    private func requireNoLogOf(backupAt url: URL) throws {
+        let base = url.deletingPathExtension()
+        guard CatalogLog.read(from: base.appendingPathExtension("meta"))?.isNeeded == true else { return }
+        let log = base.appendingPathExtension("wal").lastPathComponent
+        throw BlazeDBError.corruptedData(
+            location: url.path,
+            reason: "these files are from a database that was not closed, so its latest writes can be in \(log) only, which is not "
+                + "read here; no data was changed. Open them once as a database, with \(log) next to them, and close it. Then use "
+                + "them again"
+        )
+    }
+
     /// The disk is full, or there is no temporary folder that can be written.
     private struct NoPlaceForACopy: Error { let reason: Error }
 
@@ -707,6 +724,7 @@ extension BlazeDBClient {
         do {
             try requireSameSalt(asBackupAt: url)
             _ = try StorageLayout.loadSecure(from: copyMeta, signingKey: encryptionKey, password: password, salt: kdfSalt)
+            try requireNoLogOf(backupAt: url)
             let backup = try openCollection(at: copy, metaURL: copyMeta, validating: true)
             try? backup.close()
             return nil

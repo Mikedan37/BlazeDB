@@ -323,7 +323,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// This is a new database: the old log must not be replayed into it, and is kept under another name.
     private static func setAsideLeftoverWAL(of fileURL: URL) throws {
         let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
-        guard ((try? FileManager.default.attributesOfItem(atPath: walURL.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0 else { return }
+        guard WriteAheadLog.recordBytes(at: walURL) > 0 else { return }
         let asideURL = walURL.appendingPathExtension("orphaned-\(UUID().uuidString)")
         try FileManager.default.moveItem(at: walURL, to: asideURL)
         BlazeLogger.warn("Found a WAL without its database; kept it as \(asideURL.lastPathComponent)")
@@ -352,9 +352,11 @@ public final class BlazeDBClient: @unchecked Sendable {
         do {
             let layout = try verifiedLayout
                 ?? StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
-            let hasPages = [fileURL, fileURL.deletingPathExtension().appendingPathExtension("wal")].contains {
-                ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
-            }
+            // An empty data file is fine while the log has everything. A missing one never is: open creates it before the catalog.
+            // Over links: `fileExists` is false when the target is gone, and the size of the link itself says nothing.
+            let dataSize = !FileManager.default.fileExists(atPath: fileURL.path) ? nil
+                : ((try? FileManager.default.attributesOfItem(atPath: fileURL.resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.intValue
+            let hasPages = dataSize.map { $0 > 0 || WriteAheadLog.recordBytes(at: fileURL.deletingPathExtension().appendingPathExtension("wal")) > 0 } ?? false
             guard layout.indexMap.isEmpty || hasPages else {
                 throw BlazeDBError.corruptedData(
                     location: fileURL.path,
@@ -413,9 +415,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         let sidecarBase = fileURL.deletingPathExtension()
         let candidates = [
             fileURL,
-            sidecarBase.appendingPathExtension("meta"),
-            sidecarBase.appendingPathExtension("wal")
+            sidecarBase.appendingPathExtension("meta")
         ]
+        if WriteAheadLog.recordBytes(at: sidecarBase.appendingPathExtension("wal")) > 0 { return true }
 
         return candidates.contains { url in
             guard FileManager.default.fileExists(atPath: url.path),
@@ -956,7 +958,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
         try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: transactionBackupURL)
         if fm.fileExists(atPath: metaURL.path) {
-            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: transactionMetaBackupURL)
+            // The copy names the log whose changes it takes back, so the log needs its id now.
+            try collection.store.giveWALAnID()
+            try CatalogLog.copyCatalog(at: metaURL, to: transactionMetaBackupURL, undoing: true)
         }
         // The state file, written next, says that these copies are complete.
         try BlazeAuthoritativeFileOps.synchronize([transactionBackupURL, transactionMetaBackupURL])
@@ -1910,11 +1914,19 @@ public final class BlazeDBClient: @unchecked Sendable {
     
     /// Manually flush pending metadata changes to disk
     /// Useful when you need to ensure data is persisted before critical operations
+    ///
+    /// Outside a transaction, the `.blazedb`, `.meta` and `.salt` files are a complete copy after it, until the next write.
+    /// The exception is a `.meta` file that is write protected. `backup(to:)` always makes a complete copy.
     public func persist() throws {
+        try persist(keepingLog: false)
+    }
+
+    /// - Parameter keepingLog: True when more follows at once, see `DynamicCollection.persist(keepingLog:)`.
+    internal func persist(keepingLog: Bool) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
         try ensureNotClosed()
-        try collection.persist()
+        try collection.persist(keepingLog: keepingLog || transactionIndexMapSnapshot != nil)
         
         // ✅ FIX: Delete transaction log after successful persist
         // This prevents replaying already-persisted operations on next open
@@ -2298,7 +2310,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
 
         // Persist all in-memory changes before snapshotting
-        try persist()
+        try persist(keepingLog: true)
         try collection.store.synchronize()
         try collection.store.checkpoint()
 
@@ -2530,6 +2542,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     private func clearInMemoryTransactionState() {
         endAllSavepoints()
         if transactionIndexMapSnapshot != nil { uncommittedRows.end() }
+        collection.store.forgetUndoneWAL()
         transactionIndexMapSnapshot = nil
         transactionRecordSnapshot = nil
         transactionSecondaryIndexesSnapshot = nil

@@ -36,7 +36,14 @@ final class CrashRecoveryModelTests: XCTestCase {
     private struct Step {
         let model: Model
         let walSize: Int
+        /// The first blocks of the WAL at that time. They say how far it was confirmed.
+        let walStart: Data
         let catalog: Data
+
+        /// The WAL as it was then, or cut off a bit later, from what it became.
+        func wal(from later: Data, size: Int? = nil) -> Data {
+            walStart + later.prefix(size ?? walSize).dropFirst(walStart.count)
+        }
     }
 
     private struct Run {
@@ -70,8 +77,10 @@ final class CrashRecoveryModelTests: XCTestCase {
         var model: Model = [:]
         for value in 0..<8 { model[try db.insert(record(value, large: value % 4 == 0))] = value }
         try db.collection.createIndex(on: "group")
-        try db.persist()
-        XCTAssertEqual(read("wal").count, 0, "persist must leave an empty WAL")
+        // As every 100 changes. The public one also takes the start off the log, and the next write would put it back.
+        try db.collection.persist(keepingLog: true)
+        func walStart() -> Data { read("wal").prefix(WriteAheadLog.startSize) }
+        XCTAssertEqual(read("wal").count, WriteAheadLog.startSize, "persist must leave no record in the WAL")
         var baseData = read("blazedb"), baseCatalog = read("meta")
 
         var random = seed
@@ -79,7 +88,7 @@ final class CrashRecoveryModelTests: XCTestCase {
             random = random &* 6364136223846793005 &+ 1442695040888963407
             return Int((random >> 33) % UInt64(bound))
         }
-        var steps = [Step(model: model, walSize: 0, catalog: baseCatalog)]
+        var steps = [Step(model: model, walSize: WriteAheadLog.startSize, walStart: walStart(), catalog: baseCatalog)]
         for i in 0..<writes {
             let value = 1_000 + i, large = next(4) == 0
             let ids = model.keys.sorted { $0.uuidString < $1.uuidString }
@@ -105,7 +114,7 @@ final class CrashRecoveryModelTests: XCTestCase {
                 // The log was emptied. The files from before that are never on the drive with this log.
                 (baseData, baseCatalog, steps) = (read("blazedb"), read("meta"), [])
             }
-            steps.append(Step(model: model, walSize: walSize, catalog: read("meta")))
+            steps.append(Step(model: model, walSize: walSize, walStart: walStart(), catalog: read("meta")))
         }
         if writes > 1 { XCTAssertGreaterThan(steps.count, 8, "too few writes since the log was emptied") }
         return Run(db: db, baseData: baseData, baseCatalog: baseCatalog, steps: steps)
@@ -160,10 +169,10 @@ final class CrashRecoveryModelTests: XCTestCase {
             run.db.collection.store.simulateCrashForTests()
             try withExtendedLifetime(run.db) {
                 for (i, step) in run.steps.enumerated() {
-                    try assertRecovers(step.model, data: run.baseData, catalog: run.baseCatalog, wal: wal.prefix(step.walSize), mvcc: mvcc, "mvcc=\(mvcc) seed=\(seed) write \(i)")
+                    try assertRecovers(step.model, data: run.baseData, catalog: run.baseCatalog, wal: step.wal(from: wal), mvcc: mvcc, "mvcc=\(mvcc) seed=\(seed) write \(i)")
                     if i + 1 < run.steps.count, run.steps[i + 1].walSize - step.walSize > 1 {
                         let torn = run.steps[i + 1].walSize - 1
-                        try assertRecovers(step.model, or: run.steps[i + 1].model, data: run.baseData, catalog: run.baseCatalog, wal: wal.prefix(torn), mvcc: mvcc, "mvcc=\(mvcc) seed=\(seed) torn write \(i + 1)")
+                        try assertRecovers(step.model, or: run.steps[i + 1].model, data: run.baseData, catalog: run.baseCatalog, wal: step.wal(from: wal, size: torn), mvcc: mvcc, "mvcc=\(mvcc) seed=\(seed) torn write \(i + 1)")
                     }
                 }
             }
@@ -276,7 +285,7 @@ final class CrashRecoveryModelTests: XCTestCase {
         try withExtendedLifetime(run.db) {
             try run.baseData.write(to: file("blazedb"))
             try run.baseCatalog.write(to: file("meta"))
-            try wal.prefix(wal.count - 1).write(to: file("wal"))
+            try run.steps[0].wal(from: wal, size: wal.count - 1).write(to: file("wal"))
             let db = try open()
             let id = try db.insert(record(77, large: false))
             db.collection.store.simulateCrashForTests()
@@ -355,10 +364,18 @@ final class CrashRecoveryModelTests: XCTestCase {
         let last = try XCTUnwrap(run.steps.last)
         var wal = read("wal")
         try run.db.collection.queue.sync(flags: .barrier) { try run.db.collection.saveLayout() }
-        let catalog = read("meta"), data = read("blazedb")
+        // Those versions also know nothing of the start of the WAL, and drop what the catalog says about it.
+        func withoutLog(_ catalog: Data) throws -> Data {
+            try catalog.write(to: file("copy"))
+            let layout = try StorageLayout.loadSecure(from: file("copy"), signingKey: run.db.encryptionKey)
+            try FileManager.default.removeItem(at: file("copy"))
+            try layout.saveSecure(to: file("copy"), signingKey: run.db.encryptionKey)
+            return read("copy")
+        }
+        let catalog = try withoutLog(read("meta")), baseCatalog = try withoutLog(run.baseCatalog), data = read("blazedb")
         run.db.collection.store.simulateCrashForTests()
         try withExtendedLifetime(run.db) {
-            var offset = 0, commits = 0
+            var offset = WriteAheadLog.startSize, commits = 0
             var old = Data()
             while offset < wal.count {
                 if wal[offset..<(offset + 4)].elementsEqual("CLAW".utf8) {
@@ -385,7 +402,7 @@ final class CrashRecoveryModelTests: XCTestCase {
             log.close()
             try assertRecovers(last.model, data: data, catalog: catalog, wal: wal, mvcc: true, "older WAL, current catalog")
             // An older catalog stays as it was: nothing is added from this log.
-            try data.write(to: file("blazedb")); try run.baseCatalog.write(to: file("meta")); try wal.write(to: file("wal"))
+            try data.write(to: file("blazedb")); try baseCatalog.write(to: file("meta")); try wal.write(to: file("wal"))
             let db = try open()
             XCTAssertTrue(Set(db.collection.indexMap.keys).isSubset(of: Set(run.steps[0].model.keys)))
             try db.close()

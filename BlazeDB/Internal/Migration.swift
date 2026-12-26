@@ -49,7 +49,7 @@ extension BlazeDBClient {
         
         // Copy meta file if it exists
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            try? BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: backupMetaURL)
+            try? CatalogLog.copyCatalog(at: metaURL, to: backupMetaURL, undoing: false)
         }
         
         return (backupURL, backupMetaURL)

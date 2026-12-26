@@ -58,8 +58,7 @@ extension BlazeDBClient {
         let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
         var walFileSize: Int64 = 0
         if FileManager.default.fileExists(atPath: walURL.path) {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: walURL.path)
-            walFileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            walFileSize = WriteAheadLog.recordBytes(at: walURL)
         }
         
         let walStats = WALStats(

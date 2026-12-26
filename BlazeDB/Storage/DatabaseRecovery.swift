@@ -54,6 +54,24 @@ extension StorageLayout {
     }
 }
 
+extension BlazeDBError {
+    /// Confirmed writes can be missing, and opening the database would hide that. It says "no data" and not "no file" was
+    /// changed, because open removes the leftovers of a transaction that was finished or never began before it looks.
+    /// - Parameter isComplete: The other files need no log, for example because an older copy of them was put here.
+    static func incompleteLog(at url: URL, _ found: String, isComplete: Bool = false) -> BlazeDBError {
+        let log = url.lastPathComponent
+        return .corruptedData(
+            location: url.path,
+            reason: "\(found), so writes that were confirmed can be missing; no data was changed. This happens when the files "
+                + "are copied without \(log) while the database is open or was not closed, and after some power losses. "
+                + (isComplete ? "If you put an older copy of the database here, it is complete: move \(log) away. Otherwise, put"
+                    : "Put")
+                + " back the \(log) from the same moment as these files (one from an earlier copy can open, with wrong data), "
+                + "use a backup, or copy what is left into a new database with BlazeDBClient.recoverDatabase(at:password:to:)"
+        )
+    }
+}
+
 extension StorageLayout {
     /// A catalog without a signature. 2.8.2 could leave one behind when killed soon after a restore or
     /// an async vacuum.
@@ -142,15 +160,17 @@ public struct DatabaseRecoveryReport: Sendable {
     public let recordsWithOlderVersions: [UUID]
     /// Index definitions carried over from the damaged catalog. Create any others again.
     public let restoredIndexes: [String]
-    /// True when the copied write-ahead log was damaged or could not be read, so writes that were only there are missing.
+    /// True when the write-ahead log was missing, cut off, damaged or could not be read, or was left out because it
+    /// belongs to other files. Writes that were only in the right one are missing. The catalog says which log it needs, so
+    /// this is false when the catalog and the log are both missing.
     public let skippedWriteAheadLog: Bool
 }
 
 extension BlazeDBClient {
     /// Copies every readable record of a database that will not open into a new database.
     ///
-    /// Use this when opening throws `BlazeDBError.corruptedData` for the `.meta` file and there is
-    /// no backup. The source files are only read. Open the new database with the same password.
+    /// Use this when opening throws `BlazeDBError.corruptedData` for the `.meta` file, or for a `.wal` file that is missing,
+    /// cut off or belongs to other files, and there is no backup. The source files are only read. Open the new database with the same password.
     ///
     /// The catalog is what says which records are current, and recovery works without it. The
     /// result can therefore include records that were deleted while MVCC was on, or by BlazeDB
@@ -184,9 +204,12 @@ extension BlazeDBClient {
             // The catalog is written last, so an interrupted recovery leaves a copy that will not open.
             let swapLock = try FileSwapLock(for: source, operation: "recover database")
             defer { swapLock.release() }
+            var leavesOutLog = false
             try PageStore.withExclusiveAccess(to: source) {
                 try BlazeAuthoritativeFileOps.copyFile(at: source, to: destination)
-                for ext in ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
+                // Open refuses a log of other files, and sends people here. Its records would replace good ones.
+                leavesOutLog = WriteAheadLog.isForeign(at: file(source, "wal"), to: file(source, "meta"))
+                for ext in leavesOutLog ? ["salt"] : ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
                     try BlazeAuthoritativeFileOps.copyFile(at: file(source, ext), to: file(destination, ext))
                 }
             }
@@ -196,7 +219,10 @@ extension BlazeDBClient {
                 metaURL: file(destination, "meta"),
                 password: password,
                 salt: (try? Data(contentsOf: file(destination, "salt"))) ?? KeyManager.legacyPasswordSalt,
-                damagedCatalog: decodeWithoutVerifying(file(source, "meta"))
+                damagedCatalog: decodeWithoutVerifying(file(source, "meta")),
+                logIsMissing: leavesOutLog || CatalogLog.read(from: file(source, "meta")).map {
+                    (try? WriteAheadLog.requireFile(at: file(source, "wal"), for: $0)) == nil
+                } ?? false
             )
         } catch {
             for url in created {
@@ -211,7 +237,8 @@ extension BlazeDBClient {
         metaURL: URL,
         password: String,
         salt: Data,
-        damagedCatalog: StorageLayout?
+        damagedCatalog: StorageLayout?,
+        logIsMissing: Bool
     ) throws -> DatabaseRecoveryReport {
         // The old catalog is not trusted for anything that decides which records exist.
         let indexDefinitions = damagedCatalog?.secondaryIndexDefinitions ?? [:]
@@ -225,7 +252,7 @@ extension BlazeDBClient {
             keys.append(SymmetricKey(data: derived))
         }
 
-        var skippedWAL = false
+        var skippedWAL = false, logIsCutOff = false
         for key in keys {
             let store: PageStore
             do {
@@ -236,6 +263,8 @@ extension BlazeDBClient {
                 store = try PageStore(fileURL: dataURL, key: key, enableWAL: false)
             }
             defer { store.close() }
+            // Only the first store sees it, also with a wrong key: it empties the log.
+            logIsCutOff = logIsCutOff || store.walWasIncomplete
 
             let scan = try PageScan(store)
             // No record at all means a wrong key or lost data, not an empty database.
@@ -254,10 +283,9 @@ extension BlazeDBClient {
             // Without a schema version the next open would migrate, and so rewrite, every record.
             layout.metaData["schemaVersion"] = .int(schemaVersion)
             try layout.saveSecure(to: metaURL, signingKey: key)
-            if skippedWAL {
-                let walURL = dataURL.deletingPathExtension().appendingPathExtension("wal")
-                BlazeAuthoritativeFileOps.removeItemIfExists(at: walURL, context: "recoverDatabase(damaged wal copy)")
-            }
+            // It is empty or damaged. Its start belongs to the old catalog, and 2.8.2 refuses a log with one.
+            let walURL = dataURL.deletingPathExtension().appendingPathExtension("wal")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: walURL, context: "recoverDatabase(wal copy)")
             return DatabaseRecoveryReport(
                 destination: dataURL,
                 recoveredRecords: scan.chains.count,
@@ -266,7 +294,7 @@ extension BlazeDBClient {
                 unreadablePages: scan.unreadable,
                 recordsWithOlderVersions: scan.duplicated.sorted { $0.uuidString < $1.uuidString },
                 restoredIndexes: indexDefinitions.keys.sorted(),
-                skippedWriteAheadLog: skippedWAL
+                skippedWriteAheadLog: skippedWAL || logIsCutOff || logIsMissing
             )
         }
         throw BlazeDBError.corruptedData(

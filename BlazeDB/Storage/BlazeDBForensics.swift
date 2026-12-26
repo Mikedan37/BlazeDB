@@ -209,12 +209,12 @@ enum BlazeDBForensics {
         }
 
         // Page record: [magic "WALE" 4B] [pageIndex UInt32 LE] [dataLen UInt32 LE] [crc32 UInt32 LE] [data…]
-        // Commit record: 20 bytes, magic "WALC".
+        // Commit record: 20 bytes, magic "WALC". The log of a database has two blocks in front of them.
         let headerLen = 16
         let commitLen = 20
         let walMagic: UInt32 = 0x57414C45
         let walCommitMagic: UInt32 = 0x57414C43
-        var offset = 0
+        var offset = WriteAheadLog.firstRecord(in: data)
         var firstBreak: (Int, String)?
         while offset + 4 <= data.count {
             let magicBytes = data.subdata(in: offset..<(offset + 4))

@@ -743,7 +743,11 @@ extension StorageLayout {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]  // Ensure deterministic encoding for SecureLayout wrapper too
-        let data = try encoder.encode(secureLayout)
+        let encoded = try encoder.encode(secureLayout)
+        try CatalogLog.oneAtATime(url) { try Self.replaceCatalog(at: url, with: CatalogLog.keepingNote(of: url, in: encoded)) }
+    }
+
+    private static func replaceCatalog(at url: URL, with data: Data) throws {
         
         // Sync the new file before it takes the old one's place. Renaming first could leave an
         // empty catalog after a power loss, and open refuses a database without a usable one.
