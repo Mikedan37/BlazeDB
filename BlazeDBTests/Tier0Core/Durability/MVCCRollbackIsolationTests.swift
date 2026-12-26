@@ -151,16 +151,18 @@ final class MVCCRollbackIsolationTests: XCTestCase {
     }
 
     func testFailedCommitThatIsRolledBackStaysAway() throws {
-        try each { db in
-            let a = db.begin(), b = db.begin(), id = UUID()
-            let pages = try db.write(1, in: a)
-            try db.write(2, to: id, in: b)
-            db.assertCommitFails(a)
-            try b.commit()
-            try a.rollback()
-            try db.reopen()
-            db.assertEmpty(pages)
-            db.assertRecord(id, is: 2)
+        for closing in [false, true] {
+            try each { db in
+                let a = db.begin(), b = db.begin(), id = UUID()
+                let pages = try db.write(1, in: a)
+                try db.write(2, to: id, in: b)
+                db.assertCommitFails(a)
+                try b.commit()
+                try a.rollback()
+                try db.reopen(closing: closing)
+                db.assertEmpty(pages, "After \(closing ? "close()" : "a crash")")
+                db.assertRecord(id, is: 2)
+            }
         }
     }
 
@@ -181,15 +183,20 @@ final class MVCCRollbackIsolationTests: XCTestCase {
     /// The log has the pages by then. A commit that throws could still be rolled back, and would come back later.
     func testCommitCountsWhenTheDataFileCannotBeWritten() throws {
         defer { PageStore.mainFileWriteForTests = nil }
-        try each { db in
-            let a = db.begin(), id = UUID()
-            try db.write(1, to: id, in: a)
-            PageStore.mainFileWriteForTests = { throw Stop() }
-            XCTAssertNoThrow(try a.commit(), db.label)
-            db.assertRecord(id, is: 1)
-            PageStore.mainFileWriteForTests = nil
-            try db.reopen()
-            db.assertRecord(id, is: 1)
+        for closing in [false, true] {
+            try each { db in
+                let a = db.begin(), id = UUID()
+                try db.write(1, to: id, in: a)
+                PageStore.mainFileWriteForTests = { throw Stop() }
+                XCTAssertNoThrow(try a.commit(), db.label)
+                db.assertRecord(id, is: 1)
+                PageStore.mainFileWriteForTests = nil
+                // The store tries the data file again here.
+                try db.store.writePage(index: db.store.nextAvailablePageIndex(), plaintext: Data("other".utf8))
+                db.assertRecord(id, is: 1)
+                try db.reopen(closing: closing)
+                db.assertRecord(id, is: 1)
+            }
         }
     }
 
