@@ -76,6 +76,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private var durableOffset: off_t = 0
     /// A group whose sync failed could not be cut off. Nothing may be added, confirmed or read behind it.
     private var hasFailedTail = false
+    /// A commit record was written, and no sync since then has worked. It can be on the disk nevertheless.
+    private var hasUncertainCommit = false
     /// End of the last complete commit that `replayCommits` found.
     private var committedEnd: off_t = 0
 
@@ -291,7 +293,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
     }
 
     /// Notes how far everything is confirmed. Not synced: the next commit does that, so after a power loss the note can
-    /// be old, but never ahead of the records. A process that is killed leaves it exact.
+    /// be old. It is never ahead of the records, because it is only written after a sync that keeps the order: a log
+    /// that is shorter than its note looks cut off, and the database would not open. A process that is killed leaves
+    /// it exact.
     private func noteConfirmed() {
         guard let start, start.confirmed != durableOffset else { return }
         do {
@@ -393,6 +397,16 @@ internal final class WriteAheadLog: @unchecked Sendable {
         hasFailedTail = false
         currentOffset = durableOffset
         needsFsync = true
+        guard hasUncertainCommit else { return }
+        // The records and their commit can be on the disk although the sync reported an error. The cut has to get there
+        // too, or a power loss brings back an operation that threw.
+        do {
+            try BlazeAuthoritativeFileOps.syncInOrder(fd)
+            hasUncertainCommit = false
+        } catch {
+            // The next commit syncs the cut with itself, or throws as well.
+            BlazeLogger.error("A failed write was cut off the WAL, but that is not synced yet: \(error.localizedDescription)")
+        }
     }
 
     /// Tries again to cut off a group that `abortPendingGroup` had to leave.
@@ -443,6 +457,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         openGroupRaw.removeAll()
         nextTransactionID &+= 1
         needsFsync = true
+        hasUncertainCommit = true
     }
 
     /// Fsync pending WAL appends from `appendDeferred`.
@@ -461,19 +476,26 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
             }
             #endif
-            if fsync(fd) != 0 {
-                let err = errno
-                IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: -1, errnoValue: err)
-                throw NSError(domain: "WriteAheadLog", code: Int(err), userInfo: [
-                    NSLocalizedDescriptionKey: "WAL fsync failed: \(String(cString: strerror(err)))"
+            // Not a plain `fsync`: the file got longer, and on Apple's systems that would stay in memory. A power loss would
+            // take every commit since the file system last saved it. Now it can only take what the drive has not written
+            // from its own cache, and only the newest commits.
+            let isInOrder: Bool
+            do {
+                isInOrder = try BlazeAuthoritativeFileOps.syncInOrder(fd, orCompletely: false)
+            } catch let error as NSError {
+                IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: -1, errnoValue: Int32(error.code))
+                throw NSError(domain: "WriteAheadLog", code: error.code, userInfo: [
+                    NSLocalizedDescriptionKey: "WAL fsync failed: \(String(cString: strerror(Int32(error.code))))"
                 ])
             }
             IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: 0)
             WriteProfileCollector.addSyscall(kind: .fsync)
             needsFsync = false
+            hasUncertainCommit = false
             if openGroupRaw.isEmpty {
                 durableOffset = currentOffset
-                noteConfirmed()
+                // Otherwise the note could be ahead after a power loss. The log then opens, and a cut goes unnoticed.
+                if isInOrder { noteConfirmed() }
             }
         }
     }
@@ -805,11 +827,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// before anything is appended: a commit behind a torn record would make it look like damage in the middle.
     func cutTornTail() throws {
         guard fd >= 0, currentOffset > committedEnd else { return }
-        guard ftruncate(fd, committedEnd) == 0, fsync(fd) == 0 else {
-            let err = errno
-            throw NSError(domain: "WriteAheadLog", code: Int(err), userInfo: [
-                NSLocalizedDescriptionKey: "Could not cut the torn end off the WAL: \(String(cString: strerror(err)))"
-            ])
+        let failure = "Could not cut the torn end off the WAL"
+        guard ftruncate(fd, committedEnd) == 0 else { throw systemError(failure, errno) }
+        do {
+            try BlazeAuthoritativeFileOps.syncInOrder(fd)
+        } catch let error as NSError {
+            throw systemError(failure, Int32(error.code))
         }
         currentOffset = committedEnd
         durableOffset = committedEnd

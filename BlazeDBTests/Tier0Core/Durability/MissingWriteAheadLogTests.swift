@@ -22,7 +22,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
         PageStore._setCheckpointFsyncFailureForTests(false)
         WriteAheadLog.cutFailsForTests = false
-        BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = nil
+        BlazeAuthoritativeFileOps.orderedSyncForTests = nil
         BlazeAuthoritativeFileOps.beforeStepForTests = nil
         KeyManager.setTestPBKDF2IterationsOverride(nil)
         BlazeDBClient.clearCachedKey()
@@ -33,6 +33,13 @@ final class MissingWriteAheadLogTests: XCTestCase {
     // MARK: - Helpers
 
     private func url(_ name: String, _ ext: String) -> URL { folder.appendingPathComponent(name).appendingPathExtension(ext) }
+
+    private func failNextOrderedSync(_ error: Int32) {
+        BlazeAuthoritativeFileOps.orderedSyncForTests = { _ in
+            BlazeAuthoritativeFileOps.orderedSyncForTests = nil
+            return error
+        }
+    }
 
     private func open(_ name: String = "app") throws -> BlazeDBClient {
         BlazeDBClient.clearCachedKey()
@@ -517,7 +524,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         for what in ["blocks", "folder"] {
             let db = try open()
             if what == "blocks" {
-                BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = EIO
+                failNextOrderedSync(EIO)
             } else {
                 BlazeAuthoritativeFileOps.beforeStepForTests = { step, _ in if step == .syncFolder { throw POSIXError(.EIO) } }
             }
@@ -535,7 +542,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         }
         // A file system that does not know the ordered sync gets the ordinary one.
         let db = try open()
-        BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = ENOTSUP
+        failNextOrderedSync(ENOTSUP)
         _ = try db.insert(record(3))
         XCTAssertNotNil(db.collection.store.wal?.id)
         try db.close()
@@ -548,7 +555,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         for n in 0..<5 { _ = try db.insert(record(n)) }
         let model = try values(db)
         let full = try XCTUnwrap(try files()["wal"]), mark = full[4_096..<start]
-        BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = EIO
+        failNextOrderedSync(EIO)
         XCTAssertThrowsError(try db.persist())
         XCTAssertEqual(try files()["wal"]?.count, full.count, "the log was cut before its mark was set back")
         assertOpens(try files(), with: model, "after the failed checkpoint")
