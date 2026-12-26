@@ -235,14 +235,14 @@ public final class DynamicCollection {
     }
 
     /// A catalog of 2.8.2 can list pages of records as free after a rollback, and with MVCC name a next page that is
-    /// in use. An insert would be given such a page, and refused.
+    /// in use. An insert would be given such a page, and refused. A page that is listed twice would be given to two.
     private func keepRecordPagesOutOfReuse() {
         var used = Set<Int>()
         for pages in indexMap.values { used.formUnion(pages) }
-        let free = cachedDeletedPages.filter { !used.contains($0) }
         let next = max(nextPageIndex, (used.max() ?? -1) + 1)
+        let free = cachedDeletedPages.filter { used.insert($0).inserted }
         guard free.count != cachedDeletedPages.count || next != nextPageIndex else { return }
-        BlazeLogger.warn("The catalog offered pages of stored records for new ones: \(cachedDeletedPages.count - free.count) free pages, next page \(nextPageIndex) instead of \(next). Corrected.")
+        BlazeLogger.warn("The catalog offered pages for new records that are in use or listed twice: \(cachedDeletedPages.count - free.count) free pages, next page \(nextPageIndex) instead of \(next). Corrected.")
         cachedDeletedPages = free
         nextPageIndex = next
     }

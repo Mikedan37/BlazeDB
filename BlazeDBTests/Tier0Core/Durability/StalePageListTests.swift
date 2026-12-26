@@ -33,7 +33,7 @@ final class StalePageListTests: XCTestCase {
 
     /// 2.8.2 left these after a rollback of deletes, and with MVCC on. Every insert has to work, and lose nothing.
     func testInsertsWorkWhenTheCatalogOffersPagesOfRecords() throws {
-        for (name, staleFree, staleNext) in [("free pages", true, false), ("next page", false, true), ("both", true, true)] {
+        for (name, staleFree, staleNext) in [("free pages", true, false), ("next page", false, true), ("both", true, true), ("a free page twice", false, false)] {
             let db = try open()
             for i in 0..<6 {
                 _ = try db.insert(BlazeDataRecord(["v": .int(i), "s": .string(String(repeating: "x", count: i % 3 == 0 ? 9_000 : 10))]))
@@ -44,6 +44,10 @@ final class StalePageListTests: XCTestCase {
             var layout = db.collection.mutationLayoutFromMemory()
             if staleFree { layout.deletedPages += [used[0], used[3], used[used.count - 1]] }
             if staleNext { layout.nextPageIndex = 2 }
+            if !staleFree && !staleNext {
+                layout.deletedPages += [layout.nextPageIndex, layout.nextPageIndex]
+                layout.nextPageIndex += 1
+            }
             try db.close()
             try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
 
