@@ -10,19 +10,49 @@ import Crypto
 /// Two `MVCCTransaction`s are open on one `PageStore`. How one of them ends must not change what the other one saves,
 /// and nothing of an open or rolled back transaction may reach the disk.
 ///
-/// Every test runs with small records and with records of several pages.
+/// Every test runs with small records and with records of several pages, except the four that call `check`.
 final class MVCCRollbackIsolationTests: XCTestCase {
     private struct Stop: Error {}
 
     // MARK: - The other transaction is rolled back
 
-    func testCommitAfterOtherRollbackLegacyWAL() throws { try commitOneOfTwo(.legacy, rollBackOther: true) }
-    func testCommitAfterOtherRollbackUnifiedWAL() throws { try commitOneOfTwo(.unified, rollBackOther: true) }
-    func testCommitWithoutRollbackLegacyWAL() throws { try commitOneOfTwo(.legacy, rollBackOther: false) }
-    func testCommitWithoutRollbackUnifiedWAL() throws { try commitOneOfTwo(.unified, rollBackOther: false) }
+    func testCommitAfterOtherRollbackLegacyWAL() throws { try check(walMode: .legacy, rollBackOther: true) }
+    func testCommitAfterOtherRollbackUnifiedWAL() throws { try check(walMode: .unified, rollBackOther: true) }
+    func testCommitWithoutRollbackLegacyWAL() throws { try check(walMode: .legacy, rollBackOther: false) }
+    func testCommitWithoutRollbackUnifiedWAL() throws { try check(walMode: .unified, rollBackOther: false) }
 
-    private func commitOneOfTwo(_ mode: WALMode, rollBackOther: Bool) throws {
-        try each([mode]) { db in
+    private func check(walMode: WALMode, rollBackOther: Bool) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try PageStore(
+            fileURL: dir.appendingPathComponent("test.db"), key: SymmetricKey(size: .bits256), walMode: walMode)
+        defer { store.close() }
+
+        let versions = VersionManager()
+        let a = MVCCTransaction(versionManager: versions, pageStore: store)
+        let b = MVCCTransaction(versionManager: versions, pageStore: store)
+        let id = UUID()
+        let pagesA = try a.write(recordID: UUID(), record: BlazeDataRecord(["n": .int(1)]))
+        let pagesB = try b.write(recordID: id, record: BlazeDataRecord(["n": .int(2)]))
+        if rollBackOther { try a.rollback() }
+        XCTAssertNoThrow(try b.commit(), "commit() of b threw")
+
+        let reader = MVCCTransaction(versionManager: versions, pageStore: store)
+        do {
+            let record = try reader.read(recordID: id)
+            XCTAssertEqual(record?.storage["n"], .int(2), "pages a: \(pagesA), b: \(pagesB)")
+        } catch {
+            XCTFail("reading b's record threw \(String(reflecting: error)): \(error.localizedDescription); pages a: \(pagesA), b: \(pagesB)")
+        }
+        withExtendedLifetime(a) {}  // a stays open until here: its deinit rolls back
+    }
+
+    func testCommitAfterOtherRollbackInBothSizes() throws { try commitOneOfTwo(rollBackOther: true) }
+    func testCommitWithoutRollbackInBothSizes() throws { try commitOneOfTwo(rollBackOther: false) }
+
+    private func commitOneOfTwo(rollBackOther: Bool) throws {
+        try each { db in
             let a = db.begin(), b = db.begin(), id = UUID()
             try db.write(1, in: a)
             try db.write(2, to: id, in: b)
