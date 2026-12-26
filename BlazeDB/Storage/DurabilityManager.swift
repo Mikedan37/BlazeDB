@@ -200,8 +200,13 @@ public final class DurabilityManager: @unchecked Sendable {
 
     /// Cuts the WAL off at `offset`. Caller must hold `lock`.
     private func takeBackEntry(at offset: off_t, in fh: FileHandle) {
+        #if DEBUG
+        let cut = Self.cutFailsForTests ? -1 : ftruncate(fh.fileDescriptor, offset)
+        #else
+        let cut = ftruncate(fh.fileDescriptor, offset)
+        #endif
         // If it cannot be taken back, stop using this WAL: the outcome is open until the next recovery.
-        if ftruncate(fh.fileDescriptor, offset) != 0 {
+        if cut != 0 {
             fileHandle = nil
             try? fh.close()
         }
@@ -426,6 +431,8 @@ public final class DurabilityManager: @unchecked Sendable {
     #if DEBUG
     private static let syncFailureLock = NSLock()
     nonisolated(unsafe) private static var syncFailureForTests = false
+    /// Test-only: entries cannot be cut off the WAL.
+    nonisolated(unsafe) static var cutFailsForTests = false
 
     /// Test-only: every WAL fsync fails.
     static func _setSyncFailureForTests(_ enabled: Bool) {
