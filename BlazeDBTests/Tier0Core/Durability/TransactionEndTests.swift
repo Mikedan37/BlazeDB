@@ -79,6 +79,44 @@ final class TransactionEndTests: XCTestCase {
     }
 
     #if !BLAZEDB_LINUX_CORE
+    func testARollbackRestoresTheSettingsOfTheLocationAndVectorIndexes() throws {
+        for change in ["off", "other fields"] {
+            let db = try open()
+            _ = try db.insert(BlazeDataRecord(["lat": .double(10), "lon": .double(10), "e": .vector([1, 0]), "f": .vector([1, 0])]))
+            try db.enableSpatialIndex(on: "lat", lonField: "lon")
+            try db.enableVectorIndex(fieldName: "e")
+            func found() throws -> [Int] {
+                [try db.query().withinRadius(latitude: 10, longitude: 10, radiusMeters: 1_000).execute().records.count,
+                 try db.query().vectorNearest(field: "e", to: [1, 0], limit: 5).execute().records.count]
+            }
+            XCTAssertEqual(try found(), [1, 1])
+            try db.beginTransaction()
+            if change == "off" {
+                db.disableSpatialIndex()
+                try db.disableVectorIndex()
+            } else {
+                try db.enableSpatialIndex(on: "lon", lonField: "nothing")
+                try db.enableVectorIndex(fieldName: "f")
+            }
+            try db.rollbackTransaction()
+            XCTAssertEqual(try found(), [1, 1], change)
+            XCTAssertEqual(db.collection.cachedSpatialIndexedFields?.latField, "lat", change)
+            XCTAssertEqual(db.collection.cachedVectorIndexedField, "e", change)
+            try db.beginTransaction()
+            db.disableSpatialIndex()
+            try db.disableVectorIndex()
+            try db.commitTransaction()
+            try db.beginTransaction()
+            try db.enableSpatialIndex(on: "lat", lonField: "lon")
+            try db.enableVectorIndex(fieldName: "e")
+            try db.rollbackTransaction()
+            XCTAssertNil(db.collection.cachedSpatialIndex, change)
+            XCTAssertNil(db.collection.vectorIndex, change)
+            _ = try db.deleteMany(where: { _ in true })
+            try db.close()
+        }
+    }
+
     /// Search, range, location and vector queries find the records as they were after a rollback of the whole transaction,
     /// after one to a savepoint, and after `restore(from:)`. `vacuum()` changes nothing for them.
     func testQueriesWithIndexesAfterTheRecordsWerePutBack() throws {
@@ -155,6 +193,7 @@ final class TransactionEndTests: XCTestCase {
         XCTAssertThrowsError(try db.rollbackToSavepoint("s"))
         BlazeAuthoritativeFileOps.beforeStepForTests = nil
         XCTAssertEqual(fired, 1)
+        XCTAssertThrowsError(try db.rollbackToSavepoint("s"))
         XCTAssertThrowsError(try db.commitTransaction())
         try db.close()
         let reopened = try open()
@@ -164,35 +203,48 @@ final class TransactionEndTests: XCTestCase {
 
     // MARK: - A failure at every step
 
-    /// Fails every single step on the transaction's files, alone, twice, and from there on. Then checks the files that a
+    /// Fails every single step on the transaction's files: alone, twice, from there on, and from there on except for
+    /// removing files. Then checks the files that a
     /// killed process leaves, and the ones that a power loss leaves when nothing unsynced arrived.
     func testNoLaterOpenUndoesConfirmedWrites() throws {
-        for end in ["commit", "rollback", "begin", "restore"] {
+        for end in ["commit", "commit, then rollback", "commit, then reopen", "rollback", "rollback, then reopen", "begin", "begin, then reopen",
+                    "restore", "restore, then reopen"] {
             var steps = Int.max, at = 0, fired = 0, reported = 0, threw = 0
             while at < steps {
-                for count in [1, 2, Int.max] {
+                for (count, onlySyncs) in [(1, false), (2, false), (Int.max, false), (Int.max, true)] {
                     try FileManager.default.removeItem(at: dir)
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                     let disk = SyncedFiles(dir)
-                    let db = try open()
+                    var db = try open()
                     _ = try db.insert(record(1))
                     var before = [1], after = [1, 2]
                     switch end {
-                    case "commit": try db.beginTransaction(); _ = try db.insert(record(2))
-                    case "rollback": try db.beginTransaction(); _ = try db.insert(record(2)); (before, after) = ([1], [1])
-                    case "begin": (before, after) = ([1], [1])
+                    case _ where end.hasPrefix("commit"): try db.beginTransaction(); _ = try db.insert(record(2))
+                    case _ where end.hasPrefix("rollback"): try db.beginTransaction(); _ = try db.insert(record(2)); (before, after) = ([1], [1])
+                    case _ where end.hasPrefix("begin"): (before, after) = ([1], [1])
                     default: _ = try db.backup(to: backup); _ = try db.insert(record(2)); (before, after) = ([1, 2], [1])
                     }
-                    disk.failFrom(at, count: count)
+                    disk.failFrom(at, count: count, onlySyncs: onlySyncs)
                     var worked = true
                     do {
                         switch end {
-                        case "commit": try db.commitTransaction()
-                        case "rollback": try db.rollbackTransaction()
-                        case "begin": try db.beginTransaction()
+                        case _ where end.hasPrefix("commit"): try db.commitTransaction()
+                        case _ where end.hasPrefix("rollback"): try db.rollbackTransaction()
+                        case _ where end.hasPrefix("begin"): try db.beginTransaction()
                         default: try db.restore(from: backup)
                         }
-                    } catch { worked = false }
+                    } catch {
+                        worked = false
+                        disk.stopFailing()
+                        if end == "commit, then rollback", (try? db.rollbackTransaction()) != nil { after = before }
+                        if end.hasSuffix("reopen") {
+                            try db.close()
+                            db = try self.open()
+                            let found = try values(db)
+                            XCTAssertTrue(found == before || found == after, "\(end), step \(at): \(found)")
+                            (before, after) = (found, found)
+                        }
+                    }
                     steps = min(steps, disk.failed == 0 ? disk.steps : .max)
                     fired += disk.failed
                     if worked { reported += 1 } else { threw += 1 }
@@ -202,7 +254,8 @@ final class TransactionEndTests: XCTestCase {
                     var confirmed = worked ? after : nil
                     if !open, (try? db.insert(record(3))) != nil { confirmed = (confirmed ?? before) + [3] }
 
-                    let what = "\(end), failures from step \(at) on (\(count == .max ? "all" : "\(count)")), \(worked ? "reported as done" : "threw")"
+                    let failures = count < .max ? "\(count)" : onlySyncs ? "all syncs" : "all"
+                    let what = "\(end), failures from step \(at) on (\(failures)), \(worked ? "reported as done" : "threw")"
                     let images = [("killed", try disk.now()), ("power loss", try disk.afterPowerLoss())]
                     try? db.close()
                     for (name, files) in images {
@@ -221,6 +274,8 @@ final class TransactionEndTests: XCTestCase {
                         if let confirmed, !open {
                             // Where the call threw and a later write was accepted, either result is fine, but not without that write.
                             XCTAssertTrue(found == confirmed || (!worked && found == after + [3]), "\(what), \(name): \(found), expected \(confirmed)")
+                        } else if open, !db.transactionRecoveryRequired {
+                            XCTAssertEqual(found, before, "\(what), \(name): the transaction goes on, so nothing of it may stay")
                         } else {
                             XCTAssertTrue(found == before || found == after, "\(what), \(name): \(found), expected \(before) or \(after)")
                         }
@@ -256,7 +311,8 @@ final class TransactionEndTests: XCTestCase {
                 ("query", { _ = try db.query().execute() }), ("a query made before", { _ = try query.execute() }),
                 ("setSchemaVersion", { try db.setSchemaVersion(SchemaVersion(major: 7, minor: 0)) }),
                 ("clearReuseablePages", { try db.clearReuseablePages() }), ("begin", { try db.beginTransaction() }),
-                ("persist", { try db.persist() }),
+                ("persist", { try db.persist() }), ("getSchemaVersion", { _ = try db.getSchemaVersion() }),
+                ("a query after setMVCCEnabled", { db.setMVCCEnabled(true); _ = try db.query().execute() }),
             ] as [(String, () throws -> Void)] { XCTAssertThrowsError(try call(), "\(name), MVCC \(mvcc)") }
             try db.close()
             let reopened = try open()
@@ -274,7 +330,7 @@ private final class SyncedFiles {
     private let dir: URL
     private var names: [String: UInt64] = [:]
     private var contents: [UInt64: Data] = [:]
-    private var failAt = Int.max, failures = 0
+    private var failAt = Int.max, failures = 0, onlySyncs = false
     private(set) var steps = 0, failed = 0
 
     init(_ dir: URL) {
@@ -282,13 +338,15 @@ private final class SyncedFiles {
         BlazeAuthoritativeFileOps.beforeStepForTests = { [weak self] step, url in try self?.before(step, url) }
     }
 
-    func failFrom(_ step: Int, count: Int) { steps = 0; failed = 0; failAt = step; failures = count }
+    func failFrom(_ step: Int, count: Int, onlySyncs: Bool) {
+        (steps, failed, failAt, failures, self.onlySyncs) = (0, 0, step, count, onlySyncs)
+    }
     func stopFailing() { failures = 0 }
 
     private func before(_ step: BlazeAuthoritativeFileOps.Step, _ url: URL) throws {
         guard url.path.hasPrefix(dir.path) else { return }
         defer { steps += 1 }
-        if steps >= failAt, failed < failures { failed += 1; throw Injected() }
+        if steps >= failAt, failed < failures, !(onlySyncs && step == .remove) { failed += 1; throw Injected() }
         switch step {
         case .syncFile: contents[try inode(url)] = try Data(contentsOf: url)
         case .syncFolder: names = try transactionFiles().reduce(into: [:]) { $0[$1] = try inode(dir.appendingPathComponent($1)) }

@@ -1001,9 +1001,11 @@ public final class BlazeDBClient: @unchecked Sendable {
     private static func markTransactionFinished(_ stateURL: URL) throws {
         do {
             // In place: until this is on the disk nothing was reported as saved, and a half written state file counts
-            // as interrupted. A new file would only count once the folder is synced too.
+            // as interrupted.
             let state = DurableTransactionState(phase: finishedPhase, startedAtISO8601: ISO8601DateFormatter().string(from: Date()))
             try BlazeAuthoritativeFileOps.overwriteJSON(stateURL, with: JSONEncoder().encode(state))
+            // The file can be one whose name did not reach the disk when it was written. An older one would come back.
+            try BlazeAuthoritativeFileOps.syncFolder(of: stateURL)
         } catch {
             BlazeLogger.warn("Could not mark the transaction as finished, removing its state file instead: \(error)")
             try BlazeAuthoritativeFileOps.removeForGood(stateURL)
@@ -1026,6 +1028,8 @@ public final class BlazeDBClient: @unchecked Sendable {
         // the backup may be half written, or belong to a transaction that already committed.
         guard hasState else {
             BlazeLogger.warn("Discarding transaction backup without a state file")
+            // If its removal is not on the disk yet, a power loss would bring the state file back after new writes.
+            try BlazeAuthoritativeFileOps.removeForGood(stateURL)
             BlazeAuthoritativeFileOps.removeItemIfExists(at: backupURL, context: "restoreDurableTransactionBackupIfPresent(incomplete backup)")
             BlazeAuthoritativeFileOps.removeItemIfExists(at: metaBackupURL, context: "restoreDurableTransactionBackupIfPresent(incomplete metaBackup)")
             return
@@ -1035,6 +1039,8 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         if state?.phase == finishedPhase {
             BlazeLogger.info("The last transaction or restore was finished; removing its backup")
+            // What was read here may not be on the disk yet, when the sync failed or the process was killed before it.
+            try markTransactionFinished(stateURL)
             for (artifact, name) in [(stateURL, "state"), (backupURL, "backup"), (metaBackupURL, "metaBackup")] {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: artifact, context: "restoreDurableTransactionBackupIfPresent(finished \(name))")
             }
@@ -2354,7 +2360,13 @@ public final class BlazeDBClient: @unchecked Sendable {
             try clearDurableTransactionArtifacts()
         } catch {
             // The transaction goes on, so a crash has to undo all of it again.
-            do { try writeDurableTransactionState(phase: Self.openPhase) } catch { requireReopen() }
+            do {
+                try writeDurableTransactionState(phase: Self.openPhase)
+            } catch {
+                // Now the next open decides.
+                requireReopen()
+                throw BlazeDBError.transactionFailed("It is not known whether the commit is saved. Close and reopen the database to find out", underlyingError: error)
+            }
             throw commitFailure(error)
         }
         settlePendingChanges()

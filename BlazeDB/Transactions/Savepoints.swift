@@ -216,6 +216,7 @@ extension BlazeDBClient {
     public func rollbackToSavepoint(_ name: String) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
+        try ensureNotClosed()
 
         guard transactionIndexMapSnapshot != nil else {
             throw BlazeDBError.transactionFailed("Cannot rollback to savepoint: not in a transaction")

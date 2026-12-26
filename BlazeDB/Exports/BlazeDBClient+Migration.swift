@@ -16,6 +16,7 @@ extension BlazeDBClient {
     /// - Returns: Current schema version, or nil if not versioned
     /// - Throws: Error if metadata cannot be read
     public func getSchemaVersion() throws -> SchemaVersion? {
+        try ensureNotClosed()
         let meta = try collection.fetchMeta()
         
         guard let majorValue = meta["schema_version_major"],

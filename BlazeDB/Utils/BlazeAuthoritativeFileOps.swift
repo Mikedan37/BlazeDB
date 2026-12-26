@@ -22,7 +22,7 @@ enum BlazeAuthoritativeFileOps {
     nonisolated(unsafe) static var beforeStepForTests: ((Step, URL) throws -> Void)?
     #endif
 
-    private static func syncFolder(of url: URL) throws {
+    static func syncFolder(of url: URL) throws {
         let folder = url.deletingLastPathComponent()
         #if DEBUG
         try beforeStepForTests?(.syncFolder, folder)
@@ -52,7 +52,6 @@ enum BlazeAuthoritativeFileOps {
     }
 
     /// Changes the content of an existing JSON file in place. A crash in between can leave a mix of old and new.
-    /// Unlike `replace`, this needs no sync of the folder.
     static func overwriteJSON(_ url: URL, with data: Data) throws {
         let handle = try FileHandle(forUpdating: url)
         do {

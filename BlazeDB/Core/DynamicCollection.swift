@@ -174,29 +174,34 @@ public final class DynamicCollection {
     }
     internal var fieldTypes: [String: String] = [:]
 
-    /// What the catalog holds besides the records, their pages and the entries of their indexes.
+    /// What a transaction can change besides the records, their pages and the entries of their indexes.
     internal struct CatalogSettings {
         let metaData: [String: BlazeDocumentField]
         let fieldTypes: [String: String]
         let secondaryIndexDefinitions: [String: [String]]
         let searchIndexedFields: [String]
+        let spatialIndexedFields: (latField: String, lonField: String)?
+        let vectorIndexedField: String?
     }
 
     /// After setting it, call `refillSearchSpatialAndVectorIndexes`.
     internal var catalogSettings: CatalogSettings {
         get {
             CatalogSettings(metaData: metaData, fieldTypes: fieldTypes, secondaryIndexDefinitions: secondaryIndexDefinitions,
-                            searchIndexedFields: cachedSearchIndexedFields)
+                            searchIndexedFields: cachedSearchIndexedFields, spatialIndexedFields: cachedSpatialIndexedFields,
+                            vectorIndexedField: cachedVectorIndexedField)
         }
         set {
             metaData = newValue.metaData
             fieldTypes = newValue.fieldTypes
             secondaryIndexDefinitions = newValue.secondaryIndexDefinitions
             cachedSearchIndexedFields = newValue.searchIndexedFields
+            cachedSpatialIndexedFields = newValue.spatialIndexedFields
+            cachedVectorIndexedField = newValue.vectorIndexedField
         }
     }
 
-    /// Builds the ones that are switched on from `records`. Call it as a writer.
+    /// Builds the ones that are switched on from `records`, and drops the others. Call it as a writer.
     internal func refillSearchSpatialAndVectorIndexes(from records: [BlazeDataRecord]) {
         if cachedSearchIndexedFields.isEmpty {
             cachedSearchIndex = nil
@@ -209,8 +214,11 @@ public final class DynamicCollection {
         if let (latField, lonField) = cachedSpatialIndexedFields {
             let spatial = SpatialIndex()
             spatial.enable(on: latField, lonField: lonField)
-            records.forEach { spatial.indexRecord($0) }
+            // One by one, each would count the whole tree again.
+            spatial.indexRecords(records)
             cachedSpatialIndex = spatial
+        } else {
+            cachedSpatialIndex = nil
         }
         if let field = cachedVectorIndexedField {
             let vectors = VectorIndex()
@@ -219,6 +227,8 @@ public final class DynamicCollection {
                 vectors.insert(vector, id: id)
             }
             _vectorIndex = vectors
+        } else {
+            _vectorIndex = nil
         }
         #endif
     }

@@ -29,6 +29,8 @@ extension BlazeDBClient {
     ///
     /// - Parameter enabled: true to enable MVCC, false for legacy mode (default)
     public func setMVCCEnabled(_ enabled: Bool) {
+        // Reading with MVCC would show the state that the next open replaces.
+        guard !transactionRecoveryRequired else { return }
         let collection = self.collection
         collection.queue.sync(flags: .barrier) {
             let previous = collection.mvccEnabled
