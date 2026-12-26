@@ -685,6 +685,48 @@ final class DamagedCatalogTests: XCTestCase {
         }
     }
 
+    /// Recovery only reads the damaged database, also over a link, and what it writes stands on its own.
+    func testRecoveryOverALinkLeavesTheOriginalAlone() throws {
+        let records = try seed()
+        let db = try open(url)
+        let new = try db.insert(BlazeDataRecord(["value": .int(77)]))
+        db.collection.store.simulateCrashForTests()     // the last insert is only in the log
+        let folder = dir.appendingPathComponent("links")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for ext in ["blazedb", "meta", "wal", "salt"] {
+            try FileManager.default.createSymbolicLink(
+                atPath: folder.appendingPathComponent("app.\(ext)").path, withDestinationPath: "../app.\(ext)")
+        }
+        let before = try ["blazedb", "meta", "wal", "salt"].map { try Data(contentsOf: dir.appendingPathComponent("app.\($0)")) }
+
+        let saved = dir.appendingPathComponent("saved.blazedb")
+        XCTAssertNoThrow(try BlazeDBClient.recoverDatabase(at: folder.appendingPathComponent("app.blazedb"), password: password, to: saved))
+        let recovered = try open(saved)
+        XCTAssertEqual(Set(try recovered.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), Set(records.keys).union([new]))
+        _ = try recovered.deleteMany(where: { _ in true })
+        try recovered.close()
+        let after = try ["blazedb", "meta", "wal", "salt"].map { try Data(contentsOf: dir.appendingPathComponent("app.\($0)")) }
+        XCTAssertEqual(after, before, "the source was changed")
+        withExtendedLifetime(db) {}
+    }
+
+    /// Someone moved the file behind the link away while the database is open.
+    func testABackupOfALinkThatLeadsNowhereIsNotReportedAsDone() throws {
+        try seed()
+        let link = dir.appendingPathComponent("link.blazedb"), moved = dir.appendingPathComponent("moved.blazedb")
+        for ext in ["blazedb", "meta", "salt"] {
+            try FileManager.default.createSymbolicLink(
+                at: dir.appendingPathComponent("link.\(ext)"), withDestinationURL: dir.appendingPathComponent("app.\(ext)"))
+        }
+        let db = try open(link)
+        try FileManager.default.moveItem(at: url, to: moved)
+        let backup: (URL) throws -> Void = { let _: BackupStats = try db.backup(to: $0) }
+        XCTAssertThrowsError(try backup(dir.appendingPathComponent("backup.blazedb")))
+        XCTAssertThrowsError(try db.beginTransaction())
+        try FileManager.default.moveItem(at: moved, to: url)
+        try db.close()
+    }
+
     /// If another account opens the database through its group, it still can after a restore.
     func testRestoreKeepsThePermissionsOfTheDatabase() throws {
         try seed()

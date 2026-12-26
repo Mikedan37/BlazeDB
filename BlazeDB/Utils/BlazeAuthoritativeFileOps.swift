@@ -48,6 +48,10 @@ enum BlazeAuthoritativeFileOps {
     /// Copies the content also when `source` is a link. `copyItem` would copy the link, and such a backup changes with
     /// the database.
     static func copyFile(at source: URL, to target: URL) throws {
+        // A link that leads nowhere cannot be resolved, and would be copied itself.
+        guard FileManager.default.fileExists(atPath: source.path) else {
+            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: source.path])
+        }
         try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: target)
     }
 
