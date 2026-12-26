@@ -32,13 +32,19 @@ final class EnvironmentLookupCostTests: XCTestCase {
         let small = try db.insert(record(100)), large = try db.insert(record(6_000))
         for name in fillers { setenv(name, "a value of ordinary length", 1) }
 
-        /// The fastest of ten, in milliseconds.
+        /// Processor time of this thread in milliseconds. A write also waits for the disk, which says nothing here.
+        func now() -> Double {
+            var time = timespec()
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+            return Double(time.tv_sec) * 1e3 + Double(time.tv_nsec) / 1e6
+        }
+        /// The fastest of ten.
         func fastest(_ body: () throws -> Void) rethrows -> Double {
             var best = Double.infinity
             for _ in 0..<10 {
-                let start = DispatchTime.now().uptimeNanoseconds
+                let start = now()
                 try body()
-                best = min(best, Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                best = min(best, now() - start)
             }
             return best
         }
@@ -49,7 +55,7 @@ final class EnvironmentLookupCostTests: XCTestCase {
             ("update of a large record", try fastest { try db.update(id: large, with: record(6_001)) }),
         ]
         for (name, time) in writes {
-            XCTAssertLessThan(time, copy * 2, "\(name): \(time) ms, one copy of the environment takes \(copy) ms")
+            XCTAssertLessThan(time, copy, "\(name): \(time) ms, one copy of the environment takes \(copy) ms")
         }
     }
 }
