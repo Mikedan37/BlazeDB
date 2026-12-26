@@ -68,15 +68,17 @@ final class BackupAfterKilledDeleteTests: XCTestCase {
     }
 
     /// A database that still lists `count` deleted records. Its index has them too.
-    private func databaseWithLeftovers(_ name: String, count: Int) throws -> (db: BlazeDBClient, kept: [UUID], deleted: [UUID]) {
+    private func databaseWithLeftovers(_ name: String, count: Int, size: Int = 10) throws -> (db: BlazeDBClient, kept: [UUID], deleted: [UUID]) {
         let db = try BlazeDBClient(name: "app", fileURL: dir.appendingPathComponent("\(name).blazedb"), password: "Killed-Delete-2026!")
         try db.createIndex(on: "tag")
-        let ids = try (0..<count + 4).map { try db.insert(BlazeDataRecord(["n": .int($0), "tag": .string("old")])) }
+        let ids = try (0..<count + 4).map { try db.insert(BlazeDataRecord(["n": .int($0), "tag": .string("old"), "text": .string(String(repeating: "x", count: size))])) }
         try db.persist()
         for id in ids.suffix(count) {
             for page in try XCTUnwrap(db.collection.indexMap[id]) { try db.collection.store.deletePage(index: page) }
             db.collection.recordCache.remove(id: id)
         }
+        // 2.8.2 emptied them in the data file. Nothing in the log says so.
+        try db.collection.store.checkpoint()
         return (db, Array(ids.prefix(4)), Array(ids.suffix(count)))
     }
 
@@ -112,6 +114,35 @@ final class BackupAfterKilledDeleteTests: XCTestCase {
             XCTAssertEqual(try numbers(db), [0, 1, 2, 3, 50], "MVCC \(mvcc)")
             XCTAssertEqual(Set(try db.collection.fetch(byIndexedField: "tag", value: "old").compactMap { $0.storage["id"]?.uuidValue }), Set(kept), "MVCC \(mvcc)")
             XCTAssertEqual(try db.collection.fetch(byIndexedField: "tag", value: "new").count, 1, "MVCC \(mvcc)")
+        }
+    }
+
+    /// The pages are given to new records at once. When the process dies before the catalog is saved, the catalog still
+    /// lists the deleted record. The log has to say that it is gone, or it would list the page of a live record.
+    func testAKillBeforeTheCatalogIsSavedDoesNotBringThemBack() throws {
+        let (db, kept, deleted) = try databaseWithLeftovers("killed", count: 1, size: 9_000)
+        let pages = try XCTUnwrap(db.collection.indexMap[deleted[0]])
+        XCTAssertGreaterThan(pages.count, 2)
+        try db.collection.removeLeftoversOfDeletes()
+        // With MVCC on, any of the free pages can be the next one.
+        db.collection.cachedDeletedPages = [pages[1]]
+        let new = try db.insert(BlazeDataRecord(["n": .int(60), "tag": .string("new")]))
+        XCTAssertEqual(db.collection.indexMap[new], [pages[1]])
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            let again = try BlazeDBClient(name: "app", fileURL: dir.appendingPathComponent("killed.blazedb"), password: "Killed-Delete-2026!")
+            XCTAssertEqual(Set(again.collection.indexMap.keys), Set(kept + [new]))
+            XCTAssertEqual(try numbers(again), [0, 1, 2, 3, 60])
+            XCTAssertNoThrow(try again.vacuum())
+            try again.close()
+        }
+    }
+
+    func testABackupOfAClosedDatabaseSaysSo() throws {
+        let (db, _, _) = try databaseWithLeftovers("closed", count: 1)
+        try db.close()
+        XCTAssertThrowsError(try db.backup(to: dir.appendingPathComponent("copy.blazedb"))) {
+            guard case BlazeDBError.invalidInput = $0 else { return XCTFail("\($0)") }
         }
     }
 }

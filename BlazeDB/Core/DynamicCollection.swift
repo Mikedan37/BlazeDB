@@ -333,10 +333,13 @@ public final class DynamicCollection {
     internal func removeLeftoversOfDeletes() throws {
         let found = try queue.sync { try requireOpen(); return indexMap.keys.filter(isLeftoverOfDelete) }
         guard !found.isEmpty else { return }
-        write {
+        try write {
             // Again as a writer: another thread may have written one of them meanwhile.
             let leftovers = Set(found.filter(isLeftoverOfDelete))
             BlazeLogger.warn("The catalog lists records whose pages are all empty, as a delete leaves them when the process is killed. Removing them: \(leftovers.map(\.uuidString).joined(separator: ", "))")
+            // As every delete does. Their pages are used again from here on, and if the process dies before the catalog is
+            // saved, the next open has to know that the records are gone.
+            try store.deletePages(leftovers.flatMap { indexMap[$0] ?? [] })
             for id in leftovers {
                 cachedDeletedPages += indexMap.removeValue(forKey: id) ?? []
                 if mvccEnabled { _ = versionManager.removeRecord(id) }
