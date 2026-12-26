@@ -83,10 +83,12 @@ private final class BlazeLiveQueryRefreshSink: @unchecked Sendable {
 /// - Writes in a transaction trigger a ``refresh()`` only after the commit.
 /// - A ``refresh()`` that runs for another reason while a transaction or a call that writes several
 ///   records is open on the same client reads its uncommitted rows. When such rows are taken back, by a
-///   rollback, also to a savepoint, or because that call throws, every started live query on that client
-///   refreshes once more, in the same ~50ms batch as change notifications. A slow ``refresh()`` on
-///   another thread that began before can still deliver those rows after it. `close()` with an open
-///   transaction causes no refresh, because the database cannot be read any more.
+///   rollback, also to a savepoint, or because that call throws, every started live query that can show
+///   them refreshes once more, in the same ~50ms batch as change notifications. The others do not refresh.
+///   A slow ``refresh()`` on another thread that began before can still deliver those rows after it.
+///   `close()` with an open transaction causes no refresh, because the database cannot be read any more.
+/// - Do not run a transaction that rolls back from ``onResults`` on another thread. A ``refresh()`` can read
+///   it while it is open, its rollback then refreshes the query, and that starts the next one.
 /// - There is no guarantee that intermediate query states are delivered when writes arrive
 ///   faster than the batch window; the last refresh reflects storage at query time.
 ///
@@ -124,6 +126,7 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
     private var resultsHandler: ResultsHandler?
     private let handlerLock = NSLock()
     private let refreshSink = BlazeLiveQueryRefreshSink()
+    private let reads = UncommittedReads()
 
     /// - Parameters:
     ///   - db: Database client to observe and query.
@@ -192,7 +195,7 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
     /// then synchronously calls ``refresh()`` for an initial snapshot.
     public func start() {
         stop()
-        observerToken = db.observeForRefresh { [refreshSink] in
+        observerToken = db.observeForRefresh(reads: reads) { [refreshSink] in
             refreshSink.notifyChange()
         }
         refresh()
@@ -209,12 +212,10 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
 
     /// Re-run the typed query and invoke ``onResults``.
     public func refresh() {
-        do {
-            let rows = try runQuery()
-            deliver(.success(rows))
-        } catch {
-            deliver(.failure(error))
-        }
+        let read = reads.begin(db.uncommittedRows)
+        let result = Result { try runQuery() }
+        read.end()
+        deliver(result, of: read)
     }
 
     private func runQuery() throws -> [T] {
@@ -258,17 +259,20 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
         let value: Result<[T], Error>
     }
 
-    private func deliver(_ result: Result<[T], Error>) {
+    private func deliver(_ result: Result<[T], Error>, of read: UncommittedReads.Read) {
         handlerLock.lock()
         let handler = resultsHandler
         handlerLock.unlock()
-        guard let handler else { return }
+        guard let handler else { return read.drop() }
 
         let box = ResultBox(value: result)
+        let failed = (try? result.get()) == nil
         if Thread.isMainThread {
+            failed ? read.fail() : read.show()
             handler(box.value)
         } else {
             DispatchQueue.main.async {
+                failed ? read.fail() : read.show()
                 handler(box.value)
             }
         }

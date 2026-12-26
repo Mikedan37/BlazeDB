@@ -291,6 +291,48 @@ final class TransactionEndTests: XCTestCase {
         }
     }
 
+    /// `transaction { }` must not say that the backup is restored: the commit can be saved, and an app that repeats the
+    /// transaction would store it twice.
+    func testATransactionBlockSaysWhenTheResultIsNotKnown() async throws {
+        let first = try openWithOneRecord()
+        await check(first) { try first.transaction { try self.insertThenFailTheEndOfTheCommit(first) } }
+        let second = try openWithOneRecord()
+        await check(second) { try await second.transaction { () async throws in try self.insertThenFailTheEndOfTheCommit(second) } }
+    }
+
+    private func openWithOneRecord() throws -> BlazeDBClient {
+        let db = try open()
+        _ = try db.insert(record(1))
+        return db
+    }
+
+    /// The commit writes that it began, which works. From the step on in which it writes that it is done, all fail.
+    private func insertThenFailTheEndOfTheCommit(_ db: BlazeDBClient) throws {
+        _ = try db.insert(record(2))
+        var steps = 0
+        BlazeAuthoritativeFileOps.beforeStepForTests = { _, _ in
+            steps += 1
+            if steps > 3 { throw Injected() }
+        }
+    }
+
+    private func check(_ db: BlazeDBClient, _ transaction: () async throws -> Void, line: UInt = #line) async {
+        var thrown = "nothing"
+        do { try await transaction() } catch { thrown = "\(error)" }
+        BlazeAuthoritativeFileOps.beforeStepForTests = nil
+        XCTAssertTrue(thrown.contains("not known whether the commit is saved"), thrown, line: line)
+        XCTAssertFalse(thrown.contains("ollback"), thrown, line: line)
+        func afterwards() throws {
+            XCTAssertThrowsError(try db.insert(record(3)), line: line)
+            try db.close()
+            let reopened = try open()
+            XCTAssertEqual(try values(reopened), [1, 2], "saved, although the call threw", line: line)
+            _ = try reopened.deleteMany(where: { _ in true })
+            try reopened.close()
+        }
+        XCTAssertNoThrow(try afterwards(), line: line)
+    }
+
     /// The next open puts the backup back, so no call may report anything as saved, or show the state in between.
     func testNothingWorksAfterAFailedRollback() throws {
         for mvcc in [false, true] {

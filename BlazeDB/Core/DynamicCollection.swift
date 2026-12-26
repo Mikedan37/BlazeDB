@@ -2042,7 +2042,7 @@ public final class DynamicCollection {
                 throw BlazeDBError.transactionFailed("The database was closed or replaced by vacuum() during this read")
             }
             guard !needsReopen else {
-                throw BlazeDBError.transactionFailed("Close and reopen the database to recover the backup of its last transaction before continuing")
+                throw BlazeDBError.transactionFailed("The last transaction could not be finished; close and reopen the database before continuing")
             }
         }
 

@@ -565,30 +565,36 @@ final class TransactionChangeNotificationTests: XCTestCase {
         defer { otherLive.stop() }
         let (stopped, stoppedResults) = startLiveQuery(on: db)
         stopped.stop()
+        // Reads nothing while the transaction is open, so it shows nothing that the rollback takes back.
+        let (idle, idleResults) = startLiveQuery(on: db)
+        defer { idle.stop() }
 
         try db.beginTransaction()
         try db.savepoint("s")
         _ = try insert(into: db)
+        live.refresh()
         try db.rollbackToSavepoint("s")
         try db.rollbackTransaction()
         // Observers and live queries of one batch are all called in one go.
-        pumpMainRunLoop(atMost: 5) { results.all.count == 2 }
-        XCTAssertEqual([results, otherResults, stoppedResults].map(\.all.count), [2, 1, 1])
+        pumpMainRunLoop(atMost: 5) { results.all.count == 3 }
+        XCTAssertEqual([results, otherResults, stoppedResults, idleResults].map(\.all.count), [3, 1, 1, 1])
         XCTAssertEqual(recorder.callCount, calls)
 
         try assertDelivered([])
-        XCTAssertEqual([results, otherResults, stoppedResults].map(\.all.count), [3, 2, 1])
+        XCTAssertEqual([results, otherResults, stoppedResults, idleResults].map(\.all.count), [4, 2, 1, 2])
     }
 
     func testAFailedWriteThatTookNothingBackRefreshesNoLiveQuery() throws {
         let existing = try insert(into: db)
         try assertDelivered([.insert(existing)])
-        let (live, results) = startLiveQuery(on: db)
-        defer { live.stop() }
+        // Without `reads`, so that a rollback always refreshes it, whatever it has read.
+        nonisolated(unsafe) var refreshes = 0
+        let token = db.observeForRefresh { refreshes += 1 }
+        defer { token.invalidate() }
         XCTAssertThrowsError(try db.insertMany([makeRecord(id: existing)]))
         // A later write would refresh the query itself, so only waiting can show this.
         pumpMainRunLoop(atMost: 0.3) { false }
-        XCTAssertEqual(results.all.count, 1)
+        XCTAssertEqual(refreshes, 0)
     }
 
     /// `close()` rolls the transaction back, but a query could only fail after it.
@@ -598,9 +604,11 @@ final class TransactionChangeNotificationTests: XCTestCase {
         defer { live.stop() }
         try db.beginTransaction()
         _ = try insert(into: db)
+        // It can show the open transaction now, so any other rollback would refresh it.
+        live.refresh()
         try db.close()
         pumpMainRunLoop(atMost: 0.3) { false }
-        XCTAssertEqual(results.all.count, 1)
+        XCTAssertEqual(results.all.count, 2)
     }
 
     /// The closure can be the last owner of its client. Freeing it closes the client, which rolls back.

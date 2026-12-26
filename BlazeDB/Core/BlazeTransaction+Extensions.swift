@@ -27,17 +27,13 @@ extension BlazeDBClient {
     public func transaction(_ block: () throws -> Void) throws {
         try self.beginTransaction()
         
+        var committing = false
         do {
             try block()
+            committing = true
             try self.commitTransaction()
         } catch {
-            let operationError = error
-            do {
-                try self.rollbackTransaction()
-            } catch {
-                throw BlazeTransactionRecoveryError(operationError: operationError, rollbackError: error)
-            }
-            throw operationError
+            try endFailedTransaction(error, whileCommitting: committing)
         }
     }
     
@@ -45,18 +41,28 @@ extension BlazeDBClient {
     public func transaction(_ block: () async throws -> Void) async throws {
         try self.beginTransaction()
         
+        var committing = false
         do {
             try await block()
+            committing = true
             try self.commitTransaction()
         } catch {
-            let operationError = error
-            do {
-                try self.rollbackTransaction()
-            } catch {
-                throw BlazeTransactionRecoveryError(operationError: operationError, rollbackError: error)
-            }
-            throw operationError
+            try endFailedTransaction(error, whileCommitting: committing)
         }
+    }
+}
+
+extension BlazeDBClient {
+    /// Rolls back and throws the error of the transaction, or both errors if the rollback fails too.
+    private func endFailedTransaction(_ operationError: Error, whileCommitting: Bool) throws -> Never {
+        // When a commit cannot tell whether it is saved, there is nothing to roll back: the next open finds out.
+        if whileCommitting, transactionRecoveryRequired { throw operationError }
+        do {
+            try rollbackTransaction()
+        } catch {
+            throw BlazeTransactionRecoveryError(operationError: operationError, rollbackError: error)
+        }
+        throw operationError
     }
 }
 
