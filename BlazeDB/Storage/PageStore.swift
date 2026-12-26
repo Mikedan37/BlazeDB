@@ -158,6 +158,7 @@ public final class PageStore: @unchecked Sendable {
     // - Re-entrancy is guarded via dispatchPrecondition in DEBUG builds
     // - Internal helpers (_writePageLocked, _writePageLockedUnsynchronized) assume caller holds barrier or queue context
     internal let queue = DispatchQueue(label: "com.yourorg.blazedb.pagestore", attributes: .concurrent)  // Made internal for PageStore+Overflow access
+    private let queueKey = DispatchSpecificKey<Void>()
     internal let pageCache = PageCache(maxSize: 1000)  // Made internal for DynamicCollection access
     internal let legacyOverflowPointerHeuristicCompatibilityMode: Bool
     private var isLocked: Bool = false  // Track lock state for cleanup
@@ -346,6 +347,7 @@ public final class PageStore: @unchecked Sendable {
         self.walMode = walMode
         let envCompatEnabled = ProcessInfo.processInfo.environment["BLAZEDB_ENABLE_LEGACY_OVERFLOW_POINTER_HEURISTIC"] == "1"
         self.legacyOverflowPointerHeuristicCompatibilityMode = enableLegacyOverflowPointerHeuristicCompatibilityMode || envCompatEnabled
+        queue.setSpecific(key: queueKey, value: ())
         IOTraceSink.record(operation: "open_begin", path: fileURL.path)
 
         // Validate key size for AES-GCM
@@ -1082,11 +1084,13 @@ public final class PageStore: @unchecked Sendable {
 
     /// Whether the page holds nothing at all, in the log or in the file.
     internal func isEmptyPage(_ index: Int) throws -> Bool {
-        try queue.sync {
+        func check() throws -> Bool {
             let page = try stagedPageImages[index] ?? uncheckpointedPageImages[index]
                 ?? atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize)
             return page.count == pageSize && page.allSatisfy { $0 == 0 }
         }
+        // While a large record is written, new pages are taken on this queue.
+        return try DispatchQueue.getSpecific(key: queueKey) != nil ? check() : queue.sync(execute: check)
     }
 
     /// Records in the WAL that these pages no longer hold a record, without changing what
