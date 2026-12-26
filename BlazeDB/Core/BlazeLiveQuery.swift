@@ -175,7 +175,9 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
         stop()
     }
 
-    /// Called whenever ``refresh()`` completes (including after change notifications).
+    /// Called whenever ``refresh()`` completes (including after change notifications). While it is `nil`, results are
+    /// dropped, so call ``refresh()`` after setting it again. An object that only the handler owns must not set this to
+    /// `nil` when it is freed, if another handler can take the place of the first one: that would clear the new one.
     public var onResults: ResultsHandler? {
         get {
             handlerLock.lock()
@@ -184,8 +186,11 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
         }
         set {
             handlerLock.lock()
+            let replaced = resultsHandler
             resultsHandler = newValue
             handlerLock.unlock()
+            // Not freed before the unlock: it can be the last owner of an object that sets this property as it goes.
+            withExtendedLifetime(replaced) {}
         }
     }
 

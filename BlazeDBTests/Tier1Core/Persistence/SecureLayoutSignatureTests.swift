@@ -55,7 +55,8 @@ final class SecureLayoutSignatureTests: XCTestCase {
             for _ in 0..<40 { try layout.saveSecure(to: url, signingKey: key) }
             let grown = Double(bytesInUse() - before) / 1_048_576
             print("40 saves of a catalog with 2,000 records left \(grown) MB behind")
-            XCTAssertLessThan(grown, 2, "without a pool of its own it was 17 MB")
+            // The whole process is measured, so other work in it counts too: CI measured 0.2 to 2.03 MB for good code.
+            XCTAssertLessThan(grown, 6, "without a pool of its own it was 17 MB")
         }
         XCTAssertEqual(try StorageLayout.loadSecure(from: url, signingKey: key).indexMap.count, 2_003)
     }
