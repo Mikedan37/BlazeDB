@@ -256,7 +256,12 @@ extension BlazeDBClient {
             collection = try reopenedCollection()
             throw error
         }
-        clearDurableTransactionArtifacts()
+        do {
+            try clearDurableTransactionArtifacts()
+        } catch {
+            requireReopen()
+            throw error
+        }
         QueryCache.shared.clearAll()
         
         BlazeLogger.info("Database restored from backup")

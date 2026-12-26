@@ -174,6 +174,66 @@ public final class DynamicCollection {
     }
     internal var fieldTypes: [String: String] = [:]
 
+    /// What the catalog holds besides the records, their pages and the entries of their indexes.
+    internal struct CatalogSettings {
+        let metaData: [String: BlazeDocumentField]
+        let fieldTypes: [String: String]
+        let secondaryIndexDefinitions: [String: [String]]
+        let searchIndexedFields: [String]
+    }
+
+    /// After setting it, call `refillSearchSpatialAndVectorIndexes`.
+    internal var catalogSettings: CatalogSettings {
+        get {
+            CatalogSettings(metaData: metaData, fieldTypes: fieldTypes, secondaryIndexDefinitions: secondaryIndexDefinitions,
+                            searchIndexedFields: cachedSearchIndexedFields)
+        }
+        set {
+            metaData = newValue.metaData
+            fieldTypes = newValue.fieldTypes
+            secondaryIndexDefinitions = newValue.secondaryIndexDefinitions
+            cachedSearchIndexedFields = newValue.searchIndexedFields
+        }
+    }
+
+    /// Builds the ones that are switched on from `records`. Call it as a writer.
+    internal func refillSearchSpatialAndVectorIndexes(from records: [BlazeDataRecord]) {
+        if cachedSearchIndexedFields.isEmpty {
+            cachedSearchIndex = nil
+        } else {
+            let search = InvertedIndex()
+            search.indexRecords(records, fields: cachedSearchIndexedFields)
+            cachedSearchIndex = search
+        }
+        #if !BLAZEDB_LINUX_CORE
+        if let (latField, lonField) = cachedSpatialIndexedFields {
+            let spatial = SpatialIndex()
+            spatial.enable(on: latField, lonField: lonField)
+            records.forEach { spatial.indexRecord($0) }
+            cachedSpatialIndex = spatial
+        }
+        if let field = cachedVectorIndexedField {
+            let vectors = VectorIndex()
+            for record in records {
+                guard let id = record.storage["id"]?.uuidValue, let vector = extractVector(from: record, fieldName: field) else { continue }
+                vectors.insert(vector, id: id)
+            }
+            _vectorIndex = vectors
+        }
+        #endif
+    }
+
+    /// These two live only in memory, so a collection that replaces another one has to build them again.
+    internal func takeOverSpatialAndVectorIndexes(of old: DynamicCollection) throws {
+        let (spatialFields, vectorField) = old.exclusively { (old.cachedSpatialIndexedFields, old.cachedVectorIndexedField) }
+        guard spatialFields != nil || vectorField != nil else { return }
+        try exclusively {
+            cachedSpatialIndexedFields = spatialFields
+            cachedVectorIndexedField = vectorField
+            refillSearchSpatialAndVectorIndexes(from: try _fetchAllNoSync())
+        }
+    }
+
     private let queueKey = DispatchSpecificKey<Void>()
 
     /// Runs `body` as a writer. Safe to call from code that is already on `queue`.
@@ -185,6 +245,21 @@ public final class DynamicCollection {
     // Track whether layout signature verification succeeded (`internal` for init recovery helper in extension file)
     internal var layoutSignatureVerified: Bool = true
     private var closed: Bool = false
+    /// The next open can put the backup of a transaction back, so nothing may be read as current or saved any more.
+    private var needsReopen = false
+
+    internal func requireReopen() {
+        exclusively {
+            needsReopen = true
+            // Nothing to save on close, and reads take the path that checks `needsReopen`.
+            unsavedChanges = 0
+            mvccEnabled = false
+            recordCache.clear()
+        }
+        #if !BLAZEDB_LINUX_CORE
+        clearFetchAllCache()
+        #endif
+    }
     
     /// Runs one write operation. When it throws, the pages it logged so far are taken back, or the
     /// next commit would include them and recovery would find records the caller was told failed.
@@ -1938,6 +2013,9 @@ public final class DynamicCollection {
             guard !closed else {
                 throw BlazeDBError.transactionFailed("The database was closed or replaced by vacuum() during this read")
             }
+            guard !needsReopen else {
+                throw BlazeDBError.transactionFailed("Close and reopen the database to recover the backup of its last transaction before continuing")
+            }
         }
 
         // Synchronous vacuum closes the store while it already owns this queue. Release the
@@ -1994,6 +2072,7 @@ public final class DynamicCollection {
         }
 
         internal func saveLayout() throws {
+            try requireOpen()
             guard layoutSignatureVerified else {
                 let reason = "Cannot save layout because signature verification failed. Open database with correct password."
                 BlazeLogger.error("💾 [SAVELAYOUT] \(reason)")

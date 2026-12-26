@@ -253,14 +253,12 @@ extension BlazeDBClient {
         // If anything below fails, this client writes to a file that is gone. Only the backup of the
         // whole transaction is good then: refuse everything until the next open restores it.
         var reloaded = false
-        defer { if !reloaded { transactionRecoveryRequired = true } }
+        defer { if !reloaded { requireReopen() } }
         try FileManager.default.removeItem(at: fileURL)
         try FileManager.default.copyItem(at: savepointURL, to: fileURL)
         // The savepoint was taken with an empty WAL. What is in it now came later, and replaying
         // it over the restored file would redo exactly the changes being rolled back.
-        BlazeAuthoritativeFileOps.removeItemIfExists(
-            at: fileURL.deletingPathExtension().appendingPathExtension("wal"), context: "rollbackToSavepoint(wal)"
-        )
+        try BlazeAuthoritativeFileOps.removeForGood(fileURL.deletingPathExtension().appendingPathExtension("wal"))
         
         // Restore meta file if it was saved
         // CRITICAL: Always restore the meta file if it exists, as it contains the indexMap
