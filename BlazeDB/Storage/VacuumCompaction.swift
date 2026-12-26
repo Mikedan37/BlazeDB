@@ -240,6 +240,8 @@ extension BlazeDBClient {
             
             BlazeLogger.info("   ✅ Created temporary database")
             
+            tempCollection.copiesRecords = true
+
             // Copy all active records (this rewrites them compactly)
             for (index, record) in activeRecords.enumerated() {
                 _ = try tempCollection.insert(record)
