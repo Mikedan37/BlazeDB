@@ -93,6 +93,49 @@ final class StalePageListTests: XCTestCase {
         }
     }
 
+    /// When MVCC was switched on in a database with free pages, 2.8.2 gave them to a large record and left them on the
+    /// list. The catalog names only the first page of the record.
+    func testInsertsDoNotWriteOverPagesThatAreListedAsFree() throws {
+        for mvcc in [false, true] {
+            for batch in [false, true] {
+                try FileManager.default.removeItem(at: dir)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let db = try open()
+                for i in 0..<4 {
+                    _ = try db.insert(BlazeDataRecord(["v": .int(i), "s": .string(String(repeating: "x", count: i == 1 ? 9_000 : 10))]))
+                }
+                let empty = try db.insert(BlazeDataRecord(["v": .int(4)]))
+                let emptied = try XCTUnwrap(db.collection.indexMap[empty])
+                try db.delete(id: empty)
+                try db.persist()
+                let large = try XCTUnwrap(db.collection.indexMap.values.first { $0.count > 1 })
+                var layout = db.collection.mutationLayoutFromMemory()
+                layout.indexMap = layout.indexMap.mapValues { [$0[0]] }
+                // Also a page that is really free, and one that was never written.
+                layout.deletedPages = large + emptied + [layout.nextPageIndex + 5]
+                try db.close()
+                try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
+
+                let what = "MVCC \(mvcc), \(batch ? "insertMany" : "insert")"
+                let reopened = try open()
+                if mvcc { reopened.setMVCCEnabled(true) }
+                // The first new record is a large one, whose pages are taken while it is written.
+                let new = (100..<110).map { BlazeDataRecord(["v": .int($0), "s": .string(String(repeating: "y", count: $0 == 100 ? 8_500 : 10))]) }
+                if batch { XCTAssertNoThrow(try reopened.insertMany(new), what) } else {
+                    for record in new { XCTAssertNoThrow(try reopened.insert(record), what) }
+                }
+                let used = Set(reopened.collection.indexMap.values.joined())
+                XCTAssertTrue(used.contains(emptied[0]), "\(what): the free page was not used")
+                XCTAssertTrue(used.isDisjoint(with: large.dropFirst()), what)
+                try reopened.close()
+                let again = try open()
+                XCTAssertEqual(try values(again), Array(0..<4) + Array(100..<110), what)
+                XCTAssertEqual(try again.fetchAll().compactMap { $0.storage["s"]?.stringValue?.count }.max(), 9_000, what)
+                try again.close()
+            }
+        }
+    }
+
     /// The disk has no room for the record with its mark. That write threw, so the next one must not save parts of it.
     func testASoftDeleteThatThrewLeavesTheRecordAsItWas() throws {
         let db = try open()

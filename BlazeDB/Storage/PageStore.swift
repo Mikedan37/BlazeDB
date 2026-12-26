@@ -158,6 +158,7 @@ public final class PageStore: @unchecked Sendable {
     // - Re-entrancy is guarded via dispatchPrecondition in DEBUG builds
     // - Internal helpers (_writePageLocked, _writePageLockedUnsynchronized) assume caller holds barrier or queue context
     internal let queue = DispatchQueue(label: "com.yourorg.blazedb.pagestore", attributes: .concurrent)  // Made internal for PageStore+Overflow access
+    private let queueKey = DispatchSpecificKey<Void>()
     internal let pageCache = PageCache(maxSize: 1000)  // Made internal for DynamicCollection access
     internal let legacyOverflowPointerHeuristicCompatibilityMode: Bool
     private var isLocked: Bool = false  // Track lock state for cleanup
@@ -346,6 +347,7 @@ public final class PageStore: @unchecked Sendable {
         self.walMode = walMode
         let envCompatEnabled = ProcessInfo.processInfo.environment["BLAZEDB_ENABLE_LEGACY_OVERFLOW_POINTER_HEURISTIC"] == "1"
         self.legacyOverflowPointerHeuristicCompatibilityMode = enableLegacyOverflowPointerHeuristicCompatibilityMode || envCompatEnabled
+        queue.setSpecific(key: queueKey, value: ())
         IOTraceSink.record(operation: "open_begin", path: fileURL.path)
 
         // Validate key size for AES-GCM
@@ -1081,6 +1083,18 @@ public final class PageStore: @unchecked Sendable {
                 ?? atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize)
             return page.count == pageSize && page.allSatisfy { $0 == 0 }
         }
+    }
+
+    /// Whether a page that is listed as free can hold a new record: it is empty, or was never written.
+    internal func canBeReused(_ index: Int) throws -> Bool {
+        func hasNoContent() throws -> Bool {
+            if let image = stagedPageImages[index] ?? uncheckpointedPageImages[index] { return image.allSatisfy { $0 == 0 } }
+            guard try fileSize() > index * pageSize else { return true }
+            let page = try atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize)
+            return page.count == pageSize && page.allSatisfy { $0 == 0 }
+        }
+        // Pages are also taken while a large record is written, which already is on this queue.
+        return try DispatchQueue.getSpecific(key: queueKey) != nil ? hasNoContent() : queue.sync(execute: hasNoContent)
     }
 
     /// Records in the WAL that these pages no longer hold a record, without changing what

@@ -245,7 +245,8 @@ public final class DynamicCollection {
     /// in use. An insert would be given such a page, and refused. A page that is listed twice would be given to two.
     ///
     /// With MVCC, 2.8.2 listed only the first page of a large record. The others can be behind the highest page that
-    /// the catalog names, so new pages also start behind everything that is stored.
+    /// the catalog names, so new pages also start behind everything that is stored. They can also be in the list of
+    /// free pages, which `isReallyFree` finds out when one is used.
     private func keepRecordPagesOutOfReuse() throws {
         var used = Set<Int>()
         for pages in indexMap.values { used.formUnion(pages) }
@@ -319,7 +320,7 @@ public final class DynamicCollection {
     internal func drainCachedDeletedPagesIntoMVCC() {
         guard mvccEnabled, !cachedDeletedPages.isEmpty else { return }
         let drained = cachedDeletedPages.count
-        for pageIdx in cachedDeletedPages {
+        for pageIdx in cachedDeletedPages where isReallyFree(pageIdx) {
             versionManager.pageGC.markPageObsolete(pageIdx)
         }
         cachedDeletedPages.removeAll()
