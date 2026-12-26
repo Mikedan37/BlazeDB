@@ -1361,8 +1361,26 @@ public final class DynamicCollection {
             }
         }
         
+        /// The collection of the database now. `vacuum()`, `restore(from:)` and a rollback put another one in the place of this
+        /// one, and asking waits until they are done. Nil when no client uses this collection.
+        internal var current: (() -> DynamicCollection?)?
+
+        /// Runs a read, again in the current collection if this one was replaced after the caller had picked it up.
+        internal func following<T>(_ read: (DynamicCollection) throws -> T) throws -> T {
+            do {
+                return try read(self)
+            } catch {
+                guard let now = current?(), now !== self else { throw error }
+                return try now.following(read)
+            }
+        }
+
         /// Fetch a record by ID. Public version, synchronizes access via queue.
         public func fetch(id: UUID) throws -> BlazeDataRecord? {
+            try following { try $0.fetchHere(id: id) }
+        }
+
+        private func fetchHere(id: UUID) throws -> BlazeDataRecord? {
             return try queue.sync {
                 // Asked and read on the queue, so that every write before this one is visible, and
                 // MVCC is not switched in between.
@@ -1522,6 +1540,10 @@ public final class DynamicCollection {
         }
         
         public func fetchAll() throws -> [BlazeDataRecord] {
+            try following { try $0.fetchAllHere() }
+        }
+
+        private func fetchAllHere() throws -> [BlazeDataRecord] {
             #if !BLAZEDB_LINUX_CORE
             // Off the queue, so that a repeated read does not wait for a write that runs. Every write clears the cache.
             if let cached = getCachedFetchAll() { return cached }
@@ -1547,7 +1569,7 @@ public final class DynamicCollection {
         
         /// Every record the catalog lists: the readable ones, and which ones could not be read.
         internal func readAll() throws -> RecordReadReport {
-            try mvccReport() ?? queue.sync { try _readAllNoSync() }
+            try following { try $0.mvccReport() ?? $0.queue.sync(execute: $0._readAllNoSync) }
         }
 
         /// The records visible to a new MVCC snapshot. Nil when MVCC is off or has no versions.
@@ -1587,7 +1609,7 @@ public final class DynamicCollection {
         }
         
         public func fetchAll(byProject project: String) throws -> [BlazeDataRecord] {
-            return try queue.sync { try _fetchAllNoSync() }.filter { $0.storage["project"]?.stringValue == project }
+            return try following { here in try here.queue.sync { try here._fetchAllNoSync() } }.filter { $0.storage["project"]?.stringValue == project }
         }
         
         public func update(id: UUID, with data: BlazeDataRecord) throws {
@@ -1996,6 +2018,10 @@ public final class DynamicCollection {
         /// - Returns: Records matching all indexed fields and values.
         /// - Example: fetch(byIndexedFields: ["status", "priority"], values: ["inProgress", 5])
         public func fetch(byIndexedFields fields: [String], values: [AnyHashable]) throws -> [BlazeDataRecord] {
+            try following { try $0.fetchHere(byIndexedFields: fields, values: values) }
+        }
+
+        private func fetchHere(byIndexedFields fields: [String], values: [AnyHashable]) throws -> [BlazeDataRecord] {
             guard fields.count == values.count else {
                 BlazeLogger.error("Fields and values count mismatch: \(fields.count) fields, \(values.count) values")
                 throw BlazeDBError.invalidData(reason: "Fields and values count mismatch: \(fields.count) fields, \(values.count) values")
@@ -2535,6 +2561,10 @@ public final class DynamicCollection {
          - Note: This method is efficient as it leverages the secondary index. If the index for the field does not exist, this will always return an empty array.
          */
         public func fetch(byIndexedField field: String, value: AnyHashable) throws -> [BlazeDataRecord] {
+            try following { try $0.fetchHere(byIndexedField: field, value: value) }
+        }
+
+        private func fetchHere(byIndexedField field: String, value: AnyHashable) throws -> [BlazeDataRecord] {
             // Synchronize access to collection state.
             return try queue.sync {
                 // Build list of normalized values to try (handle cross-type storage)
@@ -2662,6 +2692,10 @@ public final class DynamicCollection {
         ///   - limit: Maximum number of records to return
         /// - Returns: Array of records for the requested page
         public func fetchPage(offset: Int, limit: Int) throws -> [BlazeDataRecord] {
+            try following { try $0.fetchPageHere(offset: offset, limit: limit) }
+        }
+
+        private func fetchPageHere(offset: Int, limit: Int) throws -> [BlazeDataRecord] {
             return try queue.sync {
                 // Use snapshot to avoid concurrent modification issues
                 let indexMapSnapshot = indexMap
@@ -2700,9 +2734,11 @@ public final class DynamicCollection {
         /// - Parameter ids: Array of UUIDs to fetch
         /// - Returns: Dictionary mapping UUID to record (nil for missing records)
         public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord] {
-            let records = try reading {
-                try requireOpen()
-                return try RecordReadReport(reading: Set(ids).filter { indexMap[$0] != nil }, with: _fetchNoSync).readableRecords()
+            let records = try following { here in
+                try here.reading {
+                    try here.requireOpen()
+                    return try RecordReadReport(reading: Set(ids).filter { here.indexMap[$0] != nil }, with: here._fetchNoSync).readableRecords()
+                }
             }
             return records.reduce(into: [:]) { results, record in
                 if let id = record.storage["id"]?.uuidValue { results[id] = record }

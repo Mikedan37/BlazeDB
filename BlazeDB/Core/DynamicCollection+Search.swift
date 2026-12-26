@@ -165,6 +165,10 @@ extension DynamicCollection {
     /// - Returns: Array of FullTextSearchResult with relevance scores
     /// - Throws: If search fails
     public func searchOptimized(query: String, in fields: [String], config: SearchConfig? = nil) throws -> [FullTextSearchResult] {
+        try following { try $0.searchHere(query: query, in: fields, config: config) }
+    }
+
+    private func searchHere(query: String, in fields: [String], config: SearchConfig?) throws -> [FullTextSearchResult] {
         return try queue.sync {
             try requireOpen()
             var effectiveFields = fields

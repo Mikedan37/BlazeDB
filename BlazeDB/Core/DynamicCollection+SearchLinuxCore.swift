@@ -29,11 +29,9 @@ extension DynamicCollection {
         in fields: [String],
         config: SearchConfig? = nil
     ) throws -> [FullTextSearchResult] {
-        try queue.sync {
-            let allRecords = try _fetchAllNoSync()
-            let searchConfig = config ?? SearchConfig(fields: fields)
-            return FullTextSearchEngine.search(records: allRecords, query: query, config: searchConfig)
-        }
+        let allRecords = try following { here in try here.queue.sync { try here._fetchAllNoSync() } }
+        let searchConfig = config ?? SearchConfig(fields: fields)
+        return FullTextSearchEngine.search(records: allRecords, query: query, config: searchConfig)
     }
 
     public func enableSmartSearch(threshold: Int, fields: [String]) throws {

@@ -108,7 +108,10 @@ internal struct FilterDescriptor: Hashable {
 /// Fluent query builder for BlazeDB with chainable methods
 /// Note: @unchecked Sendable for async method compatibility - builder is designed for sequential access
 public final class QueryBuilder: @unchecked Sendable {
-    internal weak var collection: DynamicCollection?
+    /// The collection the query was made for, or the one that took its place, for example in a `vacuum()`.
+    internal var collection: DynamicCollection? { made ?? current?() }
+    private weak var made: DynamicCollection?
+    private let current: (() -> DynamicCollection?)?
     internal var filters: [(BlazeDataRecord) -> Bool] = []  // Internal for subquery access
     internal var filterDescriptors: [FilterDescriptor] = []  // For cache key generation
     internal var filterFields: Set<String> = []  // Tracked filter fields for optimizer
@@ -132,7 +135,8 @@ public final class QueryBuilder: @unchecked Sendable {
     #endif
     
     internal init(collection: DynamicCollection) {
-        self.collection = collection
+        made = collection
+        current = collection.current
     }
     
     // MARK: - WHERE Clauses

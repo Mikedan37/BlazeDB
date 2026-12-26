@@ -280,12 +280,12 @@ final class UnreadableRecordTests: XCTestCase {
         XCTAssertEqual(whole.reduce(0) { n, _ in n + 1 }, ids.count - 1)
         XCTAssertNil(whole.error)
 
-        let interrupted = try db.query().lazy()
-        XCTAssertNotNil(interrupted.next())
+        let compacted = try db.query().lazy()
+        XCTAssertNotNil(compacted.next())
         try db.deleteMany(ids: [ids[4]])
         try db.vacuum()
-        XCTAssertNil(interrupted.next())
-        XCTAssertNotNil(interrupted.error)
+        XCTAssertEqual(compacted.reduce(0) { n, _ in n + 1 }, ids.count - 2, "vacuum() does not end it")
+        XCTAssertNil(compacted.error)
 
         let blocked = try db.query().lazy()
         dropCaches(db)
@@ -293,7 +293,13 @@ final class UnreadableRecordTests: XCTestCase {
         XCTAssertNil(blocked.next())
         PageStore._setReadFailureForTests(nil)
         XCTAssertNotNil(blocked.error)
+
+        let interrupted = try db.query().lazy()
+        XCTAssertNotNil(interrupted.next())
+        dropCaches(db)
         try db.close()
+        XCTAssertNil(interrupted.next())
+        XCTAssertNotNil(interrupted.error)
     }
 
     /// A record deleted while readAll() runs is gone, not damaged.
