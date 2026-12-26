@@ -431,7 +431,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
             _ = logHasID.wait(timeout: .now() + 0.5)
         }
         DispatchQueue.global().async {
-            try? self.saveCatalog(of: db)
+            try? Self.saveCatalog(of: db)
             saved.fulfill()
         }
         hasReadNote.wait()
@@ -445,7 +445,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
     }
 
     /// Below the client, whose lock would keep a save away from `beginTransaction`.
-    private func saveCatalog(of db: BlazeDBClient) throws {
+    private static func saveCatalog(of db: BlazeDBClient) throws {
         try db.collection.exclusively { try db.collection.saveLayout() }
     }
 
@@ -456,7 +456,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
         let group = DispatchGroup(), lock = NSLock()
         nonisolated(unsafe) var stop = false
         for _ in 0..<2 {
-            DispatchQueue.global().async(group: group) { while !lock.withLock({ stop }) { try? self.saveCatalog(of: db) } }
+            DispatchQueue.global().async(group: group) { while !lock.withLock({ stop }) { try? Self.saveCatalog(of: db) } }
         }
         defer { lock.withLock { stop = true }; group.wait() }
         for n in 5..<45 {
