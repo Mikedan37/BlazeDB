@@ -17,8 +17,8 @@ final class LiveQueryRollbackTests: XCTestCase {
         let query: BlazeLiveQuery<Note>
         private(set) var titles: Set<String>?
         private(set) var deliveries = 0
-        init(_ db: BlazeDBClient, then: @escaping () -> Void = {}) {
-            query = BlazeLiveQuery<Note>(db: db)
+        init(_ db: BlazeDBClient, sortBy: String? = nil, then: @escaping () -> Void = {}) {
+            query = BlazeLiveQuery<Note>(db: db, sortBy: sortBy)
             query.onResults = { [weak self] result in
                 self?.titles = (try? result.get()).map { Set($0.map(\.title)) }
                 self?.deliveries += 1
@@ -52,6 +52,30 @@ final class LiveQueryRollbackTests: XCTestCase {
 
     private func stored() throws -> Set<String> {
         Set(try db.fetchAll(Note.self).map(\.title))
+    }
+
+    /// The refresh after a rollback runs while the next transaction hides every note, so sorting by the title fails.
+    /// That transaction is rolled back too, and the error has to go away again.
+    func testAnErrorFromTheNextTransactionDoesNotStay() throws {
+        _ = try db.insert(BlazeDataRecord(["name": .string("no title")]))
+        let kept = Note(title: "kept")
+        _ = try db.put(kept)
+        pump(0.2)
+        let screen = Screen(db, sortBy: "title")
+        screen.query.start()
+        try db.beginTransaction()
+        _ = try db.put(Note(title: "gone"))
+        screen.query.refresh()
+        XCTAssertEqual(screen.titles, ["kept", "gone"])
+        try db.rollbackTransaction()
+        try db.beginTransaction()
+        try db.delete(id: kept.id)
+        pump(0.2)
+        XCTAssertNil(screen.titles, "the refresh has to fail in this transaction, or the test shows nothing")
+        try db.rollbackTransaction()
+        pump(0.3)
+        XCTAssertEqual(screen.titles, ["kept"])
+        screen.query.stop()
     }
 
     private func rollBackAWrite(title: String? = "never stored") {

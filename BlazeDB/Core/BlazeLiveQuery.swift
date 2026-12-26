@@ -175,7 +175,8 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
         stop()
     }
 
-    /// Called whenever ``refresh()`` completes (including after change notifications).
+    /// Called whenever ``refresh()`` completes (including after change notifications). While it is `nil`, results are
+    /// dropped, so call ``refresh()`` after setting it again.
     public var onResults: ResultsHandler? {
         get {
             handlerLock.lock()
