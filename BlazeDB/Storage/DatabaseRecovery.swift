@@ -185,9 +185,9 @@ extension BlazeDBClient {
             let swapLock = try FileSwapLock(for: source, operation: "recover database")
             defer { swapLock.release() }
             try PageStore.withExclusiveAccess(to: source) {
-                try fm.copyItem(at: source, to: destination)
+                try BlazeAuthoritativeFileOps.copyFile(at: source, to: destination)
                 for ext in ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
-                    try fm.copyItem(at: file(source, ext), to: file(destination, ext))
+                    try BlazeAuthoritativeFileOps.copyFile(at: file(source, ext), to: file(destination, ext))
                 }
             }
             swapLock.release()
