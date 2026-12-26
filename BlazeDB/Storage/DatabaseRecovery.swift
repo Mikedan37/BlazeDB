@@ -283,10 +283,9 @@ extension BlazeDBClient {
             // Without a schema version the next open would migrate, and so rewrite, every record.
             layout.metaData["schemaVersion"] = .int(schemaVersion)
             try layout.saveSecure(to: metaURL, signingKey: key)
-            if skippedWAL {
-                let walURL = dataURL.deletingPathExtension().appendingPathExtension("wal")
-                BlazeAuthoritativeFileOps.removeItemIfExists(at: walURL, context: "recoverDatabase(damaged wal copy)")
-            }
+            // It is empty or damaged. Its start belongs to the old catalog, and 2.8.2 refuses a log with one.
+            let walURL = dataURL.deletingPathExtension().appendingPathExtension("wal")
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: walURL, context: "recoverDatabase(wal copy)")
             return DatabaseRecoveryReport(
                 destination: dataURL,
                 recoveredRecords: scan.chains.count,

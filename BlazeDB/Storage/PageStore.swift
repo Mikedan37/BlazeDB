@@ -664,12 +664,10 @@ public final class PageStore: @unchecked Sendable {
             throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is cut off or damaged before the end of what was confirmed")
         }
         let entries = commits.flatMap(\.pages)
-        // Without a catalog, for example in a recovery, nothing refers to the start of the log.
-        func empty() throws { if catalogOwnsWAL { try wal.clear() } else { try wal.clearCompletely() } }
         guard !entries.isEmpty else {
             // Nothing was committed. Drop a torn tail, or the next commit lands behind it and
             // the replay after that sees damage in the middle of the log.
-            if wal.getStats().logFileSize > 0 || (!catalogOwnsWAL && wal.id != nil) { try empty() }
+            if wal.getStats().logFileSize > 0 { try wal.clear() }
             return
         }
 
@@ -744,7 +742,7 @@ public final class PageStore: @unchecked Sendable {
             try wal.cutTornTail()
             return
         }
-        try empty()
+        try wal.clear()
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (legacy)")
     }
 
@@ -1695,7 +1693,8 @@ public final class PageStore: @unchecked Sendable {
     /// Call it only when the catalog is saved, and everything in the WAL is in the main file and synced.
     /// - Returns: Whether the WAL may be emptied with its start. Otherwise the start has to stay, and nothing is lost.
     private func _noteWALUnusedLocked(catalog url: URL) -> Bool {
-        guard let wal, wal.isInCatalog, let id = wal.id, CatalogLog.read(from: url) == .needed(id) else { return false }
+        // Or it says so already, and a kill or an error came before the log was emptied.
+        guard let wal, let id = wal.id, CatalogLog.read(from: url) == (wal.isInCatalog ? .needed(id) : .unused(id)) else { return false }
         do {
             // Or a power loss could bring back an earlier catalog, which still needs the WAL.
             try BlazeAuthoritativeFileOps.syncFolder(of: url)

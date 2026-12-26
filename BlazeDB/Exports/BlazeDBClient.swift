@@ -353,7 +353,9 @@ public final class BlazeDBClient: @unchecked Sendable {
             let layout = try verifiedLayout
                 ?? StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
             // An empty data file is fine while the log has everything. A missing one never is: open creates it before the catalog.
-            let dataSize = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.intValue
+            // Over links: `fileExists` is false when the target is gone, and the size of the link itself says nothing.
+            let dataSize = !FileManager.default.fileExists(atPath: fileURL.path) ? nil
+                : ((try? FileManager.default.attributesOfItem(atPath: fileURL.resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.intValue
             let hasPages = dataSize.map { $0 > 0 || WriteAheadLog.recordBytes(at: fileURL.deletingPathExtension().appendingPathExtension("wal")) > 0 } ?? false
             guard layout.indexMap.isEmpty || hasPages else {
                 throw BlazeDBError.corruptedData(

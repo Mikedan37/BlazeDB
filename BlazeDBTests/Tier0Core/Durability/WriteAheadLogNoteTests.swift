@@ -1,5 +1,10 @@
 import Foundation
 import XCTest
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 @testable import BlazeDBCore
 
 /// What the catalog notes about the write-ahead log, at every place that changes it: a write, a checkpoint, `persist()`,
@@ -44,6 +49,8 @@ final class WriteAheadLogNoteTests: XCTestCase {
     }
 
     /// Opens, compares, closes, and does it again.
+    private func logSize(_ name: String = "app") throws -> Int { try Data(contentsOf: url(name, "wal")).count }
+
     private func assertHolds(_ expected: Range<Int>, _ name: String = "app", _ what: String = "", line: UInt = #line) {
         for time in 1...2 {
             do {
@@ -138,7 +145,6 @@ final class WriteAheadLogNoteTests: XCTestCase {
 
     /// 2.8.2 refuses a log that has a start, and has to open the files after a close and after `persist()`.
     func testNoStartOfTheLogIsLeft() throws {
-        func logSize(_ name: String) throws -> Int { try Data(contentsOf: url(name, "wal")).count }
         let db = try open()
         try insert(0..<10, into: db)
         let _: Int = try db.vacuum()
@@ -153,6 +159,108 @@ final class WriteAheadLogNoteTests: XCTestCase {
             for name in ["app", "saved"] {
                 assertHolds(0..<13, name)
                 XCTAssertEqual(try logSize(name), 0, name)
+            }
+        }
+    }
+
+    /// Killed between the note and the cut in the last step of an open. The next open does the rest.
+    func testTheStartOfALogThatIsNotNeededGoesAway() throws {
+        let killed = try open()
+        try insert(0..<5, into: killed)
+        killed.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(killed) {
+            WriteAheadLog.cutFailsForTests = true
+            let second = try open()
+            WriteAheadLog.cutFailsForTests = false
+            second.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(second) {
+                XCTAssertEqual(note()?.isNeeded, false)
+                XCTAssertEqual(try logSize(), WriteAheadLog.startSize, "the test did not reach the step")
+                let reading = try open()
+                XCTAssertEqual(try numbers(reading), Array(0..<5))
+                try reading.close()
+                XCTAssertEqual(try logSize(), 0)
+            }
+        }
+    }
+
+    /// The sync of the note failed once, and the next `persist()` made it certain. After that a phone that locks can write
+    /// again, only without a note.
+    func testAPersistSettlesAnUncertainNote() throws {
+        let db = try open()
+        try insert(0..<3, into: db)
+        CatalogLog.beforeSyncForTests = { throw CocoaError(.fileWriteUnknown) }
+        try db.persist()
+        CatalogLog.beforeSyncForTests = nil
+        XCTAssertEqual(try logSize(), WriteAheadLog.startSize, "the log keeps its start while the note is not certain")
+        try db.persist()
+        XCTAssertEqual(note()?.isNeeded, false)
+        XCTAssertEqual(try logSize(), 0)
+        setenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE", "1", 1)
+        XCTAssertNoThrow(try insert(3..<5, into: db))
+        unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
+        db.collection.store.simulateCrashForTests()
+        withExtendedLifetime(db) { assertHolds(0..<5) }
+    }
+
+    /// `PageStore` and `DynamicCollection` are public, and the catalog can have any name there. The store does not find it
+    /// then, so it must not take the log for one without a catalog.
+    func testACatalogWithAnotherName() throws {
+        let key = SymmetricKey(size: .bits256)
+        for (meta, records) in [("app.meta", true), ("catalog.meta", true), ("app.layout", true), ("app.meta", false), ("catalog.meta", false)] {
+            let what = "\(meta), records in the log \(records)", place = folder.appendingPathComponent("\(meta)-\(records)")
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+            func open() throws -> DynamicCollection {
+                try DynamicCollection(
+                    store: PageStore(fileURL: place.appendingPathComponent("app.blazedb"), key: key),
+                    metaURL: place.appendingPathComponent(meta), project: "test", encryptionKey: key
+                )
+            }
+            let killed = try open()
+            for n in 0..<5 { _ = try killed.insert(BlazeDataRecord(["n": .int(n)])) }
+            if !records { try killed.persist(keepingLog: true) }
+            killed.store.simulateCrashForTests()
+            withExtendedLifetime(killed) {
+                for time in 1...3 {
+                    do {
+                        let again = try open()
+                        XCTAssertEqual(try again.fetchAll().count, 5, "\(what), open \(time)")
+                        try again.close()
+                    } catch { XCTFail("\(what), open \(time): \(error)") }
+                }
+            }
+        }
+    }
+
+    /// The log of the database had only its start. The recovered one must not get it.
+    func testARecoveryOfADatabaseWhoseLogHasOnlyAStart() throws {
+        let db = try open()
+        try insert(0..<5, into: db)
+        try db.collection.persist(keepingLog: true)
+        XCTAssertEqual(try logSize(), WriteAheadLog.startSize)
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            _ = try BlazeDBClient.recoverDatabase(at: url("app", "blazedb"), password: "Log-Note-2026!", to: url("saved", "blazedb"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url("saved", "wal").path))
+            assertHolds(0..<5, "saved")
+        }
+    }
+
+    /// The data file is a link, and what it leads to is gone.
+    func testAMissingDataFileBehindALinkIsRefused() throws {
+        for records in [0, 3] {
+            let name = "link\(records)", real = folder.appendingPathComponent("real\(records)")
+            let first = try open(name)
+            try insert(0..<20, into: first)
+            try first.close()
+            try FileManager.default.moveItem(at: url(name, "blazedb"), to: real)
+            try FileManager.default.createSymbolicLink(at: url(name, "blazedb"), withDestinationURL: real)
+            let db = try open(name)
+            try insert(20..<20 + records, into: db)
+            db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(db) {
+                try FileManager.default.removeItem(at: real)
+                XCTAssertThrowsError(try open(name), name) { XCTAssertTrue("\($0)".contains("the data file is missing"), "\($0)") }
             }
         }
     }
@@ -188,7 +296,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
     func testPersistNextToEverythingElse() throws {
         let db = try open(), lock = NSLock(), group = DispatchGroup(), folder = folder!
         nonisolated(unsafe) var confirmed: [Int] = [], problems: [String] = [], copies: [(String, [Int])] = []
-        func run(_ times: Int, _ what: String, _ work: @escaping (Int) throws -> Void) {
+        func run(_ times: Int, _ what: String, _ work: @escaping @Sendable (Int) throws -> Void) {
             DispatchQueue.global().async(group: group) {
                 for n in 0..<times { do { try work(n) } catch { lock.withLock { problems.append("\(what): \(error)") } } }
             }

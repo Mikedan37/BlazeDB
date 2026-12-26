@@ -938,6 +938,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
             if Self.cutFailsForTests { throw systemError("Injected", EIO) }
             #endif
             try cut(to: 0)
+            // The note was written and synced before this, so whatever was uncertain about it is over.
+            mayBeInCatalog = false
         } catch {
             // The blocks are still there. Without them here, the next record would not be noted in the catalog.
             start = kept
