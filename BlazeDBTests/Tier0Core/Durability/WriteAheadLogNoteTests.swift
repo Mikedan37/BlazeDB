@@ -20,6 +20,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
         PageStore.mainFileSyncForTests = nil
         WriteAheadLog.emptiedLogSyncsToFail = 0
         WriteAheadLog.syncsToFailForTests = 0
+        WriteAheadLog.cutFailsForTests = false
         CatalogLog.beforeSyncForTests = nil
         KeyManager.setTestPBKDF2IterationsOverride(nil)
         BlazeDBClient.clearCachedKey()
@@ -87,6 +88,33 @@ final class WriteAheadLogNoteTests: XCTestCase {
         try insert(8..<9, into: db)
         db.collection.store.simulateCrashForTests()
         withExtendedLifetime(db) { assertHolds(0..<5) }
+    }
+
+    /// `persist()` saved everything, and one of its last two steps failed: the sync of the note, or emptying the log. The
+    /// next write is in the log only, so the catalog has to note it again.
+    func testTheWriteAfterAPersistThatDidNotFinishIsNoted() throws {
+        for what in ["note", "log"] {
+            let db = try open(what)
+            try insert(0..<5, into: db)
+            if what == "note" {
+                CatalogLog.beforeSyncForTests = { throw CocoaError(.fileWriteUnknown) }
+            } else {
+                WriteAheadLog.cutFailsForTests = true
+            }
+            try db.persist()
+            XCTAssertEqual(note(what)?.isNeeded, false, "\(what): the test did not reach the step")
+            if what == "note" { XCTAssertThrowsError(try insert(5..<6, into: db), "the note is still not certain") }
+            CatalogLog.beforeSyncForTests = nil
+            WriteAheadLog.cutFailsForTests = false
+            try insert(5..<8, into: db)
+            XCTAssertEqual(note(what), .needed(try XCTUnwrap(db.collection.store.wal?.id)), what)
+            db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(db) {
+                for ext in ["blazedb", "meta", "salt"] { try FileManager.default.copyItem(at: url(what, ext), to: url(what + "-copy", ext)) }
+                XCTAssertThrowsError(try open(what + "-copy"), "\(what): the log is gone")
+                assertHolds(0..<8, what, what)
+            }
+        }
     }
 
     /// An open MVCC transaction has pages in the log that are not confirmed yet.

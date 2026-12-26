@@ -275,6 +275,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
         undoneID = afterRollback && note?.state == .undone ? note?.id : nil
     }
 
+    /// The note was changed, and its sync failed. The next record has it written again, and waits until it is certain.
+    func noteIsUncertain() {
+        isInCatalog = false
+        mayBeInCatalog = true
+    }
+
     /// The files next to this log are about to be replaced, and it must not change the note in the new ones.
     func detachFromCatalog() {
         catalog = nil
@@ -923,9 +929,19 @@ internal final class WriteAheadLog: @unchecked Sendable {
     func clearCompletely() throws {
         guard fd >= 0 else { return }
         // Before the cut, whose sync would note again how far the log is confirmed.
+        let kept = start
         start = nil
         isInCatalog = false
-        try cut(to: 0)
+        do {
+            #if DEBUG
+            if Self.cutFailsForTests { throw systemError("Injected", EIO) }
+            #endif
+            try cut(to: 0)
+        } catch {
+            // The blocks are still there. Without them here, the next record would not be noted in the catalog.
+            start = kept
+            throw error
+        }
     }
 
     private func cut(to length: off_t) throws {

@@ -1696,6 +1696,7 @@ public final class PageStore: @unchecked Sendable {
             try CatalogLog.unused(id).write(to: url, makeRoom: {})
             return true
         } catch {
+            if error is CatalogLog.NotSynced { wal.noteIsUncertain() }
             BlazeLogger.warn("The catalog still needs the WAL, whose start stays: \(error.localizedDescription)")
             return false
         }
