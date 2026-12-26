@@ -240,6 +240,8 @@ extension BlazeDBClient {
             
             BlazeLogger.info("   ✅ Created temporary database")
             
+            tempCollection.copiesRecords = true
+
             // Copy all active records (this rewrites them compactly)
             for (index, record) in activeRecords.enumerated() {
                 _ = try tempCollection.insert(record)
@@ -321,8 +323,9 @@ extension BlazeDBClient {
             }
             defer { swapLock.release() }
 
-            // Release the live file handles before swapping files in place.
-            collection.store.close()
+            // Release the live file handles before swapping files in place. Everything is saved, so no start of the log stays
+            // either. 2.8.2 refuses a log with one.
+            collection.store.close(keepingWAL: false, catalog: collection.metaURL)
             collection.releaseAfterDirectStoreClose()
             
             // ATOMIC: Rename old → backup (if crash here, old file still exists)

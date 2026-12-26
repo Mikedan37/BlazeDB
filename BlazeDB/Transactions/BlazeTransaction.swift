@@ -189,7 +189,7 @@ public final class BlazeTransaction {
     /// Legacy commit: delegate to TransactionContext → TransactionLog → PageStore.
     private func _commitLegacy() throws {
         try context.commitLegacy()
-        if ProcessInfo.processInfo.environment["BLAZEDB_OVERFLOW_CRASH_HOOK"] == "afterWALAppendBeforeCommitMark" {
+        if environmentVariable("BLAZEDB_OVERFLOW_CRASH_HOOK") == "afterWALAppendBeforeCommitMark" {
             let code = Int32(ProcessInfo.processInfo.environment["BLAZEDB_OVERFLOW_CRASH_EXIT_CODE"] ?? "86") ?? 86
             _exit(code)
         }

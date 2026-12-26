@@ -246,15 +246,15 @@ final class UnfinishedLogWriteTests: XCTestCase {
                 }
                 let db = try open()
                 _ = try db.insert(BlazeDataRecord(["value": .int(1)]))
-                let start = try Data(contentsOf: log).count
-                XCTAssertGreaterThan(start, 0)
+                let confirmed = try Data(contentsOf: log), start = confirmed.count
+                XCTAssertGreaterThan(start, WriteAheadLog.startSize)
                 let text = String(repeating: "x", count: size)
                 _ = try db.insert(BlazeDataRecord(["value": .int(2), "text": .string(text)]))
                 var files = try contents()
                 let full = try XCTUnwrap(files["app.wal"])
                 try db.close()
                 let lastBlock = max(start, (full.count - 1) / block * block)
-                files["app.wal"] = full.prefix(start) + (arrived == 0
+                files["app.wal"] = confirmed + (arrived == 0
                     ? Data(count: full.count - start)
                     : Data(count: lastBlock - start) + full.suffix(full.count - lastBlock))
                 try place(files, log: files["app.wal"]!)

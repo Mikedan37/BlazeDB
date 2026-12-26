@@ -192,7 +192,7 @@ extension BlazeDBClient {
         
         // Also save the meta file if it exists
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: savepointMetaURL)
+            try CatalogLog.copyCatalog(at: metaURL, to: savepointMetaURL, undoing: true)
         }
         
         // CRITICAL: Verify savepoint was created correctly by checking indexMap count
@@ -255,6 +255,7 @@ extension BlazeDBClient {
         // whole transaction is good then: refuse everything until the next open restores it.
         var reloaded = false
         defer { if !reloaded { requireReopen() } }
+        oldCollection.store.detachFromCatalog()
         try FileManager.default.removeItem(at: fileURL)
         try FileManager.default.copyItem(at: savepointURL, to: fileURL)
         // The savepoint was taken with an empty WAL. What is in it now came later, and replaying

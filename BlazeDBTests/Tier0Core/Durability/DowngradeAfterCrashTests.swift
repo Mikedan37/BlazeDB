@@ -1,12 +1,18 @@
 import XCTest
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 #if canImport(BlazeDBCore)
 @testable import BlazeDBCore
 #else
 @testable import BlazeDB
 #endif
 
-/// 2.8.2 does not know commit records. When it opens a database that crashed, it applies the pages of the
-/// first commit in the log and then empties the log. The rest is lost, so the log must stay short.
+/// 2.8.2 does not know commit records. It applies the pages of the first commit in a log and then empties the log, so
+/// the rest is lost. It refuses a log with a start (`MissingWriteAheadLogTests`), but the log has none while the
+/// catalog cannot be saved. The log must stay short for that, and for the memory and the time of the next open.
 final class DowngradeAfterCrashTests: XCTestCase {
     private let password = "Downgrade-2026-Strong!"
     private var dir: URL!
@@ -30,7 +36,7 @@ final class DowngradeAfterCrashTests: XCTestCase {
     private func row(_ n: Int) -> BlazeDataRecord { BlazeDataRecord(["n": .int(n)]) }
 
     /// What opening with 2.8.2 does to the files.
-    private func applyFirstCommitAndEmptyTheLog() throws {
+    private func applyFirstCommitAndEmptyTheLog(key: SymmetricKey) throws {
         let wal = try WriteAheadLog(logURL: walURL)
         let first = try wal.replayCommits().first?.pages ?? []
         wal.close()
@@ -41,6 +47,11 @@ final class DowngradeAfterCrashTests: XCTestCase {
         }
         try file.close()
         try Data().write(to: walURL)
+        // It drops what it does not know from the catalog.
+        let meta = url.deletingPathExtension().appendingPathExtension("meta")
+        let layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
+        try FileManager.default.removeItem(at: meta)
+        try layout.saveSecure(to: meta, signingKey: key)
     }
 
     /// How many rows are missing, outdated or back after 2.8.2 opened what a crash left.
@@ -51,7 +62,7 @@ final class DowngradeAfterCrashTests: XCTestCase {
         let expected = Set(try db.fetchAll().compactMap { $0.storage["n"]?.intValue })
         db.collection.store.simulateCrashForTests()
         return try withExtendedLifetime(db) {
-            try applyFirstCommitAndEmptyTheLog()
+            try applyFirstCommitAndEmptyTheLog(key: db.encryptionKey)
             let reopened = try open()
             defer { try? reopened.close() }
             let kept = Set(try reopened.readAll().records.compactMap { $0.storage["n"]?.intValue })

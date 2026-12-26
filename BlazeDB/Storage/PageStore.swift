@@ -101,7 +101,7 @@ public final class PageStore: @unchecked Sendable {
     internal let pageSize = 4096  // Made internal for DynamicCollection access
 
     // MARK: - Write-Ahead Log for crash safety
-    internal let wal: WriteAheadLog?
+    internal private(set) var wal: WriteAheadLog?
     private let walEnabled: Bool
     public let walMode: WALMode
 
@@ -132,6 +132,8 @@ public final class PageStore: @unchecked Sendable {
     /// Commits replayed on open that the catalog may not list yet. Their WAL is still in place.
     /// The owner brings the catalog up to date, saves it, and calls `checkpoint()`.
     internal private(set) var recoveredCommits: [[(pageIndex: Int, data: Data)]] = []
+    /// Confirmed writes were missing from the WAL when this store opened it.
+    internal private(set) var walWasIncomplete = false
     internal var stagedPlaintext: [Int: Data] = [:]
     /// Next page index, including pages that exist only in the WAL.
     private var logicalPageCount: Int = 0
@@ -147,6 +149,14 @@ public final class PageStore: @unchecked Sendable {
     nonisolated(unsafe) internal static var maxWALSizeAfterFailedCheckpoint = 64 * 1024 * 1024
     /// A failed sync of the legacy WAL cut the staged pages off it, so the next commit has to append them again.
     private var stagedPagesLeftWAL = false
+
+    /// An encrypted page that a transaction keeps to itself until it commits, see `synchronize(committing:)`.
+    internal struct TransactionPage {
+        let index: Int
+        let buffer: Data
+        /// Nil for an overflow page. Only main pages are cached as plaintext.
+        let plaintext: Data?
+    }
     
     // MARK: - Concurrency Invariants
     // Process ownership (cross-process): exclusive flock on the main DB file descriptor.
@@ -362,7 +372,8 @@ public final class PageStore: @unchecked Sendable {
 
         // Create the file if it doesn't exist (owner-only on POSIX, #357).
         // Do not chmod existing databases — deployments may intentionally share them.
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
+        let isNewFile = !FileManager.default.fileExists(atPath: fileURL.path)
+        if isNewFile {
             _ = SecureFileAttributes.createOwnerOnlyFile(at: fileURL)
         }
 
@@ -370,37 +381,39 @@ public final class PageStore: @unchecked Sendable {
         self.fd = fileHandle.fileDescriptor
         IOTraceSink.record(operation: "open_handle", path: fileURL.path, fd: self.fd, resultCode: 0)
 
-        // WAL sidecars may be opened here, but exclusive ownership of the main DB file
-        // is acquired below before any recovery that mutates main-file pages.
         let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
-
-        switch walMode {
-        case .legacy:
-            if enableWAL {
-                self.wal = try WriteAheadLog(logURL: walURL)
-                BlazeLogger.debug("📜 WAL enabled (legacy) at \(walURL.lastPathComponent)")
-            } else {
-                self.wal = nil
-                BlazeLogger.debug("📜 WAL disabled")
-            }
-            self.durabilityManager = nil
-
-        case .unified:
-            self.wal = nil
-            if enableWAL {
-                self.durabilityManager = try DurabilityManager(walURL: walURL)
-                BlazeLogger.debug("📜 WAL enabled (unified) at \(walURL.lastPathComponent)")
-            } else {
-                self.durabilityManager = nil
-                BlazeLogger.debug("📜 WAL disabled")
-            }
-        }
+        self.wal = nil
+        self.durabilityManager = nil
 
         // Single-owner process model: take exclusive ownership before WAL replay
         // writes into the main file. A second writer must fail rather than continue
         // with independent caches or a second recovery path.
         do {
             try acquireExclusiveLock()
+            switch walMode {
+            case _ where !enableWAL:
+                BlazeLogger.debug("📜 WAL disabled")
+            case .legacy:
+                // With the lock, or another process can be closing the database. Before the log is opened, which
+                // creates a missing one.
+                let metaURL = fileURL.deletingPathExtension().appendingPathExtension("meta")
+                let log = catalogOwnsWAL ? CatalogLog.read(from: metaURL) : nil
+                if catalogOwnsWAL, !CatalogLog.isDamaged(in: metaURL) {
+                    do {
+                        try WriteAheadLog.requireFile(at: walURL, for: log)
+                    } catch {
+                        if isNewFile { try? FileManager.default.removeItem(at: fileURL) }
+                        throw error
+                    }
+                }
+                let wal = try WriteAheadLog(logURL: walURL)
+                self.wal = wal
+                if let log, log.state == .undone, wal.id == log.id { try wal.clearCompletely() }
+                BlazeLogger.debug("📜 WAL enabled (legacy) at \(walURL.lastPathComponent)")
+            case .unified:
+                self.durabilityManager = try DurabilityManager(walURL: walURL)
+                BlazeLogger.debug("📜 WAL enabled (unified) at \(walURL.lastPathComponent)")
+            }
         } catch {
             closeHandlesLocked()
             throw error
@@ -440,7 +453,22 @@ public final class PageStore: @unchecked Sendable {
         stagedPlaintext.removeAll()
     }
 
-    /// Forget page records that were appended but not committed.
+    /// The same for the pages of a transaction, which were never staged. Legacy WAL only.
+    private func publishTransactionPagesLocked(_ pages: [TransactionPage]) {
+        for page in pages {
+            uncheckpointedPageImages[page.index] = page.buffer
+            uncheckpointedPlaintext[page.index] = page.plaintext
+            pagesEmptiedInWALOnly.remove(page.index)
+            logicalPageCount = max(logicalPageCount, page.index + 1)
+            if let plaintext = page.plaintext {
+                pageCache.set(page.index, data: plaintext)
+            } else {
+                pageCache.remove(page.index)
+            }
+        }
+    }
+
+    /// Forget page records that were appended but not committed. The pages of an open `MVCCTransaction` are not among them.
     func abortUncommittedWALGroup() {
         queue.sync(flags: .barrier) {
             wal?.abortPendingGroup()
@@ -516,12 +544,13 @@ public final class PageStore: @unchecked Sendable {
         try _reappendStagedWALPagesLocked()
     }
 
-    /// Commits what was appended to the legacy WAL, with one sync.
+    /// Commits what was appended to the legacy WAL, and the pages of a transaction, with one sync.
     ///
     /// When that fails, the records are cut off the WAL again. The system may have dropped them, and a second
     /// sync would report success without them. A crash would then lose them and every commit after them.
-    private func _commitWALGroupLocked(_ wal: WriteAheadLog) throws {
+    private func _commitWALGroupLocked(_ wal: WriteAheadLog, adding pages: [TransactionPage] = []) throws {
         do {
+            for page in pages { try wal.appendDeferred(pageIndex: page.index, data: page.buffer) }
             // Without the pages of this commit, or a large batch would be refused for its own size.
             if checkpointFailed, wal.hasPendingGroup,
                Int(wal.getStats().logFileSize) - wal.pendingGroupSize > Self.maxWALSizeAfterFailedCheckpoint {
@@ -539,6 +568,7 @@ public final class PageStore: @unchecked Sendable {
         }
         // The commit covers every page that was appended before it.
         publishStagedWALPagesLocked()
+        publishTransactionPagesLocked(pages)
     }
 
     /// Brings pages into the main file whose commit is in the legacy WAL.
@@ -653,6 +683,11 @@ public final class PageStore: @unchecked Sendable {
     private func _replayLegacyWAL() throws {
         guard let wal = self.wal else { return }
         let commits = try wal.replayCommits()
+        // Before anything is changed. Without a catalog, for example in a recovery, what is left is used.
+        walWasIncomplete = wal.lostConfirmedWrites
+        if catalogOwnsWAL, walWasIncomplete {
+            throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is cut off or damaged before the end of what was confirmed")
+        }
         let entries = commits.flatMap(\.pages)
         guard !entries.isEmpty else {
             // Nothing was committed. Drop a torn tail, or the next commit lands behind it and
@@ -1234,6 +1269,14 @@ public final class PageStore: @unchecked Sendable {
     /// Commits the pages to the unified WAL as one transaction, then writes them to the main file.
     /// Must be called under barrier on `queue`.
     private func _writeUnifiedPagesDurablyLocked(_ pages: [(index: Int, buffer: Data)], dm: DurabilityManager) throws {
+        try _logUnifiedPagesLocked(pages, dm: dm)
+        try _writeCommittedUnifiedPagesLocked(adding: pages)
+        try _syncMainFileAfterCommitLocked()
+    }
+
+    /// Commits the pages to the unified WAL as one transaction. The caller writes them to the main file.
+    /// Must be called under barrier on `queue`.
+    private func _logUnifiedPagesLocked(_ pages: [(index: Int, buffer: Data)], dm: DurabilityManager) throws {
         // Flush any staged unified batch before an immediate synchronized write so
         // commit ordering stays one writer timeline.
         try _commitPendingUnifiedAutoTransactionIfNeededLocked()
@@ -1250,9 +1293,6 @@ public final class PageStore: @unchecked Sendable {
             try dm.appendWrite(transactionID: txID, pageIndex: UInt32(page.index), data: page.buffer)
         }
         try dm.appendCommit(transactionID: txID)
-
-        try _writeCommittedUnifiedPagesLocked(adding: pages)
-        try _syncMainFileAfterCommitLocked()
     }
 
     /// Must be called under barrier on `queue`.
@@ -1420,6 +1460,14 @@ public final class PageStore: @unchecked Sendable {
     
     /// Flush all pending writes to disk
     public func synchronize() throws {
+        try synchronize(committing: [])
+    }
+
+    /// Flushes all pending writes, and commits the pages of a transaction.
+    ///
+    /// If this throws, neither the log nor the store has kept the pages. The transaction can try again or drop them.
+    /// Without a log there is no way back: some may be in the main file already.
+    internal func synchronize(committing pages: [TransactionPage]) throws {
         #if DEBUG
         dispatchPrecondition(condition: .notOnQueue(queue))
         if Self.synchronizeFailureEnabledForTests() {
@@ -1432,12 +1480,30 @@ public final class PageStore: @unchecked Sendable {
         #endif
         try queue.sync(flags: .barrier) {
             try ensureOpenLocked()
-            try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-            try _writeCommittedUnifiedPagesLocked()
+            if let dm = durabilityManager, !pages.isEmpty {
+                let images = pages.map { (index: $0.index, buffer: $0.buffer) }
+                try _logUnifiedPagesLocked(images, dm: dm)
+                // The log has them now, so nothing that fails from here on makes the commit fail. Reads find the images.
+                for page in images { uncheckpointedPageImages[page.index] = page.buffer }
+                do {
+                    try _writeCommittedUnifiedPagesLocked(adding: images)
+                } catch {
+                    BlazeLogger.warn("📜 The main file could not be written. The WAL holds what was committed: \(error.localizedDescription)")
+                    return
+                }
+            } else {
+                try _commitPendingUnifiedAutoTransactionIfNeededLocked()
+                try _writeCommittedUnifiedPagesLocked()
+            }
             // One flush covers the page records and the commit record.
             if let wal {
                 try _restoreStagedWALPagesLocked()
-                try _commitWALGroupLocked(wal)
+                try _commitWALGroupLocked(wal, adding: pages)
+            } else if durabilityManager == nil {
+                for page in pages {
+                    mainFileNeedsSync = true
+                    try _writeEncryptedBuffer(index: page.index, buffer: page.buffer)
+                }
             }
             if mainFileNeedsSync {
                 try WriteProfileCollector.measure("page.fsync") {
@@ -1631,7 +1697,84 @@ public final class PageStore: @unchecked Sendable {
             return max(filePages, logicalPageCount)
         }
     }
+
+    /// Takes the next page index, so that nobody else gets it. It stays taken when the page is never written.
+    internal func reservePageIndex() throws -> Int {
+        func take() throws -> Int {
+            let index = max(try fileSize() / pageSize, logicalPageCount)
+            logicalPageCount = index + 1
+            return index
+        }
+        // While a large record is split, its overflow pages are taken on this queue, under the barrier.
+        return try DispatchQueue.getSpecific(key: queueKey) != nil ? take() : queue.sync(flags: .barrier, execute: take)
+    }
     
+    // MARK: - The WAL in the catalog
+
+    /// Call it once the catalog was read, before anything is written.
+    /// - Parameters:
+    ///   - afterRollback: The files are those of a savepoint, and the transaction goes on.
+    ///   - makeRoom: saves the catalog on disk again, unchanged, see `CatalogLog`.
+    internal func attachCatalog(at url: URL, afterRollback: Bool, makeRoom: @escaping () throws -> Void) throws {
+        try queue.sync(flags: .barrier) {
+            guard let wal else { return }
+            // `init` checked this for a catalog in its usual place.
+            if let log = CatalogLog.read(from: url), log.isNeeded, wal.id != log.id {
+                throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is not the one the catalog needs")
+            }
+            wal.attach(toCatalog: url, afterRollback: afterRollback, makeRoom: makeRoom)
+        }
+    }
+
+    /// Call it before the files are replaced. Something can keep this store for longer, for example a lazy query, and it
+    /// must not change the new catalog when it closes.
+    internal func detachFromCatalog() {
+        queue.sync(flags: .barrier) { wal?.detachFromCatalog() }
+    }
+
+    /// Call it at the end of a transaction. See `undoneID` in the WAL.
+    internal func forgetUndoneWAL() {
+        queue.sync(flags: .barrier) { wal?.undoneID = nil }
+    }
+
+    /// Before the first record, which does this itself otherwise.
+    internal func giveWALAnID() throws {
+        try queue.sync(flags: .barrier) { try wal?.enterInCatalog() }
+    }
+
+    /// After a checkpoint, or on open: has the catalog note that it needs no WAL, and empties the WAL with its start. The
+    /// other files are then a complete copy, until the next write. Does nothing while the WAL has records.
+    internal func finishWAL(catalog url: URL) {
+        queue.sync(flags: .barrier) {
+            // Pages of an open MVCC transaction are in the WAL again after a checkpoint.
+            guard !closed, let wal, wal.getStats().logFileSize == 0, stagedPageImages.isEmpty, recoveredCommits.isEmpty,
+                  _noteWALUnusedLocked(catalog: url) else { return }
+            do {
+                try wal.clearCompletely()
+            } catch {
+                BlazeLogger.warn("The WAL is empty, but not its file: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Call it only when the catalog is saved, and everything in the WAL is in the main file and synced.
+    /// - Returns: Whether the WAL may be emptied with its start. Otherwise the start has to stay, and nothing is lost.
+    private func _noteWALUnusedLocked(catalog url: URL) -> Bool {
+        // Or it says so already, and a kill or an error came before the log was emptied.
+        guard let wal, let id = wal.id, CatalogLog.read(from: url) == (wal.isInCatalog ? .needed(id) : .unused(id)) else { return false }
+        do {
+            // Or a power loss could bring back an earlier catalog, which still needs the WAL.
+            try BlazeAuthoritativeFileOps.syncFolder(of: url)
+            try BlazeAuthoritativeFileOps.syncInOrder(fd)
+            try CatalogLog.unused(id).write(to: url, makeRoom: {})
+            return true
+        } catch {
+            if error is CatalogLog.NotSynced { wal.noteIsUncertain() }
+            BlazeLogger.warn("The catalog still needs the WAL, whose start stays: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     // MARK: - WAL Checkpoint
     
     /// Checkpoint the WAL - sync main file and clear WAL
@@ -1665,7 +1808,8 @@ public final class PageStore: @unchecked Sendable {
     
     /// Get WAL statistics
     public func walStats() -> WALStats? {
-        return wal?.getStats()
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return wal?.getStats() }
+        return queue.sync { wal?.getStats() }
     }
 
     #if DEBUG
@@ -1691,9 +1835,11 @@ public final class PageStore: @unchecked Sendable {
         close(keepingWAL: false)
     }
 
-    /// - Parameter keepingWAL: True when the catalog could not be saved. The WAL is then the only
-    ///   record of the latest changes, and the next open replays it.
-    internal func close(keepingWAL: Bool) {
+    /// - Parameters:
+    ///   - keepingWAL: True when the catalog could not be saved. The WAL is then the only
+    ///     record of the latest changes, and the next open replays it.
+    ///   - catalog: The saved catalog of this WAL. It notes that it needs the WAL no more.
+    internal func close(keepingWAL: Bool, catalog: URL? = nil) {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
             // An open that failed before it saved the recovered catalog ends here too.
@@ -1720,7 +1866,7 @@ public final class PageStore: @unchecked Sendable {
                         BlazeLogger.warn("📜 WAL preserved because the catalog was not saved")
                     } else if mainSyncSucceeded {
                         do {
-                            try wal.clear()
+                            if let catalog, _noteWALUnusedLocked(catalog: catalog) { try wal.clearCompletely() } else { try wal.clear() }
                         } catch {
                             BlazeLogger.error("📜 WAL clear failed during close: \(error.localizedDescription)")
                         }

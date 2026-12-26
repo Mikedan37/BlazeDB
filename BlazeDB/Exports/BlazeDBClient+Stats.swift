@@ -124,8 +124,7 @@ extension BlazeDBClient {
         let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
         var walSize: Int64? = nil
         if FileManager.default.fileExists(atPath: walURL.path) {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: walURL.path)
-            walSize = (attrs?[.size] as? NSNumber)?.int64Value
+            walSize = WriteAheadLog.recordBytes(at: walURL)
         }
         
         // Get last checkpoint time (from WAL if available)
