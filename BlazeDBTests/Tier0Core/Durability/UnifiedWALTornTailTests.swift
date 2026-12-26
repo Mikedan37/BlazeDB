@@ -8,7 +8,8 @@ import Crypto
 @testable import BlazeDBCore
 
 /// In the unified mode, a crash can leave an unfinished end in the log. Nothing in it was confirmed, so the store has to
-/// open with everything before it. Damage in front of intact entries is still refused.
+/// open with everything before it. Damage in front of intact entries is still refused, and so is an end that held several
+/// confirmed writes. When an end is left out, the damaged log is kept under another name.
 final class UnifiedWALTornTailTests: XCTestCase {
     private var tempDir: URL!
     private var file: URL { tempDir.appendingPathComponent("app.blazedb") }

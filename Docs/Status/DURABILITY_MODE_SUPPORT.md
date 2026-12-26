@@ -73,7 +73,7 @@ After a rollback fails, the client rejects guarded reads, transactions, ordinary
   - Damage with an intact entry behind it is refused with `WALError.midLogCorruption`, and the log stays as it is.
   - An unreadable end that is longer than one unfinished write can be is refused with `BlazeDBError.corruptedData`, and the log stays as it is. Confirmed writes may be missing. The error has the path of the log. The log can also hold confirmed writes in front of the damage that the data file does not have. If you move the log away, the store opens without them, so keep it.
   - Any other unreadable end is left out with a warning. The log is renamed to `<name>.wal-kept-<n>` next to the database, and a new one is started. If the rename fails, the open throws. BlazeDB never deletes a kept log, so delete it yourself when you do not need it any more.
-  - Some lost confirmed writes cannot be told from an unfinished one, and are left out too: the last one, also with waiting pages behind it; several, if the log ends where a 4,096-byte block ends, or if their number is, for example, 2,069 or 2,070. If the log is cut off exactly between two entries, no damage shows at all, and the log is not kept.
+  - Some lost confirmed writes cannot be told from an unfinished one, and are left out too: the last one, also with waiting pages behind it; several, if the log was cut short, if it ends where a 4,096-byte block ends, or if their number is, for example, 2,069 or 2,070. If the log was cut off exactly between two entries, no damage shows at all: there is no warning, and the log is not kept.
 
 ## Configuration summary
 

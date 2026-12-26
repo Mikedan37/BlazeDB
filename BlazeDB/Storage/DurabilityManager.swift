@@ -266,8 +266,9 @@ public final class DurabilityManager: @unchecked Sendable {
     /// - An entry fails, and no intact one follows → the unfinished end of a crash: stop, return what we have
     /// - A log of the legacy mode → throw `WALError.midLogCorruption`
     ///
-    /// If the disk loses the last confirmed write, that looks like an unfinished end, and it is left out. A log that is
-    /// cut off exactly between two entries shows no damage at all.
+    /// If the disk loses the last confirmed write, or cuts the log short, that looks like an unfinished end, and what is
+    /// missing is left out, however many confirmed writes it held. A log that is cut off exactly between two entries
+    /// shows no damage at all.
     public static func scanEntries(from url: URL) throws -> [WALEntry] {
         try scan(url).entries
     }
@@ -332,8 +333,8 @@ public final class DurabilityManager: @unchecked Sendable {
     /// The length is not always right:
     /// - 4,137 short entries are as long as 41 page entries, so for example 2,069 or 2,070 lost writes look
     ///   like one.
-    /// - Two or more writes that were given up in front of an unfinished one are refused if all of them are unreadable.
-    ///   So are a few lengths that end within a page entry.
+    /// - Two or more writes that were given up can be refused together with an unfinished one behind them, if all of
+    ///   them are unreadable. So are a few lengths that end within a page entry.
     /// - DELETE and ABORT entries are short too. Only `BlazeTransaction` writes them, and no code of the library uses it.
     ///
     /// - Parameter isInTransaction: The last intact entry is not a COMMIT, so a BEGIN in front of the end belongs to it.
@@ -445,9 +446,9 @@ public final class DurabilityManager: @unchecked Sendable {
         let renamed = rename(walURL.path, kept.path)
         #endif
         guard renamed == 0 else {
-            throw WALError.recoveryFailed("could not set the damaged WAL aside: \(String(cString: strerror(errno)))")
+            throw WALError.recoveryFailed("could not set the damaged WAL aside: \(String(cString: strerror(errno))) (\(walURL.path))")
         }
-        BlazeLogger.warn("The end of the WAL could not be read and is left out. A confirmed write can be missing. The WAL is kept as \(kept.path)")
+        BlazeLogger.warn("The end of the WAL could not be read and is left out. Confirmed writes can be missing. The WAL is kept as \(kept.path)")
 
         let new = try openFile()
         guard fchmod(new.fileDescriptor, old.st_mode & 0o777) == 0 else {
