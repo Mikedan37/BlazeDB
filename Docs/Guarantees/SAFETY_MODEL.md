@@ -70,7 +70,7 @@ These are different events with different guarantees.
 |---|---|---|
 | A write that returned | Kept | Kept on Linux if the drive honors `fsync`. On Apple platforms the last moments can be lost |
 | A write or transaction in progress | All of it or nothing | All of it or nothing |
-| Consistency | Opens in the state of the last kept commit | The same. If the drive wrote things out of order and damaged the log or catalog, open refuses and changes nothing |
+| Consistency | Opens in the state of the last kept commit | The same. If the drive wrote things out of order, parts of the last write can be missing from the log; open leaves that write out and logs a warning. If the catalog is damaged, or the log in front of a later write, open refuses and changes nothing |
 
 **Why they differ.** Every commit is written to the write-ahead log and handed over with `fsync` before the call returns. The operating system then has the data, and a dead process cannot take it back. On Apple platforms `fsync` does not force the drive to empty its own cache; only `F_FULLFSYNC` does, and BlazeDB does not use it because of its cost per commit. A sudden loss of power can therefore take the most recent commits. `persist()` uses the same `fsync`.
 
