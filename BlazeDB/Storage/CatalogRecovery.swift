@@ -66,13 +66,26 @@ extension PageStore {
         free += emptied.subtracting(used).subtracting(free).sorted()
         result.deletedPages = free
         result.nextPageIndex = max(layout.nextPageIndex, try nextAvailablePageIndex())
-        for name in layout.secondaryIndexes.keys where result.secondaryIndexDefinitions[name] == nil {
-            result.secondaryIndexDefinitions[name] = name.components(separatedBy: "+")
+        for (name, entries) in layout.secondaryIndexes where result.secondaryIndexDefinitions[name] == nil {
+            result.secondaryIndexDefinitions[name] = fields(ofIndex: name, entries: entries, indexMap: result.indexMap)
         }
         // Present but empty: open fills them, and inserts only maintain indexes that are present.
         result.secondaryIndexes = result.secondaryIndexDefinitions.mapValues { _ in [:] }
         BlazeLogger.info("Recovered \(recoveredCommits.count) commits: \(layout.indexMap.count) records in the saved catalog, \(result.indexMap.count) now")
         return result
+    }
+
+    /// The name of an index has its fields, joined with a plus. A single field can have a plus in its name too: then
+    /// a record with a key of one part has a field with that name. The number of parts alone does not tell, because
+    /// an index on two fields can have such keys for records without one of them.
+    func fields<IDs: Sequence>(ofIndex name: String, entries: [CompoundIndexKey: IDs], indexMap: [UUID: [Int]]) -> [String] where IDs.Element == UUID {
+        let isOneField = name.contains("+") && entries.contains { key, ids in
+            key.components.count == 1 && ids.contains { id in
+                guard let page = indexMap[id]?.first, let data = try? readPageWithOverflow(index: page) else { return false }
+                return (try? BlazeBinaryDecoder.decode(data))?.storage[name] != nil
+            }
+        }
+        return isOneField ? [name] : name.components(separatedBy: "+")
     }
 
     /// The id of the record whose main page this is, or nil for an overflow page.

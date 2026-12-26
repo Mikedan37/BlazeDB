@@ -373,6 +373,14 @@ public final class DynamicCollection {
         rebuildMVCCFromIndexMapIfNeeded()
     }
 
+    /// 2.8.2 saved the catalog without the index definitions after every insert, and with them only on `close()`.
+    /// `vacuum()` builds only the indexes that have one.
+    private func addMissingIndexDefinitions() {
+        for (name, entries) in secondaryIndexes where secondaryIndexDefinitions[name] == nil {
+            secondaryIndexDefinitions[name] = store.fields(ofIndex: name, entries: entries, indexMap: indexMap)
+        }
+    }
+
     internal func loadLayoutForMutation() throws -> StorageLayout {
         var layout = try StorageLayout.loadSecure(
             from: metaURL,
@@ -622,6 +630,7 @@ public final class DynamicCollection {
                     }
                 }
                 }
+                addMissingIndexDefinitions()
                 // --- End: Ensure persisted secondary index data is restored correctly ---
                 // --- Begin: Conditionally rebuild missing/empty secondary indexes ---
                 try OpenProfileCollector.measure("collection.index_rebuild_if_needed") {
@@ -772,6 +781,7 @@ public final class DynamicCollection {
             // CRITICAL: Store secondaryIndexDefinitions and encodingFormat in memory
             // so saveLayout() can preserve them (prevents signature verification failures)
             self.secondaryIndexDefinitions = layout.secondaryIndexDefinitions
+            addMissingIndexDefinitions()
             self.encodingFormat = layout.encodingFormat.isEmpty ? "blazeBinary" : layout.encodingFormat
             self.metaData = layout.metaData
             addFormatVersion()
