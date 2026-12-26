@@ -64,7 +64,7 @@ public enum WriteProfileCollector {
     private nonisolated(unsafe) static var openOperation: WriteProfileOperation?
 
     public static var isEnabled: Bool {
-        ProcessInfo.processInfo.environment["BLAZEDB_WRITE_PROFILE"] == "1"
+        environmentVariable("BLAZEDB_WRITE_PROFILE") == "1"
     }
 
     public static func reset() {

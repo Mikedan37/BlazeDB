@@ -25,6 +25,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 - **Single inserts and MVCC deletes no longer rewrite the whole catalog.** With 10,000 records an insert went from about 31 ms to 0.6 ms, and a delete from 54 ms to 0.5 ms. After a crash the catalog is brought up to date from the write-ahead log. If the process died and you then open the database with an older BlazeDB version, about 100 of the latest changes can be missing there; open it once with this version first.
 - The write-ahead log is emptied every 100 changes, or when it passes 400 KB.
+- Writes no longer copy all environment variables of the process to find out whether a diagnostic switch is on. In a process with 14 variables, updating a small record takes a fifth to two fifths less time than in 2.8.2, and a 6 KB record as long as there.
 
 ### Added
 

@@ -18,7 +18,7 @@ private extension DynamicCollection {
     }
 
     static var writeForensicsEnabled: Bool {
-        ProcessInfo.processInfo.environment["BLAZEDB_FORENSICS"] == "1"
+        environmentVariable("BLAZEDB_FORENSICS") == "1"
             || CommandLine.arguments.contains("--forensics-insert-profile")
     }
 
