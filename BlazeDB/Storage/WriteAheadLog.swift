@@ -177,6 +177,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
     func sync() throws {
         guard fd >= 0, needsFsync else { return }
         try WriteProfileCollector.measure("wal.fsync") {
+            #if DEBUG
+            if Self.emptiedLogSyncsToFail > 0, currentOffset == 0 {
+                Self.emptiedLogSyncsToFail -= 1
+                throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
+            }
+            #endif
             if fsync(fd) != 0 {
                 let err = errno
                 IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: -1, errnoValue: err)
@@ -537,19 +543,25 @@ internal final class WriteAheadLog: @unchecked Sendable {
             ])
         }
         IOTraceSink.record(operation: "wal_truncate", path: logURL.path, fd: fd, resultCode: 0)
-        if fsync(fd) != 0 {
-            let err = errno
-            IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: -1, errnoValue: err, context: ["phase": "clear"])
-            throw NSError(domain: "WriteAheadLog", code: Int(err), userInfo: [
-                NSLocalizedDescriptionKey: "WAL fsync after clear failed: \(String(cString: strerror(err)))"
-            ])
-        }
-        IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: 0, context: ["phase": "clear"])
+        // The file is empty now, so the next record goes to its start, also when the sync fails.
         currentOffset = 0
         durableOffset = 0
-        needsFsync = false
         openGroupRaw.removeAll()
+        needsFsync = true
+        do {
+            try sync()
+        } catch {
+            // Nothing is lost: the main file has what the log held. Until the next commit syncs the truncate,
+            // a power loss can bring the old log back, and replaying it again changes nothing. Who replaces the
+            // main file has to call `sync()` first, or the old log would be replayed over the new file.
+            BlazeLogger.warn("The WAL is empty, but that is not synced yet: \(error.localizedDescription)")
+        }
     }
+
+    #if DEBUG
+    /// Test-only: how many syncs of the emptied log fail.
+    nonisolated(unsafe) static var emptiedLogSyncsToFail = 0
+    #endif
 
     // MARK: - Stats
 
