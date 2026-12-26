@@ -64,8 +64,11 @@ public class TriggerManager {
     /// Unregister a trigger by name
     public func unregister(name: String) {
         lock.lock()
-        defer { lock.unlock() }
+        let before = triggers
         triggers.removeAll { $0.name == name }
+        lock.unlock()
+        // Freed after the unlock: a handler can be the last owner of an object that unregisters the trigger as it goes.
+        withExtendedLifetime(before) {}
     }
     
     /// Get triggers for a specific event
@@ -114,8 +117,11 @@ public class EnhancedTriggerManager {
     /// Unregister a trigger by name
     public func unregister(name: String) {
         lock.lock()
-        defer { lock.unlock() }
+        let before = triggers
         triggers.removeAll { $0.name == name }
+        lock.unlock()
+        // Freed after the unlock: a handler can be the last owner of an object that unregisters the trigger as it goes.
+        withExtendedLifetime(before) {}
     }
     
     /// Get triggers for a specific event and collection
