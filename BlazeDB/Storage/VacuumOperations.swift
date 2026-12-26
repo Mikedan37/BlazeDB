@@ -162,6 +162,8 @@ extension BlazeDBClient {
     
     /// Internal sync version of getStorageStats
     private func _getStorageStatsSync() throws -> StorageStats {
+        // Asked once: behind a vacuum it is another one inside the closure, and that one would be read without its queue.
+        let collection = self.collection
         let layout = collection.exclusively { collection.mutationLayoutFromMemory() }
         
         // Get file size

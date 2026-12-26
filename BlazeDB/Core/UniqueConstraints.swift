@@ -190,8 +190,10 @@ extension BlazeDBClient {
     
     /// Create unique index (enforces uniqueness)
     public func createUniqueIndex(on field: String) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         // Create index first
-        try collection.createIndex(on: field)
+        try createIndex(on: field)
         
         // Mark as unique
         uniqueConstraintManager.addUniqueField(field)
@@ -201,8 +203,10 @@ extension BlazeDBClient {
     
     /// Create unique compound index
     public func createUniqueCompoundIndex(on fields: [String]) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         // Create compound index first
-        try collection.createIndex(on: fields)
+        try createIndex(on: fields)
         
         // Mark as unique
         uniqueConstraintManager.addUniqueCompoundFields(fields)

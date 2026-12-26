@@ -30,12 +30,10 @@ public struct WorkspaceIndexing {
     public static func createWorkspaceIndexes(client: BlazeDBClient) throws {
         BlazeLogger.info("🔧 Creating workspace indexes for multi-workspace workloads...")
         
-        let collection = client.collection
-        
         // 1. Index for Workspace records by projectRoot
         // This enables fast lookup of workspaces by their project root path
         do {
-            try collection.createIndex(on: ["type", "projectRoot"])
+            try client.createIndex(on: ["type", "projectRoot"])
             BlazeLogger.info("✅ Created index: type+projectRoot (for workspace lookup)")
         } catch {
             BlazeLogger.warn("⚠️ Failed to create type+projectRoot index: \(error)")
@@ -44,7 +42,7 @@ public struct WorkspaceIndexing {
         // 2. Index for run history by workspace
         // Enables fast queries like "all runs for workspace X"
         do {
-            try collection.createIndex(on: ["type", "workspaceId", "timestamp"])
+            try client.createIndex(on: ["type", "workspaceId", "timestamp"])
             BlazeLogger.info("✅ Created index: type+workspaceId+timestamp (for run history)")
         } catch {
             BlazeLogger.warn("⚠️ Failed to create run history index: \(error)")
@@ -52,7 +50,7 @@ public struct WorkspaceIndexing {
         
         // Alternative: If run history uses different field names
         do {
-            try collection.createIndex(on: ["kind", "workspaceId", "createdAt"])
+            try client.createIndex(on: ["kind", "workspaceId", "createdAt"])
             BlazeLogger.info("✅ Created index: kind+workspaceId+createdAt (for run history)")
         } catch {
             BlazeLogger.debug("ℹ️ Skipped kind+workspaceId+createdAt index (may not be needed)")
@@ -61,7 +59,7 @@ public struct WorkspaceIndexing {
         // 3. Index for file metadata by workspace
         // Enables fast queries like "all Swift files in workspace X"
         do {
-            try collection.createIndex(on: ["type", "workspaceId", "filePath"])
+            try client.createIndex(on: ["type", "workspaceId", "filePath"])
             BlazeLogger.info("✅ Created index: type+workspaceId+filePath (for file metadata)")
         } catch {
             BlazeLogger.warn("⚠️ Failed to create file metadata index: \(error)")
@@ -69,7 +67,7 @@ public struct WorkspaceIndexing {
         
         // Alternative: If file metadata uses different field names
         do {
-            try collection.createIndex(on: ["kind", "workspaceId", "path"])
+            try client.createIndex(on: ["kind", "workspaceId", "path"])
             BlazeLogger.info("✅ Created index: kind+workspaceId+path (for file metadata)")
         } catch {
             BlazeLogger.debug("ℹ️ Skipped kind+workspaceId+path index (may not be needed)")
@@ -78,7 +76,7 @@ public struct WorkspaceIndexing {
         // 4. Index for workspace summary lookups
         // Enables fast workspace summary queries
         do {
-            try collection.createIndex(on: ["type", "workspaceId"])
+            try client.createIndex(on: ["type", "workspaceId"])
             BlazeLogger.info("✅ Created index: type+workspaceId (for workspace summaries)")
         } catch {
             BlazeLogger.warn("⚠️ Failed to create workspace summary index: \(error)")
@@ -109,22 +107,20 @@ public struct WorkspaceIndexing {
     ) throws {
         BlazeLogger.info("🔧 Creating workspace indexes with custom field names...")
         
-        let collection = client.collection
-        
         // Workspace by projectRoot
-        try collection.createIndex(on: [workspaceTypeField, projectRootField])
+        try client.createIndex(on: [workspaceTypeField, projectRootField])
         BlazeLogger.info("✅ Created index: \(workspaceTypeField)+\(projectRootField)")
         
         // Run history by workspace
-        try collection.createIndex(on: [workspaceTypeField, workspaceIdField, timestampField])
+        try client.createIndex(on: [workspaceTypeField, workspaceIdField, timestampField])
         BlazeLogger.info("✅ Created index: \(workspaceTypeField)+\(workspaceIdField)+\(timestampField)")
         
         // File metadata by workspace
-        try collection.createIndex(on: [workspaceTypeField, workspaceIdField, filePathField])
+        try client.createIndex(on: [workspaceTypeField, workspaceIdField, filePathField])
         BlazeLogger.info("✅ Created index: \(workspaceTypeField)+\(workspaceIdField)+\(filePathField)")
         
         // Workspace summary
-        try collection.createIndex(on: [workspaceTypeField, workspaceIdField])
+        try client.createIndex(on: [workspaceTypeField, workspaceIdField])
         BlazeLogger.info("✅ Created index: \(workspaceTypeField)+\(workspaceIdField)")
         
         BlazeLogger.info("✅ Custom workspace indexing setup complete")

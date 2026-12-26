@@ -23,6 +23,9 @@ extension BlazeDBClient {
     
     /// Persist trigger definition to StorageLayout metaData
     internal func persistTriggerDefinition(_ definition: TriggerDefinition) throws {
+        // Not while a rollback to a savepoint replaces the files, and not next to another trigger that is added.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         var meta = try collection.fetchMeta()
         
         // Load existing trigger definitions from metaData
