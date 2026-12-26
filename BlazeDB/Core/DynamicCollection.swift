@@ -234,11 +234,25 @@ public final class DynamicCollection {
         drainCachedDeletedPagesIntoMVCC()
     }
 
+    /// A catalog of 2.8.2 can list pages of records as free after a rollback, and with MVCC name a next page that is
+    /// in use. An insert would be given such a page, and refused.
+    private func keepRecordPagesOutOfReuse() {
+        var used = Set<Int>()
+        for pages in indexMap.values { used.formUnion(pages) }
+        let free = cachedDeletedPages.filter { !used.contains($0) }
+        let next = max(nextPageIndex, (used.max() ?? -1) + 1)
+        guard free.count != cachedDeletedPages.count || next != nextPageIndex else { return }
+        BlazeLogger.warn("The catalog offered pages of stored records for new ones: \(cachedDeletedPages.count - free.count) free pages, next page \(nextPageIndex) instead of \(next). Corrected.")
+        cachedDeletedPages = free
+        nextPageIndex = next
+    }
+
     internal func applyLayoutFromStorage(_ layout: StorageLayout) {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap
         self.nextPageIndex = layout.nextPageIndex
         self.cachedDeletedPages = layout.deletedPages
+        keepRecordPagesOutOfReuse()
         self.secondaryIndexes = layout.toRuntimeIndexes()
         self.cachedSearchIndex = layout.searchIndex
         self.cachedSearchIndexedFields = layout.searchIndexedFields
@@ -2058,7 +2072,7 @@ public final class DynamicCollection {
         
         /// Soft-deletes a record by marking it as deleted.
         public func softDelete(id: UUID) throws {
-            try queue.sync(flags: .barrier) {
+            try write {
                 guard let record = try _fetchNoSync(id: id) else { return }
                 var storage = record.storage
                 storage["isDeleted"] = .bool(true)

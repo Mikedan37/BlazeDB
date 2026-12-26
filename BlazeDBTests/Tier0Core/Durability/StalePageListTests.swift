@@ -1,0 +1,112 @@
+import Foundation
+import XCTest
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Android)
+import Android
+#endif
+@testable import BlazeDBCore
+
+/// Pages of stored records must not be offered to new ones, whatever the catalog of an older version says.
+final class StalePageListTests: XCTestCase {
+    private var dir: URL!
+    private var file: URL { dir.appendingPathComponent("app.blazedb") }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("stale-pages-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        KeyManager.setTestPBKDF2IterationsOverride(nil)
+        BlazeDBClient.clearCachedKey()
+        try? FileManager.default.removeItem(at: dir)
+        super.tearDown()
+    }
+
+    private func open() throws -> BlazeDBClient { try BlazeDBClient(name: "app", fileURL: file, password: "Stale-Page-List-2026!") }
+    private func values(_ db: BlazeDBClient) throws -> [Int] { try db.fetchAll().compactMap { $0.storage["v"]?.intValue }.sorted() }
+
+    /// 2.8.2 left these after a rollback of deletes, and with MVCC on. Every insert has to work, and lose nothing.
+    func testInsertsWorkWhenTheCatalogOffersPagesOfRecords() throws {
+        for (name, staleFree, staleNext) in [("free pages", true, false), ("next page", false, true), ("both", true, true)] {
+            let db = try open()
+            for i in 0..<6 {
+                _ = try db.insert(BlazeDataRecord(["v": .int(i), "s": .string(String(repeating: "x", count: i % 3 == 0 ? 9_000 : 10))]))
+            }
+            try db.persist()
+            let used = Set(db.collection.indexMap.values.joined()).sorted()
+            XCTAssertGreaterThan(used.count, 6)
+            var layout = db.collection.mutationLayoutFromMemory()
+            if staleFree { layout.deletedPages += [used[0], used[3], used[used.count - 1]] }
+            if staleNext { layout.nextPageIndex = 2 }
+            try db.close()
+            try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
+
+            let reopened = try open()
+            for i in 100..<120 { XCTAssertNoThrow(try reopened.insert(BlazeDataRecord(["v": .int(i)])), "\(name): insert \(i)") }
+            let expected = Array(0..<6) + Array(100..<120)
+            XCTAssertEqual(try values(reopened), expected, name)
+            try reopened.close()
+            let again = try open()
+            XCTAssertEqual(try values(again), expected, name)
+            _ = try again.deleteMany(where: { _ in true })
+            try again.close()
+        }
+    }
+
+    /// The disk has no room for the record with its mark. That write threw, so the next one must not save parts of it.
+    func testASoftDeleteThatThrewLeavesTheRecordAsItWas() throws {
+        let db = try open()
+        let id = UUID()
+        // Grow the record until the mark would make it need a second page.
+        var size = 3_900
+        func record(_ size: Int) -> BlazeDataRecord { BlazeDataRecord(["v": .int(1), "s": .string(String(repeating: "x", count: size))]) }
+        try db.insert(record(size), id: id)
+        while db.collection.indexMap[id]?.count == 1 { size += 5; try db.update(id: id, with: record(size)) }
+        try db.update(id: id, with: record(size - 5))
+        try db.persist()
+        XCTAssertEqual(db.collection.indexMap[id]?.count, 1)
+        // The limit below is meant for the log, so that has to be longer than the data file.
+        for _ in 0..<12 { try db.update(id: id, with: record(size - 5)) }
+
+        let log = try Data(contentsOf: file.deletingPathExtension().appendingPathExtension("wal")).count
+        // Both pages fit into the log, their commit record does not.
+        try withFileSizeLimit(log + 2 * 4_112 + 10) {
+            XCTAssertThrowsError(try db.collection.softDelete(id: id)) { XCTAssertTrue("\($0)".contains("short write: 10/20"), "\($0)") }
+        }
+        let other = try db.insert(BlazeDataRecord(["v": .int(2)]))
+        db.collection.recordCache.clear()
+        XCTAssertEqual(try db.fetch(id: id)?.storage["v"]?.intValue, 1)
+        XCTAssertNil(try db.fetch(id: id)?.storage["isDeleted"])
+        XCTAssertEqual(try db.fetch(id: other)?.storage["v"]?.intValue, 2)
+        try db.close()
+        let reopened = try open()
+        defer { try? reopened.close() }
+        XCTAssertEqual(try values(reopened), [1, 2])
+    }
+
+    /// Files of this process cannot grow past `bytes` while `body` runs, so the system really stops the write.
+    private func withFileSizeLimit(_ bytes: Int, _ body: () throws -> Void) throws {
+        #if canImport(Glibc)
+        let resource = __rlimit_resource_t(RLIMIT_FSIZE.rawValue)
+        #else
+        let resource = RLIMIT_FSIZE
+        #endif
+        var original = rlimit()
+        guard getrlimit(resource, &original) == 0 else { throw POSIXError(.EINVAL) }
+        var lowered = rlimit(rlim_cur: rlim_t(bytes), rlim_max: original.rlim_max)
+        // The default action of SIGXFSZ ends the process.
+        let handler = signal(SIGXFSZ, SIG_IGN)
+        defer {
+            _ = setrlimit(resource, &original)
+            _ = signal(SIGXFSZ, handler)
+        }
+        guard setrlimit(resource, &lowered) == 0 else { throw POSIXError(.EINVAL) }
+        try body()
+    }
+}
