@@ -238,22 +238,34 @@ extension PageStore {
     // MARK: - Write with Overflow Support
     
     /// Internal version that doesn't sync (caller must already hold barrier lock)
-    /// - Parameter skipSync: If true, skip the final fsync (for batch operations)
+    /// - Parameters:
+    ///   - skipSync: If true, skip the final fsync (for batch operations)
+    ///   - collect: Gets every finished page instead of the store, which then neither writes nor remembers any
     internal func _writePageWithOverflowLocked(
         index: Int,
         plaintext: Data,
         allocatePage: () throws -> Int,
-        skipSync: Bool = false
+        skipSync: Bool = false,
+        collect: ((TransactionPage) -> Void)? = nil
     ) throws -> [Int] {
         var pageIndices = [index]
-        
-        // Single-page payload: no overflow trailer needed.
-        if plaintext.count <= maxDataPerPage {
-            if skipSync {
+
+        func writeMainPage(_ plaintext: Data) throws {
+            if let collect {
+                let buffer = try WriteProfileCollector.measure("encrypt") {
+                    try _encryptPageBuffer(plaintext: plaintext)
+                }
+                collect(TransactionPage(index: index, buffer: buffer, plaintext: plaintext))
+            } else if skipSync {
                 try _writePageLockedUnsynchronized(index: index, plaintext: plaintext)
             } else {
                 try _writePageLocked(index: index, plaintext: plaintext)
             }
+        }
+
+        // Single-page payload: no overflow trailer needed.
+        if plaintext.count <= maxDataPerPage {
+            try writeMainPage(plaintext)
             return pageIndices
         }
         
@@ -337,7 +349,8 @@ extension PageStore {
             try _writeOverflowPage(
                 index: overflowPages[i].index,
                 data: overflowPages[i].data,
-                nextPageIndex: nextIndex
+                nextPageIndex: nextIndex,
+                collect: collect
             )
             if i == 0 {
                 Self.triggerOverflowCrashIfNeeded(.afterFirstOverflowPageWrite)
@@ -374,15 +387,11 @@ extension PageStore {
         Self.triggerOverflowCrashIfNeeded(.afterOverflowMetadataUpdate)
         
         // Write main page with overflow pointer embedded
-        if skipSync {
-            try _writePageLockedUnsynchronized(index: index, plaintext: mainPageDataWithPointer)
-        } else {
-            try _writePageLocked(index: index, plaintext: mainPageDataWithPointer)
-        }
+        try writeMainPage(mainPageDataWithPointer)
         Self.triggerOverflowCrashIfNeeded(.afterBasePageWrite)
         
         // Final fsync (skip for batch/deferred operations — caller calls synchronize())
-        if !skipSync {
+        if !skipSync, collect == nil {
             try _syncMainFileAfterCommitLocked()
         }
 
@@ -412,6 +421,27 @@ extension PageStore {
         allocatePage: () throws -> Int
     ) throws -> [Int] {
         try writePageWithOverflow(index: index, plaintext: plaintext, allocatePage: allocatePage, skipSync: true)
+    }
+
+    /// The encrypted pages of a record, for a transaction that keeps them until its commit. The store does not learn
+    /// of them here, apart from the indexes that `allocatePage` takes.
+    /// - Returns: Every page index the record occupies, main page first, and the pages in the order to write them
+    internal func transactionPages(
+        index: Int,
+        plaintext: Data,
+        allocatePage: () throws -> Int
+    ) throws -> (indices: [Int], pages: [TransactionPage]) {
+        try queue.sync(flags: .barrier) {
+            try ensureOpenLocked()
+            var pages: [TransactionPage] = []
+            let indices = try _writePageWithOverflowLocked(
+                index: index,
+                plaintext: plaintext,
+                allocatePage: allocatePage,
+                collect: { pages.append($0) }
+            )
+            return (indices, pages)
+        }
     }
 
     private func writePageWithOverflow(
@@ -929,15 +959,13 @@ extension PageStore {
         try _writePageLocked(index: index, plaintext: plaintext)
     }
     
-    /// Write an overflow page
+    /// Write an overflow page, or hand it to `collect`
     private func _writeOverflowPage(
         index: Int,
         data: Data,
-        nextPageIndex: UInt32
+        nextPageIndex: UInt32,
+        collect: ((TransactionPage) -> Void)?
     ) throws {
-        // Invalidate cache
-        pageCache.remove(index)
-        
         // Create overflow header
         let header = OverflowPageHeader(
             nextPageIndex: nextPageIndex,
@@ -967,6 +995,11 @@ extension PageStore {
             ])
         }
         
+        if let collect {
+            collect(TransactionPage(index: index, buffer: buffer, plaintext: nil))
+            return
+        }
+
         // Record the image before the main-file write. Checkpoint replays older WAL
         // images for this page index and would otherwise erase the overflow page.
         try _noteMainFilePageImageLocked(index: index, buffer: buffer)

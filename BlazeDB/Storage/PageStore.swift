@@ -147,6 +147,14 @@ public final class PageStore: @unchecked Sendable {
     nonisolated(unsafe) internal static var maxWALSizeAfterFailedCheckpoint = 64 * 1024 * 1024
     /// A failed sync of the legacy WAL cut the staged pages off it, so the next commit has to append them again.
     private var stagedPagesLeftWAL = false
+
+    /// An encrypted page that a transaction keeps to itself until it commits, see `synchronize(committing:)`.
+    internal struct TransactionPage {
+        let index: Int
+        let buffer: Data
+        /// Nil for an overflow page. Only main pages are cached as plaintext.
+        let plaintext: Data?
+    }
     
     // MARK: - Concurrency Invariants
     // Process ownership (cross-process): exclusive flock on the main DB file descriptor.
@@ -440,7 +448,22 @@ public final class PageStore: @unchecked Sendable {
         stagedPlaintext.removeAll()
     }
 
-    /// Forget page records that were appended but not committed.
+    /// The same for the pages of a transaction, which were never staged. Legacy WAL only.
+    private func publishTransactionPagesLocked(_ pages: [TransactionPage]) {
+        for page in pages {
+            uncheckpointedPageImages[page.index] = page.buffer
+            uncheckpointedPlaintext[page.index] = page.plaintext
+            pagesEmptiedInWALOnly.remove(page.index)
+            logicalPageCount = max(logicalPageCount, page.index + 1)
+            if let plaintext = page.plaintext {
+                pageCache.set(page.index, data: plaintext)
+            } else {
+                pageCache.remove(page.index)
+            }
+        }
+    }
+
+    /// Forget page records that were appended but not committed. The pages of an open `MVCCTransaction` are not among them.
     func abortUncommittedWALGroup() {
         queue.sync(flags: .barrier) {
             wal?.abortPendingGroup()
@@ -516,12 +539,13 @@ public final class PageStore: @unchecked Sendable {
         try _reappendStagedWALPagesLocked()
     }
 
-    /// Commits what was appended to the legacy WAL, with one sync.
+    /// Commits what was appended to the legacy WAL, and the pages of a transaction, with one sync.
     ///
     /// When that fails, the records are cut off the WAL again. The system may have dropped them, and a second
     /// sync would report success without them. A crash would then lose them and every commit after them.
-    private func _commitWALGroupLocked(_ wal: WriteAheadLog) throws {
+    private func _commitWALGroupLocked(_ wal: WriteAheadLog, adding pages: [TransactionPage] = []) throws {
         do {
+            for page in pages { try wal.appendDeferred(pageIndex: page.index, data: page.buffer) }
             // Without the pages of this commit, or a large batch would be refused for its own size.
             if checkpointFailed, wal.hasPendingGroup,
                Int(wal.getStats().logFileSize) - wal.pendingGroupSize > Self.maxWALSizeAfterFailedCheckpoint {
@@ -539,6 +563,7 @@ public final class PageStore: @unchecked Sendable {
         }
         // The commit covers every page that was appended before it.
         publishStagedWALPagesLocked()
+        publishTransactionPagesLocked(pages)
     }
 
     /// Brings pages into the main file whose commit is in the legacy WAL.
@@ -1234,6 +1259,14 @@ public final class PageStore: @unchecked Sendable {
     /// Commits the pages to the unified WAL as one transaction, then writes them to the main file.
     /// Must be called under barrier on `queue`.
     private func _writeUnifiedPagesDurablyLocked(_ pages: [(index: Int, buffer: Data)], dm: DurabilityManager) throws {
+        try _logUnifiedPagesLocked(pages, dm: dm)
+        try _writeCommittedUnifiedPagesLocked(adding: pages)
+        try _syncMainFileAfterCommitLocked()
+    }
+
+    /// Commits the pages to the unified WAL as one transaction. The caller writes them to the main file.
+    /// Must be called under barrier on `queue`.
+    private func _logUnifiedPagesLocked(_ pages: [(index: Int, buffer: Data)], dm: DurabilityManager) throws {
         // Flush any staged unified batch before an immediate synchronized write so
         // commit ordering stays one writer timeline.
         try _commitPendingUnifiedAutoTransactionIfNeededLocked()
@@ -1250,9 +1283,6 @@ public final class PageStore: @unchecked Sendable {
             try dm.appendWrite(transactionID: txID, pageIndex: UInt32(page.index), data: page.buffer)
         }
         try dm.appendCommit(transactionID: txID)
-
-        try _writeCommittedUnifiedPagesLocked(adding: pages)
-        try _syncMainFileAfterCommitLocked()
     }
 
     /// Must be called under barrier on `queue`.
@@ -1420,6 +1450,14 @@ public final class PageStore: @unchecked Sendable {
     
     /// Flush all pending writes to disk
     public func synchronize() throws {
+        try synchronize(committing: [])
+    }
+
+    /// Flushes all pending writes, and commits the pages of a transaction.
+    ///
+    /// If this throws, neither the log nor the store has kept the pages. The transaction can try again or drop them.
+    /// Without a log there is no way back: some may be in the main file already.
+    internal func synchronize(committing pages: [TransactionPage]) throws {
         #if DEBUG
         dispatchPrecondition(condition: .notOnQueue(queue))
         if Self.synchronizeFailureEnabledForTests() {
@@ -1432,12 +1470,30 @@ public final class PageStore: @unchecked Sendable {
         #endif
         try queue.sync(flags: .barrier) {
             try ensureOpenLocked()
-            try _commitPendingUnifiedAutoTransactionIfNeededLocked()
-            try _writeCommittedUnifiedPagesLocked()
+            if let dm = durabilityManager, !pages.isEmpty {
+                let images = pages.map { (index: $0.index, buffer: $0.buffer) }
+                try _logUnifiedPagesLocked(images, dm: dm)
+                // The log has them now, so nothing that fails from here on makes the commit fail. Reads find the images.
+                for page in images { uncheckpointedPageImages[page.index] = page.buffer }
+                do {
+                    try _writeCommittedUnifiedPagesLocked(adding: images)
+                } catch {
+                    BlazeLogger.warn("📜 The main file could not be written. The WAL holds what was committed: \(error.localizedDescription)")
+                    return
+                }
+            } else {
+                try _commitPendingUnifiedAutoTransactionIfNeededLocked()
+                try _writeCommittedUnifiedPagesLocked()
+            }
             // One flush covers the page records and the commit record.
             if let wal {
                 try _restoreStagedWALPagesLocked()
-                try _commitWALGroupLocked(wal)
+                try _commitWALGroupLocked(wal, adding: pages)
+            } else if durabilityManager == nil {
+                for page in pages {
+                    mainFileNeedsSync = true
+                    try _writeEncryptedBuffer(index: page.index, buffer: page.buffer)
+                }
             }
             if mainFileNeedsSync {
                 try WriteProfileCollector.measure("page.fsync") {
@@ -1630,6 +1686,17 @@ public final class PageStore: @unchecked Sendable {
             let filePages = max(0, (try self.fileSize()) / pageSize)
             return max(filePages, logicalPageCount)
         }
+    }
+
+    /// Takes the next page index, so that nobody else gets it. It stays taken when the page is never written.
+    internal func reservePageIndex() throws -> Int {
+        func take() throws -> Int {
+            let index = max(try fileSize() / pageSize, logicalPageCount)
+            logicalPageCount = index + 1
+            return index
+        }
+        // While a large record is split, its overflow pages are taken on this queue, under the barrier.
+        return try DispatchQueue.getSpecific(key: queueKey) != nil ? take() : queue.sync(flags: .barrier, execute: take)
     }
     
     // MARK: - WAL Checkpoint
