@@ -24,6 +24,7 @@ public struct RecoveryResult: Sendable {
 ///
 /// Torn-write handling is delegated to DurabilityManager.scanEntries:
 /// - Invalid entry with no intact entry behind it → ignored, with everything after it (unfinished write)
+/// - The same, but longer than one unfinished write can be → hard failure
 /// - Invalid entry with an intact entry behind it → hard failure
 public enum RecoveryManager {
 
