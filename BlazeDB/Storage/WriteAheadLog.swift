@@ -492,7 +492,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
     ///
     /// Confirmed writes that the disk loses again look the same if they fit this shape. That is always so for the
     /// last one. Several have a commit record each, which gives the file a length that one write cannot have. Two
-    /// exceptions: the file ends where a block ends, or their commit records are as long as whole page records (1028).
+    /// exceptions: the file ends where a block ends, or their commit records are as long as whole page records (1028 of them, or a multiple).
     private func isUnfinishedWrite(fileSize: Int) throws -> Bool {
         let start = Int(committedEnd)
         let tail = try readExact(count: fileSize - start, at: committedEnd, operation: "wal_pread_magic")
