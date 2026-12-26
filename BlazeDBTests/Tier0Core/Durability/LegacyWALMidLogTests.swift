@@ -259,9 +259,9 @@ final class LegacyWALMidLogTests: XCTestCase {
 
         try withExtendedLifetime(db) {
             // The length of the first page record: byte 10 makes it reach past the end, byte 8 makes it a little shorter.
-            for offset in [10, 8] {
+            for offset in [10, 8].map({ WriteAheadLog.startSize + $0 }) {
                 let log = try Data(contentsOf: walURL)
-                XCTAssertGreaterThan(log.count, 4096, "the test needs a log to replay")
+                XCTAssertGreaterThan(log.count, WriteAheadLog.startSize + 4096, "the test needs a log to replay")
                 try flipByte(at: offset, in: walURL)
                 let damaged = try Data(contentsOf: walURL)
                 XCTAssertThrowsError(try BlazeDBClient.open(at: url, password: password).close(), "byte \(offset)") { error in

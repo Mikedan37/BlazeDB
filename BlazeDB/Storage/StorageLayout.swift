@@ -146,6 +146,9 @@ struct StorageLayout: Codable {
     // NEW: Page reuse for garbage collection (v3.0)
     var deletedPages: [Int] = []  // Array for ordered reuse (FIFO)
 
+    /// Only in the signed payload, so it is not one of the keys below.
+    var log: CatalogLog?
+
     enum CodingKeys: String, CodingKey {
         case indexMap
         case nextPageIndex

@@ -101,7 +101,7 @@ public final class PageStore: @unchecked Sendable {
     internal let pageSize = 4096  // Made internal for DynamicCollection access
 
     // MARK: - Write-Ahead Log for crash safety
-    internal let wal: WriteAheadLog?
+    internal private(set) var wal: WriteAheadLog?
     private let walEnabled: Bool
     public let walMode: WALMode
 
@@ -132,6 +132,8 @@ public final class PageStore: @unchecked Sendable {
     /// Commits replayed on open that the catalog may not list yet. Their WAL is still in place.
     /// The owner brings the catalog up to date, saves it, and calls `checkpoint()`.
     internal private(set) var recoveredCommits: [[(pageIndex: Int, data: Data)]] = []
+    /// Confirmed writes were missing from the WAL when this store opened it.
+    internal private(set) var walWasIncomplete = false
     internal var stagedPlaintext: [Int: Data] = [:]
     /// Next page index, including pages that exist only in the WAL.
     private var logicalPageCount: Int = 0
@@ -339,7 +341,8 @@ public final class PageStore: @unchecked Sendable {
         enableWAL: Bool = true,
         walMode: WALMode = .legacy,
         enableLegacyOverflowPointerHeuristicCompatibilityMode: Bool = false,
-        catalogOwnsWAL: Bool
+        catalogOwnsWAL: Bool,
+        catalogLog: () throws -> CatalogLog? = { nil }
     ) throws {
         self.catalogOwnsWAL = catalogOwnsWAL
         self.fileURL = fileURL
@@ -370,37 +373,27 @@ public final class PageStore: @unchecked Sendable {
         self.fd = fileHandle.fileDescriptor
         IOTraceSink.record(operation: "open_handle", path: fileURL.path, fd: self.fd, resultCode: 0)
 
-        // WAL sidecars may be opened here, but exclusive ownership of the main DB file
-        // is acquired below before any recovery that mutates main-file pages.
         let walURL = fileURL.deletingPathExtension().appendingPathExtension("wal")
-
-        switch walMode {
-        case .legacy:
-            if enableWAL {
-                self.wal = try WriteAheadLog(logURL: walURL)
-                BlazeLogger.debug("📜 WAL enabled (legacy) at \(walURL.lastPathComponent)")
-            } else {
-                self.wal = nil
-                BlazeLogger.debug("📜 WAL disabled")
-            }
-            self.durabilityManager = nil
-
-        case .unified:
-            self.wal = nil
-            if enableWAL {
-                self.durabilityManager = try DurabilityManager(walURL: walURL)
-                BlazeLogger.debug("📜 WAL enabled (unified) at \(walURL.lastPathComponent)")
-            } else {
-                self.durabilityManager = nil
-                BlazeLogger.debug("📜 WAL disabled")
-            }
-        }
+        self.wal = nil
+        self.durabilityManager = nil
 
         // Single-owner process model: take exclusive ownership before WAL replay
         // writes into the main file. A second writer must fail rather than continue
         // with independent caches or a second recovery path.
         do {
             try acquireExclusiveLock()
+            switch walMode {
+            case _ where !enableWAL:
+                BlazeLogger.debug("📜 WAL disabled")
+            case .legacy:
+                // Before the log is opened, which creates a missing one.
+                if let log = try catalogLog() { try WriteAheadLog.requireFile(at: walURL, for: log) }
+                self.wal = try WriteAheadLog(logURL: walURL)
+                BlazeLogger.debug("📜 WAL enabled (legacy) at \(walURL.lastPathComponent)")
+            case .unified:
+                self.durabilityManager = try DurabilityManager(walURL: walURL)
+                BlazeLogger.debug("📜 WAL enabled (unified) at \(walURL.lastPathComponent)")
+            }
         } catch {
             closeHandlesLocked()
             throw error
@@ -653,6 +646,11 @@ public final class PageStore: @unchecked Sendable {
     private func _replayLegacyWAL() throws {
         guard let wal = self.wal else { return }
         let commits = try wal.replayCommits()
+        // Before anything is changed. Without a catalog, for example in a recovery, what is left is used.
+        walWasIncomplete = wal.lostConfirmedWrites
+        if catalogOwnsWAL, walWasIncomplete {
+            throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is cut off or damaged before the end of what was confirmed")
+        }
         let entries = commits.flatMap(\.pages)
         guard !entries.isEmpty else {
             // Nothing was committed. Drop a torn tail, or the next commit lands behind it and
@@ -1632,6 +1630,38 @@ public final class PageStore: @unchecked Sendable {
         }
     }
     
+    // MARK: - The WAL in the catalog
+
+    /// Whether the WAL belongs to a catalog that says so on disk.
+    internal var logIsInCatalog: Bool { queue.sync { !closed && wal?.isInCatalog == true } }
+
+    /// What a catalog that is saved now has to say about the WAL. Nil when the WAL has no id.
+    internal var logForCatalog: CatalogLog? { queue.sync { wal?.id.map { CatalogLog(id: $0, isNeeded: true) } } }
+
+    /// Call it once the catalog was read, before anything is written.
+    /// - Parameter save: saves the catalog on disk again, with nothing changed but its `log`.
+    internal func attachCatalog(with log: CatalogLog?, save: @escaping (CatalogLog) throws -> Void) throws {
+        try queue.sync(flags: .barrier) {
+            guard let wal else { return }
+            // The opener checked this before the WAL was opened. Who creates a store and a collection on their own did not.
+            if let log, log.isNeeded, wal.id != log.id {
+                throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is not the one the catalog needs")
+            }
+            wal.isKnownToCatalog(log)
+            wal.saveInCatalog = { try save(CatalogLog(id: $0, isNeeded: true)) }
+        }
+    }
+
+    /// Writes everything committed to the main file, and syncs it. The WAL stays as it is.
+    internal func completeMainFile() throws {
+        try queue.sync(flags: .barrier) {
+            guard !closed else { throw BlazeDBError.transactionFailed("The database is closed") }
+            _ = try _applyCommittedLegacyWALLocked()
+            try _makeUncheckpointedPagesDurableLocked()
+            try _syncMainFileLocked()
+        }
+    }
+
     // MARK: - WAL Checkpoint
     
     /// Checkpoint the WAL - sync main file and clear WAL
@@ -1691,9 +1721,11 @@ public final class PageStore: @unchecked Sendable {
         close(keepingWAL: false)
     }
 
-    /// - Parameter keepingWAL: True when the catalog could not be saved. The WAL is then the only
-    ///   record of the latest changes, and the next open replays it.
-    internal func close(keepingWAL: Bool) {
+    /// - Parameters:
+    ///   - keepingWAL: True when the catalog could not be saved. The WAL is then the only
+    ///     record of the latest changes, and the next open replays it.
+    ///   - catalogNeedsNoLog: True when the catalog on disk says so.
+    internal func close(keepingWAL: Bool, catalogNeedsNoLog: Bool = false) {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
             // An open that failed before it saved the recovered catalog ends here too.
@@ -1720,7 +1752,7 @@ public final class PageStore: @unchecked Sendable {
                         BlazeLogger.warn("📜 WAL preserved because the catalog was not saved")
                     } else if mainSyncSucceeded {
                         do {
-                            try wal.clear()
+                            if catalogNeedsNoLog { try wal.clearCompletely() } else { try wal.clear() }
                         } catch {
                             BlazeLogger.error("📜 WAL clear failed during close: \(error.localizedDescription)")
                         }

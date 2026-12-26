@@ -54,6 +54,19 @@ extension StorageLayout {
     }
 }
 
+extension BlazeDBError {
+    /// Confirmed writes can be missing, and opening the database would hide that.
+    static func incompleteLog(at url: URL, _ found: String) -> BlazeDBError {
+        .corruptedData(
+            location: url.path,
+            reason: "\(found), so writes that were confirmed can be missing; no file was changed. This happens when the files "
+                + "are copied without \(url.lastPathComponent) while the database is open or was not closed, and after some power "
+                + "losses. Put the \(url.lastPathComponent) back that belongs to these files, use a backup, or copy what is left "
+                + "into a new database with BlazeDBClient.recoverDatabase(at:password:to:)"
+        )
+    }
+}
+
 extension StorageLayout {
     /// A catalog without a signature. 2.8.2 could leave one behind when killed soon after a restore or
     /// an async vacuum.
@@ -142,7 +155,8 @@ public struct DatabaseRecoveryReport: Sendable {
     public let recordsWithOlderVersions: [UUID]
     /// Index definitions carried over from the damaged catalog. Create any others again.
     public let restoredIndexes: [String]
-    /// True when the copied write-ahead log was damaged or could not be read, so writes that were only there are missing.
+    /// True when the write-ahead log was missing, cut off, damaged or could not be read, so writes that were only there
+    /// are missing.
     public let skippedWriteAheadLog: Bool
 }
 
@@ -196,7 +210,8 @@ extension BlazeDBClient {
                 metaURL: file(destination, "meta"),
                 password: password,
                 salt: (try? Data(contentsOf: file(destination, "salt"))) ?? KeyManager.legacyPasswordSalt,
-                damagedCatalog: decodeWithoutVerifying(file(source, "meta"))
+                damagedCatalog: decodeWithoutVerifying(file(source, "meta")),
+                logIsMissing: isLogMissing(file(source, "wal"), of: file(source, "meta"))
             )
         } catch {
             for url in created {
@@ -211,7 +226,8 @@ extension BlazeDBClient {
         metaURL: URL,
         password: String,
         salt: Data,
-        damagedCatalog: StorageLayout?
+        damagedCatalog: StorageLayout?,
+        logIsMissing: Bool
     ) throws -> DatabaseRecoveryReport {
         // The old catalog is not trusted for anything that decides which records exist.
         let indexDefinitions = damagedCatalog?.secondaryIndexDefinitions ?? [:]
@@ -266,7 +282,7 @@ extension BlazeDBClient {
                 unreadablePages: scan.unreadable,
                 recordsWithOlderVersions: scan.duplicated.sorted { $0.uuidString < $1.uuidString },
                 restoredIndexes: indexDefinitions.keys.sorted(),
-                skippedWriteAheadLog: skippedWAL
+                skippedWriteAheadLog: skippedWAL || store.walWasIncomplete || logIsMissing
             )
         }
         throw BlazeDBError.corruptedData(
@@ -320,6 +336,16 @@ extension BlazeDBClient {
             // Overflow pages no readable record uses belong to a damaged one.
             unreadable = (unreadable + overflow.subtracting(claimed)).sorted()
         }
+    }
+
+    /// Whether the catalog needs a log that is not there. Only for the report, so its signature is not checked.
+    private static func isLogMissing(_ walURL: URL, of metaURL: URL) -> Bool {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: metaURL),
+              let catalog = try? decoder.decode(StorageLayout.SecureLayout.self, from: data),
+              let log = (try? catalog.resolvedLayout(using: decoder))?.log else { return false }
+        return (try? WriteAheadLog.requireFile(at: walURL, for: log)) == nil
     }
 
     /// The damaged catalog, when it still decodes. Its signature is not checked.

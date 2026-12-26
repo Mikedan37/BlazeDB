@@ -273,14 +273,23 @@ public final class DynamicCollection {
     // Track whether layout signature verification succeeded (`internal` for init recovery helper in extension file)
     internal var layoutSignatureVerified: Bool = true
     private var closed: Bool = false
+    /// What the catalog said about the log when it was opened. Still right while the log has no id.
+    private var savedLog: CatalogLog?
     /// The next open can put the backup of a transaction back, so nothing may be read as current or saved any more.
     private var needsReopen = false
+
+    /// The catalog on disk is about to be another one, or is not to be trusted. `close()` must not save this one over it.
+    internal func leaveCatalogAlone() {
+        unsavedChanges = 0
+        savesOnClose = false
+    }
+    private var savesOnClose = true
 
     internal func requireReopen() {
         exclusively {
             needsReopen = true
             // Nothing to save on close, and reads take the path that checks `needsReopen`.
-            unsavedChanges = 0
+            leaveCatalogAlone()
             mvccEnabled = false
             recordCache.clear()
         }
@@ -547,6 +556,7 @@ public final class DynamicCollection {
                     }
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
+                try attachToLog(layout.log)
                 layoutSignatureVerified = true
                 let recovered = !store.recoveredCommits.isEmpty
                 if recovered {
@@ -740,6 +750,7 @@ public final class DynamicCollection {
                 self.cachedSearchIndex = nil
                 self.cachedSearchIndexedFields = []
                 try saveLayout()
+                try attachToLog(nil)
             }
         }
         
@@ -752,7 +763,7 @@ public final class DynamicCollection {
             encryptionKey: SymmetricKey,
             password: String? = nil,
             kdfSalt: Data? = nil
-        ) {
+        ) throws {
             // Initialize all stored properties first
             self.store = store
             self.metaURL = metaURL
@@ -791,6 +802,7 @@ public final class DynamicCollection {
             // Cache search index (stored property)
             self.cachedSearchIndex = layout.searchIndex
             self.cachedSearchIndexedFields = layout.searchIndexedFields
+            do { try attachToLog(layout.log) } catch { layoutSignatureVerified = false; throw error }
             
             // Now we can access computed properties (spatial and vector indexes)
             // Cache spatial index (computed property via extension)
@@ -2047,15 +2059,23 @@ public final class DynamicCollection {
                 guard !closed else { return }
 
                 var flushError: Error?
-                if unsavedChanges > 0, layoutSignatureVerified {
+                var catalogNeedsNoLog = false
+                if unsavedChanges > 0 || (savesOnClose && store.logIsInCatalog), layoutSignatureVerified {
                     do {
                         try store.synchronize()
-                        try saveLayout()
+                        catalogNeedsNoLog = canDoWithoutLog()
+                        try saveLayout(needingLog: !catalogNeedsNoLog)
                         unsavedChanges = 0
-                    } catch { flushError = error }  // release first, surface after
+                        // The log may only go once the catalog that does not need it stays after a power loss too.
+                        if catalogNeedsNoLog { catalogNeedsNoLog = (try? BlazeAuthoritativeFileOps.syncFolder(of: metaURL)) != nil }
+                    } catch {
+                        catalogNeedsNoLog = false
+                        // Without unsaved changes the catalog on disk is right. The log stays, and the catalog still needs it.
+                        if unsavedChanges > 0 { flushError = error }  // release first, surface after
+                    }
                 }
 
-                store.close(keepingWAL: flushError != nil)
+                store.close(keepingWAL: flushError != nil, catalogNeedsNoLog: catalogNeedsNoLog)
                 releaseCaches()
                 password = nil
                 closed = true
@@ -2135,7 +2155,37 @@ public final class DynamicCollection {
             }
         }
 
-        internal func saveLayout() throws {
+        /// Whether the main file now has everything, so that the catalog can say it needs no log.
+        private func canDoWithoutLog() -> Bool {
+            guard store.logForCatalog != nil else { return false }
+            do {
+                try store.completeMainFile()
+                return true
+            } catch {
+                BlazeLogger.warn("The log is still needed: \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        /// Tells the log how to have itself saved in the catalog. That happens in the middle of a write, whose changes
+        /// are in memory and not confirmed yet, so it takes the catalog from the disk and changes nothing else in it.
+        private func attachToLog(_ log: CatalogLog?) throws {
+            savedLog = log
+            try store.attachCatalog(with: log) { [metaURL, encryptionKey, password, kdfSalt] log in
+                var layout = try StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt)
+                layout.log = log
+                try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
+                do {
+                    try BlazeAuthoritativeFileOps.syncFolder(of: metaURL)
+                } catch {
+                    // The catalog is in place. Only a power loss could bring the one before it back.
+                    BlazeLogger.warn("Could not sync the folder of the catalog: \(error)")
+                }
+            }
+        }
+
+        /// - Parameter needingLog: False only when everything in the log is in the main file and synced.
+        internal func saveLayout(needingLog: Bool = true) throws {
             try requireOpen()
             guard layoutSignatureVerified else {
                 let reason = "Cannot save layout because signature verification failed. Open database with correct password."
@@ -2143,6 +2193,7 @@ public final class DynamicCollection {
                 throw BlazeDBError.permissionDenied(operation: "saveLayout", path: nil)
             }
             var layout = mutationLayoutFromMemory()
+            layout.log = store.logForCatalog.map { CatalogLog(id: $0.id, isNeeded: needingLog) } ?? savedLog
             
             // CRITICAL: Ensure nextPageIndex is at least as large as the highest deleted page
             // This ensures nextPageIndex reflects the highest page ever allocated

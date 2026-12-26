@@ -192,7 +192,7 @@ extension BlazeDBClient {
         
         // Also save the meta file if it exists
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: savepointMetaURL)
+            try StorageLayout.copySecure(from: metaURL, to: savepointMetaURL, signingKey: encryptionKey)
         }
         
         // CRITICAL: Verify savepoint was created correctly by checking indexMap count
@@ -245,8 +245,8 @@ extension BlazeDBClient {
         #endif
         oldCollection.recordCache.clear()
         
-        // Reset unsavedChanges on old collection BEFORE restoring files to prevent it from saving on deinit
-        oldCollection.unsavedChanges = 0
+        // BEFORE restoring files, or the old collection would save its catalog over the restored one on deinit
+        oldCollection.leaveCatalogAlone()
         
         // Restore database state from savepoint
         // Note: We can't set collection to nil (it's non-optional), but reloadFromDisk() will replace it

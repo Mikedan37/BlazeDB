@@ -356,6 +356,8 @@ extension StorageLayout {
         let searchIndex: InvertedIndex?
         let searchIndexedFields: [String]
         let deletedPages: [Int]
+        /// Older versions ignore it, and leave it out when they save.
+        let log: CatalogLog?
     }
 
     private static func storageLayout(from canonical: CanonicalStorageLayout) -> StorageLayout {
@@ -394,6 +396,7 @@ extension StorageLayout {
             searchIndexedFields: canonical.searchIndexedFields
         )
         layout.deletedPages = canonical.deletedPages
+        layout.log = canonical.log
         return layout
     }
 
@@ -451,7 +454,8 @@ extension StorageLayout {
                 .sorted { $0.key < $1.key },
             searchIndex: layout.searchIndex,
             searchIndexedFields: layout.searchIndexedFields.sorted(),
-            deletedPages: layout.deletedPages.sorted()
+            deletedPages: layout.deletedPages.sorted(),
+            log: layout.log
         )
     }
 
@@ -665,6 +669,14 @@ extension StorageLayout {
             return try StorageLayout.canonicalSignaturePayload(for: layout)
         }
 
+        /// `layout` is the unsigned copy, which has no `log`. Verify the signature first.
+        var layoutWithSignedLog: StorageLayout {
+            struct Payload: Decodable { let log: CatalogLog? }
+            var result = layout
+            result.log = signedPayload.flatMap { try? JSONDecoder().decode(Payload.self, from: $0) }?.log
+            return result
+        }
+
         func resolvedLayout(using decoder: JSONDecoder) throws -> StorageLayout {
             if secureLayoutVersion >= 2 {
                 guard let payload = signedPayload else {
@@ -782,6 +794,17 @@ extension StorageLayout {
         }
     }
     
+    /// Copies a signed catalog, for a copy of the database that is complete without a log.
+    static func copySecure(from source: URL, to target: URL, signingKey: SymmetricKey) throws {
+        var layout = try loadSecure(from: source, signingKey: signingKey)
+        layout.log = .none()
+        try layout.saveSecure(to: target, signingKey: signingKey)
+        // `copyFile` keeps who may read it.
+        if let mode = try FileManager.default.attributesOfItem(atPath: source.resolvingSymlinksInPath().path)[.posixPermissions] {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: target.path)
+        }
+    }
+
     /// Load layout with signature verification
     /// If signature verification fails with the provided key, this will try alternative KDF methods
     /// to auto-detect which method was used (useful when cache is cleared)

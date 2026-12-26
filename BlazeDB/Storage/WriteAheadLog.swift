@@ -14,6 +14,14 @@
 //  recordCRC is the CRC32 of the first 16 bytes of the commit record.
 //  Recovery applies a group only when its commit record is complete and matches.
 //
+//  A log that belongs to a catalog begins with two blocks of 4096 bytes, and its records follow them:
+//    Block 0, written once: a page record that cannot be one (page 0xFFFFFFFF, 32 bytes of data):
+//      [log id 16B] [format version UInt32 LE] [zeros 12B]
+//    Block 1, written again after every synced commit:
+//      [magic 4B "WALM"] [log id 16B] [confirmed UInt64 LE] [crc32 of the 28 bytes before it, UInt32 LE]
+//  `confirmed` is the offset up to which every write was confirmed. See `CatalogLog` for what they are for.
+//  Versions 2.7.1 to 2.8.2 refuse such a log, because of the length of the record in block 0, and change nothing.
+//
 //  Created by Michael Danylchuk.
 //
 
@@ -37,10 +45,31 @@ import Android
 ///   [12..15] crc32      UInt32 little-endian (CRC of the *data* bytes only)
 private let walEntryMagic: UInt32 = 0x57414C45  // "WALE" in ASCII (big-endian reading)
 private let walCommitMagic: UInt32 = 0x57414C43  // "WALC" in ASCII (big-endian reading)
+private let walMarkMagic: UInt32 = 0x57414C4D  // "WALM" in ASCII (big-endian reading)
 private let walEntryHeaderSize = 16
 private let walCommitRecordSize = 20
 /// File systems write whole blocks. Larger ones are multiples of this. A page has the same size.
 private let walBlockSize = 4096
+
+// MARK: - CatalogLog
+
+/// What a catalog says about the log next to it.
+///
+/// Confirmed writes are in the log only, until a checkpoint. Without this, a log that is gone looks like one that was
+/// never needed: the database opens without its latest writes and says nothing.
+///
+/// `isNeeded` is saved before the first record of a session is written, and taken back by a clean close, which leaves
+/// everything in the other files. A copy that is complete without a log has it taken back too. Older versions ignore
+/// this field and drop it when they save the catalog.
+struct CatalogLog: Codable, Equatable, Sendable {
+    /// The id in block 0 of the log.
+    let id: UUID
+    let isNeeded: Bool
+
+    /// For a copy of the catalog that is complete without a log. No log has this id, so one that is lying around
+    /// where the copy is put is not replayed over it.
+    static func none() -> CatalogLog { CatalogLog(id: UUID(), isNeeded: false) }
+}
 
 // MARK: - WriteAheadLog
 
@@ -78,6 +107,26 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// Fixed size of a commit record. Tests use this to locate records.
     internal static let commitRecordSize = 20
 
+    /// Length of the two blocks in front of the records of a log that belongs to a catalog.
+    static let startSize = 2 * walBlockSize
+
+    /// Block 0 and 1, see the top of this file.
+    private struct Start {
+        let id: UUID
+        /// Nil when block 1 cannot be read. Writing it can be interrupted, and that must not cost the whole log.
+        var confirmed: off_t?
+    }
+    private var start: Start?
+    /// Where the first record is.
+    private var firstRecord: off_t { start == nil ? 0 : off_t(Self.startSize) }
+    /// The id of this log, when it belongs to a catalog.
+    var id: UUID? { start?.id }
+
+    /// Saves in the catalog that it needs the log with this id. Set by the owner of the catalog.
+    var saveInCatalog: ((UUID) throws -> Void)?
+    /// Whether the catalog on disk says that it needs this log.
+    private(set) var isInCatalog = false
+
     /// Open (or create) the WAL file.
     init(logURL: URL) throws {
         self.logURL = logURL
@@ -109,6 +158,163 @@ internal final class WriteAheadLog: @unchecked Sendable {
         // Seek to end so appends go to the right place
         self.currentOffset = lseek(fd, 0, SEEK_END)
         self.durableOffset = currentOffset
+        self.start = Self.readStart(fd, fileSize: currentOffset)
+    }
+
+    // MARK: - Start of a log that belongs to a catalog
+
+    /// Block 0 names the log. When it was damaged, the name in block 1 does as well.
+    private static func readStart(_ fd: Int32, fileSize: off_t) -> Start? {
+        guard fileSize >= off_t(startSize) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: startSize)
+        guard pread(fd, &bytes, startSize, 0) == startSize else { return nil }
+        let name = idInBlock0(bytes)
+        let mark = bytes[walBlockSize..<(walBlockSize + 32)]
+        var markID: UUID?, confirmed: off_t?
+        if word(bytes, walBlockSize) == walMarkMagic, checksum(mark.prefix(28)) == word(bytes, walBlockSize + 28) {
+            markID = uuid(bytes, walBlockSize + 4)
+            confirmed = off_t(word(bytes, walBlockSize + 20)) | off_t(word(bytes, walBlockSize + 24)) << 32
+        }
+        guard let id = name ?? markID else { return nil }
+        return Start(id: id, confirmed: markID == id ? confirmed : nil)
+    }
+
+    private static func idInBlock0(_ bytes: [UInt8]) -> UUID? {
+        guard bytes.count >= walEntryHeaderSize + 32, word(bytes, 0) == walEntryMagic, word(bytes, 4) == .max, word(bytes, 8) == 32,
+              checksum(bytes[walEntryHeaderSize..<(walEntryHeaderSize + 32)]) == word(bytes, 12) else { return nil }
+        return uuid(bytes, walEntryHeaderSize)
+    }
+
+    private static func word(_ bytes: [UInt8], _ position: Int) -> UInt32 {
+        bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: position, as: UInt32.self).littleEndian }
+    }
+
+    private static func uuid(_ bytes: [UInt8], _ position: Int) -> UUID {
+        bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: position, as: uuid_t.self)) }
+    }
+
+    private static func checksum(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+        BlazeBinaryEncoder.calculateCRC32(Data(bytes))
+    }
+
+    private static func bytes(of id: UUID) -> Data { withUnsafeBytes(of: id.uuid) { Data($0) } }
+    private static func bytes(of number: UInt32) -> Data { withUnsafeBytes(of: number.littleEndian) { Data($0) } }
+
+    private static func block0(id: UUID) -> Data {
+        let content = bytes(of: id) + bytes(of: 1) + Data(count: 12)
+        return bytes(of: walEntryMagic) + bytes(of: .max) + bytes(of: 32) + bytes(of: checksum(ArraySlice(content))) + content
+    }
+
+    private static func mark(id: UUID, confirmed: off_t) -> Data {
+        var mark = bytes(of: walMarkMagic) + bytes(of: id)
+        mark += bytes(of: UInt32(truncatingIfNeeded: confirmed)) + bytes(of: UInt32(truncatingIfNeeded: confirmed >> 32))
+        return mark + bytes(of: checksum(ArraySlice(mark)))
+    }
+
+    private func overwrite(_ data: Data, at offset: off_t) throws {
+        let written = data.withUnsafeBytes { pwrite(fd, $0.baseAddress, data.count, offset) }
+        guard written == data.count else { throw systemError("Could not write the start of the WAL", written < 0 ? errno : EIO) }
+    }
+
+    private func systemError(_ what: String, _ code: Int32) -> NSError {
+        NSError(domain: "WriteAheadLog", code: Int(code), userInfo: [
+            NSLocalizedDescriptionKey: "\(what): \(String(cString: strerror(code)))"
+        ])
+    }
+
+    /// Syncs, and has the drive keep the order: what is written after this must not get there before it.
+    private func syncInOrder() throws {
+        #if canImport(Darwin)
+        // `fsync` leaves the order to the drive here. Some file systems do not know the other call.
+        if fcntl(fd, F_BARRIERFSYNC) == 0 { return }
+        #endif
+        guard fsync(fd) == 0 else { throw systemError("WAL fsync failed", errno) }
+    }
+
+    /// Before the first record: gives the log its id, and has the catalog say that it needs the log.
+    ///
+    /// The id is on the disk first, so the catalog never needs a log that is not there. When the catalog cannot be
+    /// saved (a locked iPhone), the log goes on without an id, as in a database without a catalog.
+    private func enterInCatalog() throws {
+        guard let saveInCatalog, !isInCatalog, currentOffset == firstRecord else { return }
+        do {
+            let id: UUID
+            if let start {
+                id = start.id
+            } else {
+                id = UUID()
+                var blocks = Self.block0(id: id)
+                blocks += Data(count: walBlockSize - blocks.count) + Self.mark(id: id, confirmed: off_t(Self.startSize))
+                blocks += Data(count: Self.startSize - blocks.count)
+                try overwrite(blocks, at: 0)
+                try syncInOrder()
+                try? BlazeAuthoritativeFileOps.syncFolder(of: logURL)
+            }
+            try saveInCatalog(id)
+            start = start ?? Start(id: id, confirmed: off_t(Self.startSize))
+            isInCatalog = true
+        } catch {
+            BlazeLogger.warn("The catalog could not be told about the WAL, will retry when it is empty again: \(error)")
+            // The catalog on disk does not know this id. The records that follow would look like those of another database.
+            #if DEBUG
+            if Self.cutFailsForTests { throw systemError("Could not remove the start of the WAL", EIO) }
+            #endif
+            guard ftruncate(fd, 0) == 0, fsync(fd) == 0 else { throw systemError("Could not remove the start of the WAL", errno) }
+            start = nil
+        }
+        currentOffset = firstRecord
+        durableOffset = firstRecord
+    }
+
+    /// Call it when the catalog that was opened with this log needs it already.
+    func isKnownToCatalog(_ log: CatalogLog?) {
+        isInCatalog = log?.isNeeded == true && log?.id == id
+    }
+
+    /// Notes how far everything is confirmed. Not synced: the next commit does that, so after a power loss the note can
+    /// be old, but never ahead of the records. A process that is killed leaves it exact.
+    private func noteConfirmed() {
+        guard let start, start.confirmed != durableOffset else { return }
+        do {
+            try overwrite(Self.mark(id: start.id, confirmed: durableOffset), at: off_t(walBlockSize))
+            self.start?.confirmed = durableOffset
+        } catch {
+            BlazeLogger.warn("Could not note how far the WAL is confirmed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Whether the last replay did not find everything that this log noted as confirmed: its end was cut off or damaged.
+    var lostConfirmedWrites: Bool { start?.confirmed.map { committedEnd < $0 } ?? false }
+
+    /// How many bytes of records a log file has.
+    static func recordBytes(at url: URL) -> Int64 {
+        let handle = try? FileHandle(forReadingFrom: url)
+        defer { handle?.compatClose() }
+        guard let fd = handle?.fileDescriptor else {
+            return ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        let size = max(0, lseek(fd, 0, SEEK_END))
+        return Int64(size) - (readStart(fd, fileSize: size) == nil ? 0 : Int64(startSize))
+    }
+
+    /// Refuses a log that is not the one the catalog needs. Only reads. Call it with the lock on the database, before
+    /// anything opens the log, because that creates a missing one.
+    static func requireFile(at url: URL, for log: CatalogLog) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            if log.isNeeded { throw BlazeDBError.incompleteLog(at: url, "the write-ahead log is missing") }
+            return
+        }
+        // When it cannot be read, opening it reports why.
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { handle.compatClose() }
+        let size = lseek(handle.fileDescriptor, 0, SEEK_END)
+        guard let start = readStart(handle.fileDescriptor, fileSize: size) else {
+            guard log.isNeeded else { return }
+            throw BlazeDBError.incompleteLog(at: url, size == 0 ? "the write-ahead log is empty" : "the write-ahead log was cut off or damaged at its start")
+        }
+        if start.id != log.id, log.isNeeded || size > off_t(startSize) {
+            throw BlazeDBError.incompleteLog(at: url, "the write-ahead log belongs to other files")
+        }
     }
 
     // MARK: - Append
@@ -116,6 +322,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// Append a page write to the WAL without fsync. Call `sync()` before treating the write as durable.
     func appendDeferred(pageIndex: Int, data: Data) throws {
         try removeFailedTail()
+        try enterInCatalog()
         try WriteProfileCollector.measure("wal.append") {
             let raw = try appendEntry(pageIndex: pageIndex, data: data)
             openGroupRaw.append(raw)
@@ -212,7 +419,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 Self.syncsToFailForTests -= 1
                 throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
             }
-            if Self.emptiedLogSyncsToFail > 0, currentOffset == 0 {
+            if Self.emptiedLogSyncsToFail > 0, currentOffset <= firstRecord {
                 Self.emptiedLogSyncsToFail -= 1
                 throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
             }
@@ -227,7 +434,10 @@ internal final class WriteAheadLog: @unchecked Sendable {
             IOTraceSink.record(operation: "wal_fsync", path: logURL.path, fd: fd, resultCode: 0)
             WriteProfileCollector.addSyscall(kind: .fsync)
             needsFsync = false
-            if openGroupRaw.isEmpty { durableOffset = currentOffset }
+            if openGroupRaw.isEmpty {
+                durableOffset = currentOffset
+                noteConfirmed()
+            }
         }
     }
 
@@ -378,7 +588,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// The same records, one element per commit, in commit order.
     func replayCommits() throws -> [Commit] {
         try removeFailedTail()
-        committedEnd = 0
+        committedEnd = firstRecord
         guard fd >= 0 else { return [] }
 
         var st = stat()
@@ -386,7 +596,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
             throw PageStore.readFailure("wal_fstat", errno, path: logURL.path)
         }
         let fileSize = Int(st.st_size)
-        guard fileSize > 0 else { return [] }
+        guard fileSize > committedEnd else { return [] }
+        if start == nil, fileSize < Self.startSize {
+            // A power loss interrupted the writing of block 0 and 1. No record comes before they are synced.
+            let blocks = try readExact(count: min(fileSize, 48), at: 0, operation: "wal_pread_magic")
+            if Self.idInBlock0([UInt8](blocks)) != nil { return [] }
+        }
 
         struct PendingPage {
             let pageIndex: Int
@@ -396,7 +611,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
         var committed: [Commit] = []
         var pending: [PendingPage] = []
-        var offset = 0
+        var offset = Int(committedEnd)
 
         while offset + 4 <= fileSize {
             let magicBytes = try readExact(count: 4, at: off_t(offset), operation: "wal_pread_magic")
@@ -661,10 +876,30 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     // MARK: - Clear
 
-    /// Truncate the WAL to zero after a successful checkpoint.
+    /// Drop every record after a successful checkpoint. Only the blocks in front of them stay.
     func clear() throws {
         guard fd >= 0 else { return }
-        if ftruncate(fd, 0) != 0 {
+        let end = firstRecord
+        if let start, start.confirmed != end {
+            // First, and in this order: a log that is shorter than its mark looks cut off.
+            try overwrite(Self.mark(id: start.id, confirmed: end), at: off_t(walBlockSize))
+            self.start?.confirmed = end
+            try syncInOrder()
+        }
+        try cut(to: end)
+    }
+
+    /// Empties the file, also of its id. Call it when the catalog on disk does not need this log any more.
+    func clearCompletely() throws {
+        guard fd >= 0 else { return }
+        // Before the cut, whose sync would note again how far the log is confirmed.
+        start = nil
+        isInCatalog = false
+        try cut(to: 0)
+    }
+
+    private func cut(to length: off_t) throws {
+        if ftruncate(fd, length) != 0 {
             let err = errno
             IOTraceSink.record(operation: "wal_truncate", path: logURL.path, fd: fd, resultCode: -1, errnoValue: err)
             throw NSError(domain: "WriteAheadLog", code: Int(err), userInfo: [
@@ -672,9 +907,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
             ])
         }
         IOTraceSink.record(operation: "wal_truncate", path: logURL.path, fd: fd, resultCode: 0)
-        // The file is empty now, so the next record goes to its start, also when the sync fails.
-        currentOffset = 0
-        durableOffset = 0
+        // No record is left, so the next one goes to where the first belongs, also when the sync fails.
+        currentOffset = length
+        durableOffset = length
         hasFailedTail = false
         openGroupRaw.removeAll()
         needsFsync = true
@@ -701,7 +936,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return WALStats(
             pendingWrites: 0,  // No in-memory buffering — everything is fsynced
             lastCheckpoint: Date(),
-            logFileSize: size
+            logFileSize: max(0, size - Int64(firstRecord))
         )
     }
 
@@ -739,5 +974,6 @@ internal final class WriteAheadLog: @unchecked Sendable {
 public struct WALStats: Sendable, Codable {
     public let pendingWrites: Int
     public let lastCheckpoint: Date
+    /// Bytes of records. The start of the file, which is always there, does not count.
     public let logFileSize: Int64
 }
