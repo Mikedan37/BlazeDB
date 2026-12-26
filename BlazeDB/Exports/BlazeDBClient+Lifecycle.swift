@@ -103,7 +103,7 @@ extension BlazeDBClient {
     internal func ensureNotClosed() throws {
         guard !transactionRecoveryRequired else {
             throw BlazeDBError.transactionFailed(
-                "Transaction rollback failed; close and reopen the database to recover its durable backup before continuing"
+                "The last transaction could not be finished; close and reopen the database before continuing"
             )
         }
         guard !isClosed else {

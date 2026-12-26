@@ -133,7 +133,7 @@ extension BlazeDBError {
             if let underlying = underlying {
                 msg += "\n🔍 Underlying error: \(underlying.localizedDescription)"
             }
-            msg += "\n💡 Suggestion: All changes have been rolled back. Check the underlying error and retry."
+            msg += "\n💡 Suggestion: Check the underlying error and retry."
             return msg
             
         default:
