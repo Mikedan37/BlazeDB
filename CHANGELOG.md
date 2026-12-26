@@ -57,7 +57,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - Concurrent `updateFields` calls on the same record no longer lose each other's fields.
 - With MVCC on, acknowledged writes no longer disappear when the process dies before the next catalog save.
 - Inserting records no longer drops the schema version, triggers, ordering, index definitions and search settings from the catalog, and `vacuum()` keeps indexes and search.
-- Open no longer fills a compound index in the wrong order when its fields are not in alphabetical order, such as `["to", "from"]`. `fetch(byIndexedFields:values:)` missed records, or returned some with the two values swapped. In 2.8.2 this happened on Apple platforms when the app was killed after an `insertMany` that followed an async `vacuum()` or a restore. Run `vacuum()` once to repair an index that is already wrong ([#663](https://github.com/Mikedan37/BlazeDB/issues/663)).
+- Open no longer fills a compound index in the wrong order when its fields are not in alphabetical order, such as `["to", "from"]`. `fetch(byIndexedFields:values:)` missed records, or returned some with the two values swapped. In 2.8.2 this could happen when the app was killed after an async `vacuum()` or a restore, before it closed the database. Run `vacuum()` once to repair an index that is already wrong ([#663](https://github.com/Mikedan37/BlazeDB/issues/663)).
 - A write that threw, such as `insertMany` with an existing id, no longer takes effect after a crash.
 - `rollbackToSavepoint` no longer loses records that were deleted or updated after the savepoint.
 - Deleted pages, and changes from an interrupted transaction, no longer come back from the write-ahead log.
