@@ -102,8 +102,7 @@ final class LegacyLayoutPasswordReproTests: XCTestCase {
         try db.close()
 
         let meta = dbURL.deletingPathExtension().appendingPathExtension("meta")
-        var layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
-        layout.log = nil  // The versions that wrote v1 had no such field.
+        let layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
         let unsigned = StorageLayout.SecureLayout(
             secureLayoutVersion: 1, layout: layout, signedPayload: nil, signature: Data(), signedAt: Date()
         )

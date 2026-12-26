@@ -366,8 +366,8 @@ final class CrashRecoveryModelTests: XCTestCase {
         // Those versions also know nothing of the start of the WAL, and drop what the catalog says about it.
         func withoutLog(_ catalog: Data) throws -> Data {
             try catalog.write(to: file("copy"))
-            var layout = try StorageLayout.loadSecure(from: file("copy"), signingKey: run.db.encryptionKey)
-            layout.log = nil
+            let layout = try StorageLayout.loadSecure(from: file("copy"), signingKey: run.db.encryptionKey)
+            try FileManager.default.removeItem(at: file("copy"))
             try layout.saveSecure(to: file("copy"), signingKey: run.db.encryptionKey)
             return read("copy")
         }

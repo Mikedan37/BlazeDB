@@ -120,7 +120,7 @@ extension BlazeDBClient {
             if FileManager.default.fileExists(atPath: backupMetaURL.path) {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: backupMetaURL, context: "backup(stale meta)")
             }
-            try StorageLayout.copySecure(from: metaURL, to: backupMetaURL, signingKey: encryptionKey)
+            try CatalogLog.copyCatalog(at: metaURL, to: backupMetaURL)
         }
         
         // Copy indexes if they exist

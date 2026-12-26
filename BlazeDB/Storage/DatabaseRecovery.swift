@@ -211,7 +211,9 @@ extension BlazeDBClient {
                 password: password,
                 salt: (try? Data(contentsOf: file(destination, "salt"))) ?? KeyManager.legacyPasswordSalt,
                 damagedCatalog: decodeWithoutVerifying(file(source, "meta")),
-                logIsMissing: isLogMissing(file(source, "wal"), of: file(source, "meta"))
+                logIsMissing: CatalogLog.read(from: file(source, "meta")).map {
+                    (try? WriteAheadLog.requireFile(at: file(source, "wal"), for: $0)) == nil
+                } ?? false
             )
         } catch {
             for url in created {
@@ -336,16 +338,6 @@ extension BlazeDBClient {
             // Overflow pages no readable record uses belong to a damaged one.
             unreadable = (unreadable + overflow.subtracting(claimed)).sorted()
         }
-    }
-
-    /// Whether the catalog needs a log that is not there. Only for the report, so its signature is not checked.
-    private static func isLogMissing(_ walURL: URL, of metaURL: URL) -> Bool {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: metaURL),
-              let catalog = try? decoder.decode(StorageLayout.SecureLayout.self, from: data),
-              let log = (try? catalog.resolvedLayout(using: decoder))?.log else { return false }
-        return (try? WriteAheadLog.requireFile(at: walURL, for: log)) == nil
     }
 
     /// The damaged catalog, when it still decodes. Its signature is not checked.

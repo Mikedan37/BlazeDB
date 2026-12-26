@@ -244,8 +244,6 @@ public final class AutoMigration {
         
         // Update the encodingFormat field - always use BlazeBinary (default format)
         layout.encodingFormat = "blazeBinary"
-        // `load` does not read the signed part, where this is.
-        layout.log = (try? StorageLayout.loadSecure(from: metaURL, signingKey: signingKey))?.log
         
         // Save the updated layout
         try layout.saveSecure(to: metaURL, signingKey: signingKey)

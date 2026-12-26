@@ -110,8 +110,8 @@ public final class BlazeDBManager {
         let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
         defer { swapLock.release() }
         try BlazeDBClient.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
-        let catalogLog = try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
-        let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true, catalogLog: catalogLog)
+        try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
+        let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
         swapLock.release()
         try Self.rejectUnauthenticatedTransactionLogIfPresent(fileURL: fileURL)
         
@@ -227,8 +227,8 @@ public final class BlazeDBManager {
         let swapLock = try FileSwapLock(for: fileURL, operation: "open database")
         defer { swapLock.release() }
         try BlazeDBClient.recoverInterruptedOperations(fileURL: fileURL, metaURL: metaURL)
-        let catalogLog = try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
-        let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true, catalogLog: catalogLog)
+        try BlazeDBClient.requireReadableCatalog(fileURL: fileURL, metaURL: metaURL, key: key, password: password, kdfSalt: kdfSalt)
+        let store = try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
         swapLock.release()
         try Self.rejectUnauthenticatedTransactionLogIfPresent(fileURL: fileURL)
         

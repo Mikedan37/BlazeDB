@@ -341,8 +341,7 @@ public final class PageStore: @unchecked Sendable {
         enableWAL: Bool = true,
         walMode: WALMode = .legacy,
         enableLegacyOverflowPointerHeuristicCompatibilityMode: Bool = false,
-        catalogOwnsWAL: Bool,
-        catalogLog: () throws -> CatalogLog? = { nil }
+        catalogOwnsWAL: Bool
     ) throws {
         self.catalogOwnsWAL = catalogOwnsWAL
         self.fileURL = fileURL
@@ -386,8 +385,11 @@ public final class PageStore: @unchecked Sendable {
             case _ where !enableWAL:
                 BlazeLogger.debug("📜 WAL disabled")
             case .legacy:
-                // Before the log is opened, which creates a missing one.
-                if let log = try catalogLog() { try WriteAheadLog.requireFile(at: walURL, for: log) }
+                // With the lock, or another process can be closing the database. Before the log is opened, which
+                // creates a missing one.
+                if catalogOwnsWAL, let log = CatalogLog.read(from: fileURL.deletingPathExtension().appendingPathExtension("meta")) {
+                    try WriteAheadLog.requireFile(at: walURL, for: log)
+                }
                 self.wal = try WriteAheadLog(logURL: walURL)
                 BlazeLogger.debug("📜 WAL enabled (legacy) at \(walURL.lastPathComponent)")
             case .unified:
@@ -1632,33 +1634,37 @@ public final class PageStore: @unchecked Sendable {
     
     // MARK: - The WAL in the catalog
 
-    /// Whether the WAL belongs to a catalog that says so on disk.
-    internal var logIsInCatalog: Bool { queue.sync { !closed && wal?.isInCatalog == true } }
-
-    /// What a catalog that is saved now has to say about the WAL. Nil when the WAL has no id.
-    internal var logForCatalog: CatalogLog? { queue.sync { wal?.id.map { CatalogLog(id: $0, isNeeded: true) } } }
-
     /// Call it once the catalog was read, before anything is written.
-    /// - Parameter save: saves the catalog on disk again, with nothing changed but its `log`.
-    internal func attachCatalog(with log: CatalogLog?, save: @escaping (CatalogLog) throws -> Void) throws {
+    /// - Parameter makeRoom: saves the catalog on disk again, unchanged, see `CatalogLog`.
+    internal func attachCatalog(at url: URL, makeRoom: @escaping () throws -> Void) throws {
         try queue.sync(flags: .barrier) {
             guard let wal else { return }
-            // The opener checked this before the WAL was opened. Who creates a store and a collection on their own did not.
-            if let log, log.isNeeded, wal.id != log.id {
+            // `init` checked this for a catalog in its usual place.
+            if let log = CatalogLog.read(from: url), log.isNeeded, wal.id != log.id {
                 throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is not the one the catalog needs")
             }
-            wal.isKnownToCatalog(log)
-            wal.saveInCatalog = { try save(CatalogLog(id: $0, isNeeded: true)) }
+            wal.attach(toCatalog: url, makeRoom: makeRoom)
         }
     }
 
-    /// Writes everything committed to the main file, and syncs it. The WAL stays as it is.
-    internal func completeMainFile() throws {
-        try queue.sync(flags: .barrier) {
-            guard !closed else { throw BlazeDBError.transactionFailed("The database is closed") }
-            _ = try _applyCommittedLegacyWALLocked()
-            try _makeUncheckpointedPagesDurableLocked()
-            try _syncMainFileLocked()
+    /// For a close: has the catalog note that it needs no WAL, once everything is in the main file.
+    /// - Returns: Whether the WAL may be emptied completely. Otherwise it keeps its start, and nothing is lost.
+    internal func completeWithoutWAL(catalog url: URL) -> Bool {
+        queue.sync(flags: .barrier) {
+            // Not the catalog of this WAL any more after a rollback to a savepoint.
+            guard !closed, let wal, wal.isInCatalog, let id = wal.id, CatalogLog.read(from: url) == .needed(id) else { return false }
+            do {
+                _ = try _applyCommittedLegacyWALLocked()
+                try _makeUncheckpointedPagesDurableLocked()
+                try _syncMainFileLocked()
+                // Or a power loss could bring back an earlier catalog, which still needs the WAL.
+                try BlazeAuthoritativeFileOps.syncFolder(of: url)
+                try CatalogLog.unused(id).write(to: url, makeRoom: {})
+                return true
+            } catch {
+                BlazeLogger.warn("The catalog still needs the WAL, which stays: \(error.localizedDescription)")
+                return false
+            }
         }
     }
 

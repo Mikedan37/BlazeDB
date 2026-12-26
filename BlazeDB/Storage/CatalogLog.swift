@@ -1,0 +1,109 @@
+//
+//  CatalogLog.swift
+//  BlazeDB
+//
+//  What a catalog says about the write-ahead log next to it.
+//
+//  Confirmed writes are in the log only, until a checkpoint. Without this note, a log that is gone looks like one that
+//  was never needed: the database opens without its latest writes and says nothing.
+//
+//  The note is `needed` before the first record of a session is written, and `unused` again after a clean close, which
+//  leaves everything in the other files. A copy that is complete without a log says `unused` too.
+//
+//  It is at the start of the catalog file and always has the same length, so it is changed in place. Saving the
+//  catalog for it would take time that grows with the database.
+//
+//    {"log":"<id of the log, 36 characters> <needed or unused> <crc32 of what is before it, 8 hex digits>",
+//
+//  It is not signed. It protects from accidents, not from someone who changes files: they could also put an older copy
+//  of all files in place. Older versions ignore it, and drop it when they save the catalog.
+//
+
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Android)
+import Android
+#endif
+
+struct CatalogLog: Equatable, Sendable {
+    /// The id in block 0 of the log.
+    let id: UUID
+    let isNeeded: Bool
+
+    private static let opening = Data("{\"log\":\"".utf8), closing = Data("\",".utf8)
+    private static let textLength = 36 + 1 + 6 + 1 + 8
+    private static let length = opening.count + textLength + closing.count
+
+    private var text: String {
+        let note = "\(id.uuidString) \(isNeeded ? "needed" : "unused")"
+        return note + " " + Self.checksum(note)
+    }
+
+    private init(id: UUID, isNeeded: Bool) {
+        self.id = id
+        self.isNeeded = isNeeded
+    }
+
+    private init?(text: String) {
+        let parts = text.split(separator: " ").map(String.init)
+        guard parts.count == 3, let id = UUID(uuidString: parts[0]), ["needed", "unused"].contains(parts[1]),
+              Self.checksum("\(parts[0]) \(parts[1])") == parts[2] else { return nil }
+        self.init(id: id, isNeeded: parts[1] == "needed")
+    }
+
+    private static func checksum(_ text: String) -> String {
+        let digits = String(BlazeBinaryEncoder.calculateCRC32(Data(text.utf8)), radix: 16)
+        return String(repeating: "0", count: 8 - digits.count) + digits
+    }
+
+    static func needed(_ id: UUID) -> CatalogLog { CatalogLog(id: id, isNeeded: true) }
+    static func unused(_ id: UUID) -> CatalogLog { CatalogLog(id: id, isNeeded: false) }
+
+    /// The start of a catalog file, when it has room for a note.
+    private static func start(of catalog: URL) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: catalog) else { return nil }
+        defer { handle.compatClose() }
+        guard let start = try? handle.compatRead(upToCount: length), start.count == length,
+              start.prefix(opening.count) == opening, start.suffix(closing.count) == closing else { return nil }
+        return start
+    }
+
+    /// Nil when nothing is known: there is no log with an id, or an older version saved the catalog.
+    static func read(from catalog: URL) -> CatalogLog? {
+        start(of: catalog).flatMap { CatalogLog(text: String(decoding: $0.dropFirst(opening.count).dropLast(closing.count), as: UTF8.self)) }
+    }
+
+    /// A new catalog that replaces the one at `url` keeps its note. Only `write(to:)` changes it.
+    static func keepingNote(of url: URL, in catalog: Data) -> Data {
+        let start = start(of: url) ?? opening + Data(repeating: 0x20, count: textLength) + closing
+        return start + catalog.dropFirst()
+    }
+
+    /// Changes the note of a catalog, and syncs it. When this throws, `read(from:)` tells which one is there.
+    /// - Parameter makeRoom: saves a catalog of an older version again, which gives it room for the note.
+    func write(to catalog: URL, makeRoom: () throws -> Void) throws {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE"] == "1" { throw CocoaError(.fileWriteNoPermission) }
+        #endif
+        if Self.start(of: catalog) == nil { try makeRoom() }
+        guard Self.start(of: catalog) != nil else { throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: catalog.path]) }
+        let handle = try FileHandle(forUpdating: catalog)
+        defer { handle.compatClose() }
+        // All of it is in the first block of the file, so a power loss leaves the old note or this one.
+        let note = Data(text.utf8)
+        let written = note.withUnsafeBytes { pwrite(handle.fileDescriptor, $0.baseAddress, note.count, off_t(Self.opening.count)) }
+        guard written == note.count else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: catalog.path]) }
+        try handle.compatSynchronize()
+    }
+
+    /// Copies the catalog of a database for a copy that is complete without a log. No log has the id in its note, so one
+    /// that is lying around where the copy is put is not replayed over it.
+    static func copyCatalog(at source: URL, to target: URL) throws {
+        try BlazeAuthoritativeFileOps.copyFile(at: source, to: target)
+        guard start(of: target) != nil else { return }
+        try unused(UUID()).write(to: target, makeRoom: {})
+    }
+}

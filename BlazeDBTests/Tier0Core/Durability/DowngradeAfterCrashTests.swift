@@ -49,8 +49,8 @@ final class DowngradeAfterCrashTests: XCTestCase {
         try Data().write(to: walURL)
         // It drops what it does not know from the catalog.
         let meta = url.deletingPathExtension().appendingPathExtension("meta")
-        var layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
-        layout.log = nil
+        let layout = try StorageLayout.loadSecure(from: meta, signingKey: key)
+        try FileManager.default.removeItem(at: meta)
         try layout.saveSecure(to: meta, signingKey: key)
     }
 

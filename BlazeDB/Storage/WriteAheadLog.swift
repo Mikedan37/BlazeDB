@@ -51,26 +51,6 @@ private let walCommitRecordSize = 20
 /// File systems write whole blocks. Larger ones are multiples of this. A page has the same size.
 private let walBlockSize = 4096
 
-// MARK: - CatalogLog
-
-/// What a catalog says about the log next to it.
-///
-/// Confirmed writes are in the log only, until a checkpoint. Without this, a log that is gone looks like one that was
-/// never needed: the database opens without its latest writes and says nothing.
-///
-/// `isNeeded` is saved before the first record of a session is written, and taken back by a clean close, which leaves
-/// everything in the other files. A copy that is complete without a log has it taken back too. Older versions ignore
-/// this field and drop it when they save the catalog.
-struct CatalogLog: Codable, Equatable, Sendable {
-    /// The id in block 0 of the log.
-    let id: UUID
-    let isNeeded: Bool
-
-    /// For a copy of the catalog that is complete without a log. No log has this id, so one that is lying around
-    /// where the copy is put is not replayed over it.
-    static func none() -> CatalogLog { CatalogLog(id: UUID(), isNeeded: false) }
-}
-
 // MARK: - WriteAheadLog
 
 /// Synchronous, crash-safe Write-Ahead Log.
@@ -122,8 +102,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// The id of this log, when it belongs to a catalog.
     var id: UUID? { start?.id }
 
-    /// Saves in the catalog that it needs the log with this id. Set by the owner of the catalog.
-    var saveInCatalog: ((UUID) throws -> Void)?
+    /// The catalog this log belongs to. `makeRoom` saves the catalog of an older version again, see `CatalogLog`.
+    private var catalog: (url: URL, makeRoom: () throws -> Void)?
     /// Whether the catalog on disk says that it needs this log.
     private(set) var isInCatalog = false
 
@@ -159,6 +139,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
         self.currentOffset = lseek(fd, 0, SEEK_END)
         self.durableOffset = currentOffset
         self.start = Self.readStart(fd, fileSize: currentOffset)
+        if let start, start.confirmed == nil {
+            BlazeLogger.warn("WAL: how far it was confirmed cannot be read. If its end is missing, that goes unnoticed.")
+        }
     }
 
     // MARK: - Start of a log that belongs to a catalog
@@ -234,15 +217,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// Before the first record: gives the log its id, and has the catalog say that it needs the log.
     ///
     /// The id is on the disk first, so the catalog never needs a log that is not there. When the catalog cannot be
-    /// saved (a locked iPhone), the log goes on without an id, as in a database without a catalog.
+    /// changed (a locked iPhone), the log goes on without an id, as in a database without a catalog.
     private func enterInCatalog() throws {
-        guard let saveInCatalog, !isInCatalog, currentOffset == firstRecord else { return }
+        guard let catalog, !isInCatalog, currentOffset == firstRecord else { return }
+        let id = start?.id ?? UUID()
         do {
-            let id: UUID
-            if let start {
-                id = start.id
-            } else {
-                id = UUID()
+            if start == nil {
                 var blocks = Self.block0(id: id)
                 blocks += Data(count: walBlockSize - blocks.count) + Self.mark(id: id, confirmed: off_t(Self.startSize))
                 blocks += Data(count: Self.startSize - blocks.count)
@@ -250,10 +230,17 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 try syncInOrder()
                 try? BlazeAuthoritativeFileOps.syncFolder(of: logURL)
             }
-            try saveInCatalog(id)
+            try CatalogLog.needed(id).write(to: catalog.url, makeRoom: catalog.makeRoom)
             start = start ?? Start(id: id, confirmed: off_t(Self.startSize))
             isInCatalog = true
         } catch {
+            // The note was written, and only its sync failed. The start has to stay then, and this write must not go on.
+            if CatalogLog.read(from: catalog.url) == .needed(id) {
+                start = start ?? Start(id: id, confirmed: off_t(Self.startSize))
+                currentOffset = firstRecord
+                durableOffset = firstRecord
+                throw error
+            }
             BlazeLogger.warn("The catalog could not be told about the WAL, will retry when it is empty again: \(error)")
             // The catalog on disk does not know this id. The records that follow would look like those of another database.
             #if DEBUG
@@ -266,9 +253,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
         durableOffset = firstRecord
     }
 
-    /// Call it when the catalog that was opened with this log needs it already.
-    func isKnownToCatalog(_ log: CatalogLog?) {
-        isInCatalog = log?.isNeeded == true && log?.id == id
+    /// From now on, the first record has the catalog note that it needs this log. Often it does already, because the last
+    /// session was killed.
+    func attach(toCatalog url: URL, makeRoom: @escaping () throws -> Void) {
+        catalog = (url, makeRoom)
+        isInCatalog = id.map { CatalogLog.read(from: url) == .needed($0) } ?? false
     }
 
     /// Notes how far everything is confirmed. Not synced: the next commit does that, so after a power loss the note can

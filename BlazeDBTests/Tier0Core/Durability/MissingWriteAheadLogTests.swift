@@ -410,7 +410,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
 
         // Unlocked: the next change saves the catalog, and the log is protected again from the one after that.
         for n in 130..<133 { _ = try db.insert(record(n)) }
-        XCTAssertTrue(db.collection.store.logIsInCatalog)
+        XCTAssertEqual(CatalogLog.read(from: url("app", "meta")), .needed(try XCTUnwrap(db.collection.store.wal?.id)))
         let model = try values(db)
         db.collection.store.simulateCrashForTests()
         try withExtendedLifetime(db) {
@@ -471,7 +471,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
             XCTAssertEqual(try values(db), model)
             let catalog = try files()["meta"]
             model[try db.insert(record(n))] = n
-            if n > 0 { XCTAssertEqual(try files()["meta"], catalog, "the first write saved the catalog again") }
+            if n > 0 { XCTAssertEqual(try files()["meta"], catalog, "the first write changed the catalog again") }
             ids.insert(try XCTUnwrap(db.collection.store.wal?.id))
             db.collection.store.simulateCrashForTests()
             try withExtendedLifetime(db) { assertOpens(try files(), with: model, "kill \(n)", times: 1) }
@@ -495,22 +495,113 @@ final class MissingWriteAheadLogTests: XCTestCase {
     /// Before this, the log had no start and the catalog did not mention it.
     func testFilesOfOlderVersionsOpenAsBefore() throws {
         let (files, model) = try killed()
-        let key = try open().encryptionKey
-        func catalog(_ log: CatalogLog?) throws -> Data {
-            try place(files, as: "edit")
-            var layout = try StorageLayout.loadSecure(from: url("edit", "meta"), signingKey: key)
-            layout.log = log
-            try layout.saveSecure(to: url("edit", "meta"), signingKey: key)
-            return try Data(contentsOf: url("edit", "meta"))
-        }
         var old = files
         old["wal"] = try XCTUnwrap(files["wal"]).dropFirst(start)
-        old["meta"] = try catalog(nil)
+        old["meta"] = try withoutNote(try XCTUnwrap(files["meta"]))
         assertOpens(old, with: model, "2.8.2 catalog and a log without a start")
         // 2.8.2 opened a closed database, wrote, and was killed before it saved a catalog.
-        old["meta"] = try catalog(CatalogLog(id: UUID(), isNeeded: false))
+        try place(files, as: "app")
+        try open().close()
+        old["meta"] = try self.files()["meta"]
+        XCTAssertEqual(CatalogLog.read(from: url("app", "meta"))?.isNeeded, false)
         assertOpens(old, with: model, "our catalog, and a log of 2.8.2")
-        XCTAssertFalse(String(decoding: try Data(contentsOf: url("edit", "meta")), as: UTF8.self).contains("\"log\""), "only the signed part has it")
+    }
+
+    /// As an older version writes it.
+    private func withoutNote(_ catalog: Data) throws -> Data {
+        XCTAssertEqual(catalog.prefix(8), Data(#"{"log":""#.utf8))
+        let end = try XCTUnwrap(catalog.range(of: Data(#"",""#.utf8))).lowerBound + 2
+        return Data("{".utf8) + catalog[end...]
+    }
+
+    /// An update from 2.8.2: its catalog has no room for the note, also after a kill. The first write makes room.
+    func testTheFirstWriteAfterAnUpdateNotesTheLog() throws {
+        for ends in ["closed", "killed"] {
+            try place([:], as: "app")
+            let first = try open()
+            for n in 0..<20 { _ = try first.insert(record(n)) }
+            try first.close()
+            var files = try self.files()
+            files["meta"] = try withoutNote(try XCTUnwrap(files["meta"]))
+            files["wal"] = ends == "closed" ? Data() : nil
+            try place(files, as: "app")
+            XCTAssertNil(CatalogLog.read(from: url("app", "meta")))
+
+            let db = try open()
+            XCTAssertEqual(try db.count(), 20)
+            XCTAssertEqual(try self.files()["meta"], files["meta"], "opening changed the catalog")
+            _ = try db.insert(record(100))
+            let model = try values(db)
+            db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(db) {
+                files = try self.files()
+                assertOpens(files, with: model, "written after the update")
+                files["wal"] = nil
+                try assertRefused(files, "log missing after the update", saying: "is missing")
+            }
+        }
+    }
+
+    /// 2.8.2 emptied the pages of a deleted record at once and saved the catalog later. Killed in between, it left a
+    /// record in the catalog that has no page. On an iPhone that is the normal state after an update.
+    func testAnUpdateWithALeftoverOfADelete() throws {
+        let first = try open()
+        for n in 0..<20 { _ = try first.insert(record(n)) }
+        try first.persist()
+        let leftover = try XCTUnwrap(first.collection.indexMap.first), page = try XCTUnwrap(leftover.value.first)
+        let saved = try values(first).filter { $0.key != leftover.key }
+        try first.close()
+        var files = try self.files()
+        files["meta"] = try withoutNote(try XCTUnwrap(files["meta"]))
+        files["wal"] = Data()
+        files["blazedb"]?.replaceSubrange((page * 4_096)..<((page + 1) * 4_096), with: Data(count: 4_096))
+        try place(files, as: "app")
+
+        let db = try open()
+        XCTAssertEqual(try readable(db), saved)
+        let new = try db.insert(record(100))
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            try place(try self.files(), as: "copy")
+            for _ in 0..<2 {
+                let again = try open("copy")
+                XCTAssertEqual(try readable(again), saved.merging([new: 100]) { $1 })
+                try again.close()
+            }
+            files = try self.files()
+            files["wal"] = nil
+            try assertRefused(files, "log missing", saying: "is missing")
+        }
+    }
+
+    private func readable(_ db: BlazeDBClient) throws -> Model {
+        try db.readAll().records.reduce(into: [:]) { $0[try XCTUnwrap($1.storage["id"]?.uuidValue)] = $1.storage["n"]?.intValue }
+    }
+
+    /// Saving a catalog must not lose the note, whoever saves it.
+    func testEveryCatalogKeepsItsNote() throws {
+        let db = try open()
+        for n in 0..<350 {
+            _ = try db.insert(record(n))
+            XCTAssertEqual(CatalogLog.read(from: url("app", "meta")), .needed(try XCTUnwrap(db.collection.store.wal?.id)), "insert \(n)")
+        }
+        try db.collection.createIndex(on: "n")
+        try db.collection.updateMeta(["mine": .int(1)])
+        try db.persist()
+        XCTAssertEqual(CatalogLog.read(from: url("app", "meta")), .needed(try XCTUnwrap(db.collection.store.wal?.id)))
+        try db.close()
+        XCTAssertEqual(CatalogLog.read(from: url("app", "meta"))?.isNeeded, false)
+        XCTAssertNoThrow(try JSONSerialization.jsonObject(with: Data(contentsOf: url("app", "meta"))))
+    }
+
+    /// A damaged note says nothing, so the database opens as it did before there were notes.
+    func testADamagedNoteDoesNotLockTheDatabase() throws {
+        let (files, model) = try killed()
+        for position in [10, 45, 55] {
+            var damaged = files
+            damaged["meta"]?[position] = UInt8(ascii: "x")
+            assertOpens(damaged, with: model, "byte \(position) of the note")
+        }
     }
 
     /// 2.7.1 to 2.8.2 read the first record, find that its length is not that of a page, and refuse before they write.
@@ -548,17 +639,29 @@ final class MissingWriteAheadLogTests: XCTestCase {
         XCTAssertEqual(whole.recoveredRecords, model.count)
     }
 
-    /// Another process can be closing the database while this one reads the catalog. What counts is the catalog that is
-    /// there once this one has the lock.
-    func testTheCatalogIsReadAgainWhenItChangedBeforeTheLock() throws {
-        let (files, _) = try killed()
-        try place(files, as: "app")
-        let key = try reopened(files).encryptionKey
-        let ask = try BlazeDBClient.requireReadableCatalog(
-            fileURL: url("app", "blazedb"), metaURL: url("app", "meta"), key: key, password: password, kdfSalt: try XCTUnwrap(files["salt"])
-        )
-        XCTAssertEqual(try ask()?.isNeeded, true)
-        try open().close()
-        XCTAssertEqual(try ask()?.isNeeded, false)
+    /// While another client has the database, the answer is that it is in use, whatever state its files are in.
+    func testAnOpenDatabaseIsInUseAndNotIncomplete() throws {
+        let db = try open()
+        _ = try db.insert(record(1))
+        try FileManager.default.removeItem(at: url("app", "wal"))
+        XCTAssertThrowsError(try BlazeDBClient(name: "app", fileURL: url("app", "blazedb"), password: password)) { error in
+            guard case BlazeDBError.concurrentProcessAccessNotSupported = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertNil(try files()["wal"], "the refused open created a log")
+        try db.close()
+        XCTAssertEqual(try open().count(), 1)
+    }
+
+    /// `BlazeDBManager` opens the same files its own way.
+    func testTheManagerRefusesAsWell() throws {
+        var (files, _) = try killed()
+        files["wal"] = nil
+        try place(files, as: "copy")
+        let manager = BlazeDBManager.shared
+        defer { manager.unmountAllDatabases() }
+        XCTAssertThrowsError(try manager.mountDatabase(named: "copy", fileURL: url("copy", "blazedb"), password: password)) { error in
+            XCTAssertTrue("\(error)".contains("the write-ahead log is missing"), "\(error)")
+        }
+        XCTAssertEqual(try self.files("copy"), files)
     }
 }

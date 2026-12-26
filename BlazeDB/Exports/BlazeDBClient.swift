@@ -301,7 +301,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             return (candidateKey, nil)
         }
         if secureLayout.verify(using: candidateKey) {
-            return (candidateKey, secureLayout.layoutWithSignedLog)
+            return (candidateKey, secureLayout.layout)
         }
         for iterations in KeyManager.crossContextPBKDF2IterationCandidates {
             guard let derived = try? KeyManager.deriveKeyPBKDF2(
@@ -313,7 +313,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             let crossContextKey = SymmetricKey(data: derived)
             if secureLayout.verify(using: crossContextKey) {
                 BlazeLogger.warn("Layout was signed under a different KDF context; adopting key derived with \(iterations) PBKDF2 iterations")
-                return (crossContextKey, secureLayout.layoutWithSignedLog)
+                return (crossContextKey, secureLayout.layout)
             }
         }
         return (candidateKey, nil)
@@ -332,27 +332,14 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Refuse to open an existing database whose catalog is missing or cannot be loaded,
     /// or whose data file is gone.
     /// Runs before anything writes to the data file or the WAL.
-    /// - Parameter readSince: which file the catalog was when `verifiedLayout` was read.
-    /// - Returns: What the catalog says about its log. `PageStore` asks once it has the lock: until then another process
-    ///   can be closing the database, which saves the catalog and empties the log.
-    @discardableResult
     internal static func requireReadableCatalog(
         fileURL: URL,
         metaURL: URL,
         verifiedLayout: StorageLayout? = nil,
-        readSince: FileVersion? = nil,
         key: SymmetricKey,
         password: String?,
         kdfSalt: Data
-    ) throws -> () throws -> CatalogLog? {
-        let version = readSince ?? FileVersion(metaURL)
-        func log(in layout: StorageLayout?) -> () throws -> CatalogLog? {
-            return {
-                if FileVersion(metaURL) == version { return layout?.log }
-                guard StorageLayout.unsignedLayout(at: metaURL) == nil else { return nil }
-                return try StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt).log
-            }
-        }
+    ) throws {
         guard FileManager.default.fileExists(atPath: metaURL.path) else {
             if !FileManager.default.fileExists(atPath: fileURL.path) {
                 try setAsideLeftoverWAL(of: fileURL)
@@ -360,7 +347,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             guard !existingDatabaseArtifactsPresent(for: fileURL) else {
                 throw StorageLayout.missingCatalogError(metaURL: metaURL)
             }
-            return log(in: nil)
+            return
         }
         do {
             let layout = try verifiedLayout
@@ -373,30 +360,17 @@ public final class BlazeDBClient: @unchecked Sendable {
                     reason: "the data file is missing or empty but the catalog lists \(layout.indexMap.count) records; no file was changed"
                 )
             }
-            return log(in: layout)
         } catch let error as BlazeDBError {
             throw error
         } catch {
             // DynamicCollection compares an unsigned catalog with the pages, which needs the store.
-            guard StorageLayout.unsignedLayout(at: metaURL) == nil else { return log(in: nil) }
+            guard StorageLayout.unsignedLayout(at: metaURL) == nil else { return }
             let failure = StorageLayout.openFailure(for: error, metaURL: metaURL)
             if failure is BlazeDBError { throw failure }
             throw BlazeDBError.transactionFailed(
                 "❌ Failed to initialize storage: \(failure.localizedDescription)",
                 underlyingError: failure
             )
-        }
-    }
-
-    /// Every save of a catalog replaces the file, so this changes with it.
-    internal struct FileVersion: Equatable {
-        private let number: UInt64?, size: Int64?, changed: Date?
-
-        init(_ url: URL) {
-            let all = try? FileManager.default.attributesOfItem(atPath: url.path)
-            number = (all?[.systemFileNumber] as? NSNumber)?.uint64Value
-            size = (all?[.size] as? NSNumber)?.int64Value
-            changed = all?[.modificationDate] as? Date
         }
     }
 
@@ -707,7 +681,6 @@ public final class BlazeDBClient: @unchecked Sendable {
         // The PBKDF2 iteration count is context-dependent (production vs XCTest),
         // so an existing layout may be signed with a key this context cannot
         // re-derive from password+salt alone. Adopt the key that verifies it.
-        let catalogVersion = FileVersion(metaURL)
         let reconciled = Self.reconcileKeyWithStoredLayout(
             candidateKey: keyResolution.key,
             metaURL: metaURL,
@@ -716,11 +689,10 @@ public final class BlazeDBClient: @unchecked Sendable {
         )
         let key = reconciled.key
         // PageStore replays the WAL as soon as it opens, so refuse before that point.
-        let catalogLog = try Self.requireReadableCatalog(
+        try Self.requireReadableCatalog(
             fileURL: fileURL,
             metaURL: metaURL,
             verifiedLayout: reconciled.layout,
-            readSince: catalogVersion,
             key: key,
             password: password,
             kdfSalt: kdfSalt
@@ -744,7 +716,7 @@ public final class BlazeDBClient: @unchecked Sendable {
             
             BlazeLogger.debug("Creating PageStore...")
             let store = try OpenProfileCollector.measure("open.page_store_init") {
-                try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true, catalogLog: catalogLog)
+                try PageStore(fileURL: fileURL, key: key, catalogOwnsWAL: true)
             }
             swapLock.release()
             BlazeLogger.debug("PageStore created")
@@ -983,7 +955,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
         try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: transactionBackupURL)
         if fm.fileExists(atPath: metaURL.path) {
-            try StorageLayout.copySecure(from: metaURL, to: transactionMetaBackupURL, signingKey: encryptionKey)
+            try CatalogLog.copyCatalog(at: metaURL, to: transactionMetaBackupURL)
         }
         // The state file, written next, says that these copies are complete.
         try BlazeAuthoritativeFileOps.synchronize([transactionBackupURL, transactionMetaBackupURL])
