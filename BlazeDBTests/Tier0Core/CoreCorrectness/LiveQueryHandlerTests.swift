@@ -44,11 +44,19 @@ final class LiveQueryHandlerTests: XCTestCase {
             deinit { db.unregisterTrigger(name: "t"); freed.fulfill() }
         }
         nonisolated(unsafe) let db = try open()
-        let freed = expectation(description: "the model is freed"), removed = expectation(description: "the trigger is removed")
-        func useAModel() { let model = Model(db, freed); db.createTrigger(name: "t", event: .afterInsert) { _, _ in _ = model } }
-        useAModel()
-        Thread.detachNewThread { db.unregisterTrigger(name: "t"); removed.fulfill() }
-        wait(for: [freed, removed], timeout: 10)
+        // The two kinds of triggers are kept in different lists.
+        for kind in ["createTrigger", "onInsert"] {
+            let freed = expectation(description: "the model is freed, \(kind)"), removed = expectation(description: "the trigger is removed, \(kind)")
+            func useAModel() {
+                let model = Model(db, freed)
+                if kind == "onInsert" { db.onInsert(name: "t") { _, _, _ in _ = model } } else {
+                    db.createTrigger(name: "t", event: .afterInsert) { _, _ in _ = model }
+                }
+            }
+            useAModel()
+            Thread.detachNewThread { db.unregisterTrigger(name: "t"); removed.fulfill() }
+            wait(for: [freed, removed], timeout: 10)
+        }
         try db.close()
     }
 }
