@@ -177,6 +177,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Fsync pending WAL appends from `appendDeferred`.
     func sync() throws {
+        try removePartialWrite()
         guard fd >= 0, needsFsync else { return }
         try WriteProfileCollector.measure("wal.fsync") {
             if fsync(fd) != 0 {
@@ -244,7 +245,23 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return combined
     }
 
+    /// A write stopped part way, for example on a full disk, and its first bytes may still be behind `currentOffset`.
+    /// A commit record written over them would leave the rest behind it, and open would take that for damage.
+    private var hasPartialWrite = false
+
+    private func removePartialWrite() throws {
+        guard hasPartialWrite else { return }
+        guard ftruncate(fd, currentOffset) == 0 else {
+            throw NSError(domain: "WriteAheadLog", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "A write stopped part way, and what it left in the WAL could not be removed"
+            ])
+        }
+        hasPartialWrite = false
+        needsFsync = true
+    }
+
     private func pwriteAll(_ bytes: Data) throws {
+        try removePartialWrite()
         try bytes.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else {
                 throw NSError(domain: "WriteAheadLog", code: -1, userInfo: [
@@ -284,6 +301,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 ])
             }
             if written != bytes.count {
+                hasPartialWrite = true
+                // When this fails, the next write or sync tries again before it does anything else.
+                do { try removePartialWrite() } catch { BlazeLogger.error(error.localizedDescription) }
                 throw NSError(domain: "WriteAheadLog", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "WAL short write: \(written)/\(bytes.count)"
                 ])

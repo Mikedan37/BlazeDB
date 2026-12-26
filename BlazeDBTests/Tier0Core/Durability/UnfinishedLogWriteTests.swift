@@ -5,6 +5,13 @@ import CryptoKit
 #else
 import Crypto
 #endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Android)
+import Android
+#endif
 @testable import BlazeDBCore
 
 /// The power goes while a write is saved to the write-ahead log. The disk takes its blocks in any order, and the new
@@ -148,7 +155,62 @@ final class UnfinishedLogWriteTests: XCTestCase {
         }
     }
 
+    /// The disk takes only the first part of a page. What was written before it is confirmed afterwards, and has to be
+    /// there at the next open. The file size limit of the process makes the system stop the write for real.
+    func testAWriteThatStopsPartWayDoesNotBlockTheNextOpen() throws {
+        let key = SymmetricKey(size: .bits256)
+        for confirmed in [0, 1, 2] {
+            for room in [1, 15, 16, 20, 21, 1_000, 16 + block - 1] {
+                for url in [file, log] { try? FileManager.default.removeItem(at: url) }
+                let what = "\(confirmed) confirmed, room for \(room) bytes"
+                let store = try PageStore(fileURL: file, key: key)
+                for page in 0..<confirmed {
+                    try store.writePageUnsynchronized(index: page, plaintext: Data("confirmed \(page)".utf8))
+                    try store.synchronize()
+                }
+                try store.writePageUnsynchronized(index: 5, plaintext: Data("waiting".utf8))
+                let size = try Data(contentsOf: log).count
+                try withFileSizeLimit(size + room) {
+                    XCTAssertThrowsError(try store.writePageUnsynchronized(index: 6, plaintext: Data("no room".utf8)), what) {
+                        XCTAssertTrue($0.localizedDescription.contains("short write: \(room)/"), "\(what): \($0)")
+                    }
+                }
+                try store.synchronize()
+                store.simulateCrashForTests()
+
+                let reopened: PageStore
+                do { reopened = try PageStore(fileURL: file, key: key) } catch { XCTFail("\(what): \(error)"); continue }
+                defer { reopened.close() }
+                for page in 0..<confirmed {
+                    XCTAssertEqual(try reopened.readPage(index: page), Data("confirmed \(page)".utf8), what)
+                }
+                XCTAssertEqual(try reopened.readPage(index: 5), Data("waiting".utf8), what)
+                XCTAssertNil(try reopened.readPage(index: 6), what)
+            }
+        }
+    }
+
     // MARK: - Helpers
+
+    /// Files of this process cannot grow past `bytes` while `body` runs.
+    private func withFileSizeLimit(_ bytes: Int, _ body: () throws -> Void) throws {
+        #if canImport(Glibc)
+        let resource = __rlimit_resource_t(RLIMIT_FSIZE.rawValue)
+        #else
+        let resource = RLIMIT_FSIZE
+        #endif
+        var original = rlimit()
+        guard getrlimit(resource, &original) == 0 else { throw POSIXError(.EINVAL) }
+        var lowered = rlimit(rlim_cur: rlim_t(bytes), rlim_max: original.rlim_max)
+        // The default action of SIGXFSZ ends the process.
+        let handler = signal(SIGXFSZ, SIG_IGN)
+        defer {
+            _ = setrlimit(resource, &original)
+            _ = signal(SIGXFSZ, handler)
+        }
+        guard setrlimit(resource, &lowered) == 0 else { throw POSIXError(.EINVAL) }
+        try body()
+    }
 
     /// A log with one commit per confirmed page, then one commit with several pages. Returns where the last one starts.
     private func pageLog(confirmed: Int, last: Int, key: SymmetricKey) throws -> (files: [String: Data], start: Int) {
