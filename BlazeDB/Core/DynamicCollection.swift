@@ -322,6 +322,10 @@ public final class DynamicCollection {
         return deletedAny
     }
 
+    /// Set on the new collection that `vacuum()` fills. Its records come from another one, so `insert` leaves
+    /// `project` and `createdAt` as they are.
+    internal var copiesRecords = false
+
     /// Whether every page the catalog names for this record is empty. That is what 2.8.2 left when it was
     /// killed between emptying the pages of a deleted record and saving the catalog.
     internal func isLeftoverOfDelete(_ id: UUID) -> Bool {
@@ -1137,11 +1141,13 @@ public final class DynamicCollection {
                     id = UUID()
                     document["id"] = .uuid(id)
                 }
-                // Only set createdAt if not already provided
-                if document["createdAt"] == nil {
-                    document["createdAt"] = .date(Date())
+                if !copiesRecords {
+                    // Only set createdAt if not already provided
+                    if document["createdAt"] == nil {
+                        document["createdAt"] = .date(Date())
+                    }
+                    document["project"] = .string(project)
                 }
-                document["project"] = .string(project)
                 // INSERT contract: explicit duplicate IDs must fail (use update/upsert for mutation).
                 if indexMap[id] != nil {
                     throw BlazeDBError.recordExists(
