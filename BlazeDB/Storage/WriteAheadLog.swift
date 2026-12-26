@@ -437,13 +437,17 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return committed
     }
 
-    /// Whether everything behind the last complete commit is one write that a power loss interrupted before its sync
-    /// returned, so nothing in it was confirmed.
+    /// Whether everything behind the last complete commit can be one write that a power loss interrupted before its
+    /// sync returned, so nothing in it was confirmed.
     ///
     /// The disk can take the blocks of such a write in any order, and the new length of the file before any of them.
-    /// Blocks that did not arrive read as zeros. The next write only starts after the sync, so nothing follows this
-    /// one. Every record in it has to be intact or touch a block of zeros. An intact log has no such block, apart
-    /// from the image of an emptied page. Anything else is damage to what was confirmed.
+    /// What did not arrive reads as zeros. The next write only starts after the sync, so nothing follows this one:
+    /// its page records come first and its only commit record is the end of the file. Every record has to be intact
+    /// or missing. An intact log has no missing record, apart from the image of an emptied page.
+    ///
+    /// Confirmed writes that the disk loses again look the same if they fit this shape. That is always so for the
+    /// last one. Several have a commit record each, which makes the file longer than one write could be, unless it
+    /// happens to end where a block ends.
     private func isUnfinishedWrite(fileSize: Int) throws -> Bool {
         let start = Int(committedEnd)
         let tail = try readExact(count: fileSize - start, at: committedEnd, operation: "wal_pread_magic")
@@ -451,11 +455,13 @@ internal final class WriteAheadLog: @unchecked Sendable {
             func word(_ position: Int) -> UInt32 {
                 bytes.loadUnaligned(fromByteOffset: position, as: UInt32.self).littleEndian
             }
-            func isZero(_ range: Range<Int>) -> Bool { bytes[range].allSatisfy { $0 == 0 } }
-            func touchesAMissingBlock(_ record: Range<Int>) -> Bool {
+            /// Whether the record is zero in one of its blocks, up to the end of that block or of the file. It can
+            /// begin within a block that was written before the record was added.
+            func isMissing(_ record: Range<Int>) -> Bool {
                 let blocks = (start + record.lowerBound) / walBlockSize...(start + record.upperBound - 1) / walBlockSize
                 return blocks.contains { block in
-                    isZero(max(0, block * walBlockSize - start)..<min(bytes.count, (block + 1) * walBlockSize - start))
+                    let from = max(record.lowerBound, block * walBlockSize - start)
+                    return bytes[from..<min(bytes.count, (block + 1) * walBlockSize - start)].allSatisfy { $0 == 0 }
                 }
             }
             func isIntactCommit(_ position: Int) -> Bool {
@@ -468,15 +474,16 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 let record = position..<(position + recordSize)
                 let isIntact = word(position) == walEntryMagic && Int(word(position + 8)) == walBlockSize
                     && crc32Checksum(Data(bytes[(position + walEntryHeaderSize)..<record.upperBound])) == word(position + 12)
-                guard isIntact || touchesAMissingBlock(record) else { return false }
+                guard isIntact || isMissing(record) else { return false }
                 position = record.upperBound
             }
             // What is left is shorter than a page record: the commit record, or a record that was cut short.
-            // A commit in there that is not the end of the file was followed by something, so it was confirmed.
             let rest = position..<bytes.count
-            guard !rest.isEmpty else { return true }
-            if rest.count == walCommitRecordSize { return isIntactCommit(position) || touchesAMissingBlock(rest) }
-            return touchesAMissingBlock(rest) || (word(position) == walEntryMagic && !rest.contains(where: isIntactCommit))
+            guard rest.count >= walCommitRecordSize else { return true }
+            if rest.count == walCommitRecordSize { return isIntactCommit(position) || isMissing(rest) }
+            // A commit in there that is not the end of the file was followed by something, so it was confirmed.
+            if word(position) == walEntryMagic { return !rest.contains(where: isIntactCommit) }
+            return fileSize % walBlockSize == 0 && isMissing(rest)
         }
     }
 

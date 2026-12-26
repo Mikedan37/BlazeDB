@@ -71,24 +71,67 @@ final class UnfinishedLogWriteTests: XCTestCase {
         }
     }
 
-    /// The same length without the content, at every length: also a log that ends within a record or a commit.
+    /// The log ends anywhere, also within a record or a commit, with a missing block in front of the end or without.
     func testTheLastWriteCanBeCutOffAnywhere() throws {
         let key = SymmetricKey(size: .bits256)
         let (files, start) = try pageLog(confirmed: 2, last: 2, key: key)
         let full = try XCTUnwrap(files["app.wal"])
-        for arrived in stride(from: start, to: full.count, by: 61) {
-            for zeros in [0, 1, 20, 4_000, full.count - arrived] {
-                try place(files, log: full.prefix(arrived) + Data(count: min(zeros, full.count - arrived)))
-                let what = "\(arrived - start) bytes arrived, then \(zeros) zeros"
-                // Zeros that begin within a block are only possible at the end of what arrived.
-                guard zeros == 0 || arrived % block == 0 || arrived == start else { continue }
-                do {
-                    let store = try PageStore(fileURL: file, key: key)
-                    XCTAssertEqual(try store.readPage(index: 1), Data("confirmed 1".utf8), what)
-                    XCTAssertNil(try store.readPage(index: 2), what)
-                    store.close()
-                } catch { XCTFail("\(what): \(error)") }
+        let commit = full.count - WriteAheadLog.commitRecordSize
+        // Lengths that a file has after a whole record, a whole block, or a part of the commit record.
+        let usual = [start + 16 + block] + Array(commit..<full.count) + (start..<commit).filter { $0 % block == 0 }
+        for end in usual + Array(stride(from: start, to: full.count, by: 61)) {
+            var logs = [("complete up to there", Data(full.prefix(end)))]
+            let lastBlock = (end - 1) / block * block
+            if usual.contains(end), lastBlock > start {
+                logs.append(("the block before the last is missing", full.prefix(end).replacing(max(start, lastBlock - block)..<lastBlock)))
             }
+            for (kind, log) in logs {
+                try place(files, log: log)
+                try assertOnlyTheLastWriteIsMissing(key: key, "\(end - start) bytes, \(kind)")
+            }
+        }
+    }
+
+    /// The system can write a block out before the next record is added to it. That record is missing then, but the
+    /// block is not empty.
+    func testARecordCanBeMissingFromABlockThatArrived() throws {
+        let key = SymmetricKey(size: .bits256)
+        // Encrypted pages end with zeros when the record is short. These are full.
+        let (files, start) = try pageLog(confirmed: 2, last: 3, key: key, full: true)
+        let full = try XCTUnwrap(files["app.wal"])
+        for position in [start + 16 + block, start + 2 * (16 + block), full.count - WriteAheadLog.commitRecordSize] {
+            XCTAssertFalse(full[position / block * block..<position].allSatisfy { $0 == 0 }, "the block must not be empty")
+            let missing = position..<min(full.count, (position / block + 1) * block)
+            for (kind, log) in [("the rest arrived", full.replacing(missing)), ("nothing behind it", full.replacing(position..<full.count))] {
+                try place(files, log: log)
+                try assertOnlyTheLastWriteIsMissing(key: key, "record at \(position - start), \(kind)")
+            }
+        }
+    }
+
+    private func assertOnlyTheLastWriteIsMissing(key: SymmetricKey, _ what: String) throws {
+        do {
+            let store = try PageStore(fileURL: file, key: key)
+            defer { store.close() }
+            XCTAssertNotNil(try store.readPage(index: 1), what)
+            XCTAssertNil(try store.readPage(index: 2), what)
+        } catch { XCTFail("\(what): \(error)") }
+    }
+
+    /// Everything behind the first write is zeros, but the length shows that it was more than one write. All but the
+    /// last of them were confirmed, so this is no unfinished write.
+    func testSeveralMissingWritesAreStillRefused() throws {
+        let key = SymmetricKey(size: .bits256)
+        for writes in 3...6 {
+            let (files, start) = try pageLog(confirmed: writes - 1, last: 1, key: key)
+            let full = try XCTUnwrap(files["app.wal"])
+            let first = start / (writes - 1)
+            let damaged = full.replacing(first..<full.count)
+            try place(files, log: damaged)
+            XCTAssertThrowsError(try PageStore(fileURL: file, key: key), "\(writes) writes") { error in
+                guard case WALError.midLogCorruption = error else { return XCTFail("\(writes) writes: \(error)") }
+            }
+            XCTAssertEqual(try Data(contentsOf: log), damaged, "the refused open changed the log")
         }
     }
 
@@ -213,7 +256,7 @@ final class UnfinishedLogWriteTests: XCTestCase {
     }
 
     /// A log with one commit per confirmed page, then one commit with several pages. Returns where the last one starts.
-    private func pageLog(confirmed: Int, last: Int, key: SymmetricKey) throws -> (files: [String: Data], start: Int) {
+    private func pageLog(confirmed: Int, last: Int, key: SymmetricKey, full: Bool = false) throws -> (files: [String: Data], start: Int) {
         for url in [file, log] { try? FileManager.default.removeItem(at: url) }
         let store = try PageStore(fileURL: file, key: key)
         for page in 0..<confirmed {
@@ -222,7 +265,8 @@ final class UnfinishedLogWriteTests: XCTestCase {
         }
         let start = try Data(contentsOf: log).count
         for page in 0..<last {
-            try store.writePageUnsynchronized(index: confirmed + page, plaintext: Data("last \(page)".utf8))
+            let text = full ? Data((0..<block - 37).map { UInt8($0 % 250 + 1) }) : Data("last \(page)".utf8)
+            try store.writePageUnsynchronized(index: confirmed + page, plaintext: text)
         }
         try store.synchronize()
         let files = try contents()
@@ -242,5 +286,14 @@ final class UnfinishedLogWriteTests: XCTestCase {
             try FileManager.default.removeItem(at: tempDir.appendingPathComponent(name))
         }
         for (name, data) in files { try (name == "app.wal" ? log : data).write(to: tempDir.appendingPathComponent(name)) }
+    }
+}
+
+private extension Data {
+    /// The same bytes with zeros in `range`.
+    func replacing(_ range: Range<Int>) -> Data {
+        var copy = Data(self)
+        copy.replaceSubrange(range, with: Data(count: range.count))
+        return copy
     }
 }
