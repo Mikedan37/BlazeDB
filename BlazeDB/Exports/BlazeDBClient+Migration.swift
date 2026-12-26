@@ -35,6 +35,8 @@ extension BlazeDBClient {
     /// - Parameter version: Schema version to set
     /// - Throws: Error if metadata cannot be updated
     internal func setSchemaVersion(_ version: SchemaVersion) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         var meta = try collection.fetchMeta()
         meta["schema_version_major"] = .int(version.major)
         meta["schema_version_minor"] = .int(version.minor)

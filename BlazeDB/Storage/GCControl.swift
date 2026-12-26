@@ -362,6 +362,9 @@ extension BlazeDBClient {
     /// ```
     public func clearReuseablePages() throws {
         BlazeLogger.warn("⚠️  Clearing reuseable pages pool")
+        // Not while a vacuum or a rollback to a savepoint replaces the files and the collection.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         
         try collection.exclusively {
             let previous = collection.cachedDeletedPages
