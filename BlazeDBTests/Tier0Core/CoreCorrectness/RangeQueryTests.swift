@@ -142,6 +142,40 @@ final class RangeQueryTests: XCTestCase {
         }
     }
 
+    /// Two joins in opposite directions with a writer on each side, and joins from code that already is on the queue.
+    /// They hung before.
+    func testJoinsDoNotWaitForEachOther() throws {
+        let left = try open("left"), right = try open("right")
+        for db in [left, right] {
+            let ids = (0..<50).map { _ in UUID() }
+            _ = try db.insertMany(ids.map { BlazeDataRecord(["id": .uuid($0), "other": .uuid($0)]) })
+        }
+        nonisolated(unsafe) let (a, b) = (left.collection, right.collection)
+        let end = Date().addingTimeInterval(1), group = DispatchGroup()
+        func repeatOnAThread(_ body: @escaping @Sendable () throws -> Void) {
+            DispatchQueue.global().async(group: group) {
+                while Date() < end { do { try body() } catch { XCTFail("\(error)") } }
+            }
+        }
+        for full in [false, true] {
+            for sides in [(a, b), (b, a)] {
+                nonisolated(unsafe) let (one, other) = sides
+                repeatOnAThread { _ = try one.join(with: other, on: "other", type: full ? .full : .inner) }
+                repeatOnAThread { try one.delete(id: one.insert(BlazeDataRecord(["value": .int(1)]))) }
+            }
+            // Not in both directions: two threads that hold one queue each and ask for the other cannot be helped.
+            repeatOnAThread { _ = try b.reading { try a.join(with: b, on: "other", type: full ? .full : .inner) } }
+        }
+        guard group.wait(timeout: .now() + 20) == .success else {
+            // They are never closed then, because that would wait too, and the test run with it.
+            for db in [left, right] { _ = Unmanaged.passRetained(db) }
+            return XCTFail("the joins wait for each other")
+        }
+        XCTAssertNoThrow(try a.exclusively { try a.join(with: a, on: "other").count }, "from inside a write")
+        try left.close()
+        try right.close()
+    }
+
     /// Everything here reads data that another thread changes at the same moment. All but the vector query crashed
     /// in this test before.
     func testReadingWhileAnotherThreadChangesTheSameData() throws {
@@ -171,7 +205,20 @@ final class RangeQueryTests: XCTestCase {
             // Only an empty snapshot looks at the list of records.
             try $0.delete(id: $0.insert(BlazeDataRecord(["value": .int(1)])))
         }, read: { _ = try $0.fetchAll() })
+        let left = try open("left"), right = try open("right")
+        defer { try? left.close(); try? right.close() }
+        nonisolated(unsafe) let (a, b) = (left.collection, right.collection)
+        try race("right join", write: addAndRemove, read: { _ = try a.join(with: $0.collection, on: "other", type: .right) })
+        try race("full joins in both directions", write: { _ in
+            for collection in [a, b] { try collection.delete(id: collection.insert(BlazeDataRecord(["other": .uuid(id)]))) }
+        }, read: { _ in
+            _ = try a.join(with: b, on: "other", type: .full)
+            _ = try b.join(with: a, on: "other", type: .full)
+            _ = try a.join(with: b, on: "other")
+            _ = try b.join(with: a, on: "other")
+        })
         #if !BLAZEDB_LINUX_CORE
+        try race("advancedSearch", write: addAndRemove, read: { _ = try $0.collection.advancedSearch(query: "a", in: ["text"]) })
         try race("fetchLazy", write: addAndRemove, read: { _ = try $0.collection.fetchLazy(id: id, useLazy: true) })
         try race("lazy fields", write: addAndRemove, read: { _ = try $0.collection.fetchLazyFieldRecord(id: id) })
         func switchSpatialIndex(_ db: BlazeDBClient) throws {
