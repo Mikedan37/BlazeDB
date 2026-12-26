@@ -719,6 +719,9 @@ public final class DynamicCollection {
                     try saveLayout()
                     try store.checkpoint()
                 }
+                // After a kill, nothing is only in the log any more. Until the first write the files are as complete as after
+                // a close, and that write begins a log with an id of its own.
+                store.finishWAL(catalog: metaURL)
             } catch {
                 BlazeLogger.error("Failed to load layout from disk: \(error.localizedDescription) (type: \(type(of: error)), domain: \((error as NSError).domain), code: \((error as NSError).code))")
                 BlazeLogger.error("Meta file path: \(metaURL.path), exists: \(FileManager.default.fileExists(atPath: metaURL.path))")

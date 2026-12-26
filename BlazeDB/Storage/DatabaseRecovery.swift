@@ -55,7 +55,8 @@ extension StorageLayout {
 }
 
 extension BlazeDBError {
-    /// Confirmed writes can be missing, and opening the database would hide that.
+    /// Confirmed writes can be missing, and opening the database would hide that. It says "no data" and not "no file" was
+    /// changed, because open removes the leftovers of a transaction that was finished or never began before it looks.
     /// - Parameter isComplete: The other files need no log, for example because an older copy of them was put here.
     static func incompleteLog(at url: URL, _ found: String, isComplete: Bool = false) -> BlazeDBError {
         let log = url.lastPathComponent
@@ -160,7 +161,8 @@ public struct DatabaseRecoveryReport: Sendable {
     /// Index definitions carried over from the damaged catalog. Create any others again.
     public let restoredIndexes: [String]
     /// True when the write-ahead log was missing, cut off, damaged or could not be read, or was left out because it
-    /// belongs to other files. Writes that were only in the right one are missing.
+    /// belongs to other files. Writes that were only in the right one are missing. The catalog says which log it needs, so
+    /// this is false when the catalog and the log are both missing.
     public let skippedWriteAheadLog: Bool
 }
 

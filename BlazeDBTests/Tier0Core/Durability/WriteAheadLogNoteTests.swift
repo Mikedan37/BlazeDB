@@ -117,6 +117,112 @@ final class WriteAheadLogNoteTests: XCTestCase {
         }
     }
 
+    /// A tool has a database open whose app was killed, and copies the files before its first write.
+    func testFilesCopiedAfterOpeningAKilledDatabaseAreComplete() throws {
+        for changes in [20, 100] {  // With records in the log, and right after a checkpoint.
+            let name = "app\(changes)", copy = "copy\(changes)", killed = try open(name)
+            try insert(0..<changes, into: killed)
+            killed.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(killed) {
+                let db = try open(name)
+                XCTAssertEqual(note(name)?.isNeeded, false)
+                XCTAssertEqual(try Data(contentsOf: url(name, "wal")).count, 0)
+                for ext in ["blazedb", "meta", "salt"] { try FileManager.default.copyItem(at: url(name, ext), to: url(copy, ext)) }
+                try insert(changes..<changes + 1, into: db)
+                XCTAssertEqual(note(name)?.isNeeded, true)
+                try db.close()
+                assertHolds(0..<changes, copy)
+            }
+        }
+    }
+
+    /// 2.8.2 refuses a log that has a start, and has to open the files after a close and after `persist()`.
+    func testNoStartOfTheLogIsLeft() throws {
+        func logSize(_ name: String) throws -> Int { try Data(contentsOf: url(name, "wal")).count }
+        let db = try open()
+        try insert(0..<10, into: db)
+        let _: Int = try db.vacuum()
+        XCTAssertEqual(try logSize("app"), 0, "after vacuum()")
+        try insert(10..<12, into: db)
+        try db.persist()
+        XCTAssertEqual(try logSize("app"), 0, "after persist()")
+        try insert(12..<13, into: db)
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            _ = try BlazeDBClient.recoverDatabase(at: url("app", "blazedb"), password: "Log-Note-2026!", to: url("saved", "blazedb"))
+            for name in ["app", "saved"] {
+                assertHolds(0..<13, name)
+                XCTAssertEqual(try logSize(name), 0, name)
+            }
+        }
+    }
+
+    /// A rollback to a savepoint goes on with the id of the log it removed, but only until the transaction ends. A later log
+    /// with that id would be taken for the one of an older copy, or for the undone one.
+    func testALaterLogOfTheSessionHasAnIdOfItsOwn() throws {
+        for (rollsBack, writesAfter, persists) in [(false, true, true), (true, true, true), (true, false, true), (true, false, false)] {
+            let what = "rollback \(rollsBack), writes after it \(writesAfter), persist \(persists)"
+            let name = "app-\(rollsBack)-\(writesAfter)-\(persists)", copy = "copy-" + name, db = try open(name)
+            try insert(0..<5, into: db)
+            try db.beginTransaction()
+            try insert(5..<6, into: db)
+            try db.savepoint("half")
+            if rollsBack { try db.rollbackToSavepoint("half") }
+            if writesAfter { try insert(6..<7, into: db) }
+            try db.commitTransaction()
+            if persists { try db.persist() }
+            for ext in ["blazedb", "meta", "salt"] { try FileManager.default.copyItem(at: url(name, ext), to: url(copy, ext)) }
+            try insert(7..<20, into: db)
+            db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(db) {
+                try FileManager.default.copyItem(at: url(name, "wal"), to: url(copy, "wal"))
+                XCTAssertThrowsError(try open(copy), what) { XCTAssertTrue("\($0)".contains("belongs to other files"), "\(what): \($0)") }
+                let again = try open(name)
+                XCTAssertEqual(try numbers(again), Array(0..<6) + (writesAfter ? [6] : []) + Array(7..<20), what)
+                try again.close()
+            }
+        }
+    }
+
+    /// Threads write, save and copy at the same time. Then the process is killed.
+    func testPersistNextToEverythingElse() throws {
+        let db = try open(), lock = NSLock(), group = DispatchGroup(), folder = folder!
+        nonisolated(unsafe) var confirmed: [Int] = [], problems: [String] = [], copies: [(String, [Int])] = []
+        func run(_ times: Int, _ what: String, _ work: @escaping (Int) throws -> Void) {
+            DispatchQueue.global().async(group: group) {
+                for n in 0..<times { do { try work(n) } catch { lock.withLock { problems.append("\(what): \(error)") } } }
+            }
+        }
+        for thread in 0..<2 {
+            run(60, "insert") { n in
+                _ = try db.insert(BlazeDataRecord(["n": .int(thread * 1_000 + n)]))
+                lock.withLock { confirmed.append(thread * 1_000 + n) }
+            }
+        }
+        run(60, "persist") { _ in try db.persist() }
+        run(60, "save") { _ in try db.clearReuseablePages() }
+        run(8, "backup") { n in
+            let before = lock.withLock { confirmed }
+            let _: BackupStats = try db.backup(to: folder.appendingPathComponent("backup\(n).blazedb"))
+            lock.withLock { copies.append(("backup\(n)", before)) }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 90), .success, "hangs")
+        XCTAssertEqual(problems, [])
+        XCTAssertEqual(confirmed.count, 120)
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            let again = try open()
+            XCTAssertEqual(try numbers(again), confirmed.sorted())
+            try again.close()
+            XCTAssertEqual(copies.count, 8)
+            for (name, before) in copies {
+                let copy = try open(name)
+                XCTAssertTrue(Set(before).isSubset(of: Set(try numbers(copy))), name)
+                try copy.close()
+            }
+        }
+    }
+
     /// Another thread can write a page for an open MVCC transaction after the checkpoint of `persist()`, and before its last
     /// step. The page waits in the log for its commit.
     func testPersistKeepsPagesThatWaitForTheirCommit() throws {
@@ -447,6 +553,23 @@ final class WriteAheadLogNoteTests: XCTestCase {
             let before = try files()
             XCTAssertThrowsError(try open())
             XCTAssertEqual(try files(), before)
+        }
+    }
+
+    /// Only the data file is gone. The log has the latest records, but not those that the catalog lists.
+    func testAMissingDataFileIsRefusedAlsoWithRecordsInTheLog() throws {
+        let first = try open()
+        try insert(0..<20, into: first)
+        try first.close()
+        let db = try open()
+        try insert(20..<23, into: db)
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            try FileManager.default.removeItem(at: url("app", "blazedb"))
+            for _ in 0..<2 {
+                XCTAssertThrowsError(try open()) { XCTAssertTrue("\($0)".contains("the data file is missing"), "\($0)") }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: url("app", "blazedb").path))
+            }
         }
     }
 

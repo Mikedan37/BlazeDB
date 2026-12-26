@@ -651,8 +651,8 @@ extension BlazeDBClient {
     /// copy, so the backup itself is not changed, and keeps one record in memory at a time.
     ///
     /// - Parameter url: Backup file URL
-    /// - Returns: False if a file is missing, the backup belongs to a database with another key, or a record
-    ///   cannot be read
+    /// - Returns: False if a file is missing, the backup belongs to a database with another key, a record
+    ///   cannot be read, or the files are a copy of a database that was not closed
     /// - Throws: An error if the backup could not be checked, for example because the disk is full
     ///
     /// ## Example

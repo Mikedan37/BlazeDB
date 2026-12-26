@@ -664,10 +664,12 @@ public final class PageStore: @unchecked Sendable {
             throw BlazeDBError.incompleteLog(at: wal.logURL, "the write-ahead log is cut off or damaged before the end of what was confirmed")
         }
         let entries = commits.flatMap(\.pages)
+        // Without a catalog, for example in a recovery, nothing refers to the start of the log.
+        func empty() throws { if catalogOwnsWAL { try wal.clear() } else { try wal.clearCompletely() } }
         guard !entries.isEmpty else {
             // Nothing was committed. Drop a torn tail, or the next commit lands behind it and
             // the replay after that sees damage in the middle of the log.
-            if wal.getStats().logFileSize > 0 { try wal.clear() }
+            if wal.getStats().logFileSize > 0 || (!catalogOwnsWAL && wal.id != nil) { try empty() }
             return
         }
 
@@ -742,7 +744,7 @@ public final class PageStore: @unchecked Sendable {
             try wal.cutTornTail()
             return
         }
-        try wal.clear()
+        try empty()
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (legacy)")
     }
 
@@ -1665,13 +1667,18 @@ public final class PageStore: @unchecked Sendable {
         queue.sync(flags: .barrier) { wal?.detachFromCatalog() }
     }
 
+    /// Call it at the end of a transaction. See `undoneID` in the WAL.
+    internal func forgetUndoneWAL() {
+        queue.sync(flags: .barrier) { wal?.undoneID = nil }
+    }
+
     /// Before the first record, which does this itself otherwise.
     internal func giveWALAnID() throws {
         try queue.sync(flags: .barrier) { try wal?.enterInCatalog() }
     }
 
-    /// After a checkpoint: has the catalog note that it needs no WAL, and empties the WAL with its start. The other files
-    /// are then a complete copy, until the next write.
+    /// After a checkpoint, or on open: has the catalog note that it needs no WAL, and empties the WAL with its start. The
+    /// other files are then a complete copy, until the next write. Does nothing while the WAL has records.
     internal func finishWAL(catalog url: URL) {
         queue.sync(flags: .barrier) {
             // Pages of an open MVCC transaction are in the WAL again after a checkpoint.

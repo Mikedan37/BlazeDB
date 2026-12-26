@@ -591,20 +591,28 @@ final class MissingWriteAheadLogTests: XCTestCase {
         try assertRefused(both, "both blocks", saying: "at its start")
     }
 
-    /// Most apps are killed, not closed. The next session goes on with the same log and saves no catalog for it.
-    func testTheLogKeepsItsIdOverManyKills() throws {
-        var model: Model = [:], ids: Set<UUID> = []
+    /// Most apps are killed, not closed. Every session has a log with an id of its own, so the log of an earlier one is
+    /// refused: somebody follows the error for a missing log, and puts the wrong one back.
+    func testEverySessionHasALogOfItsOwn() throws {
+        var model: Model = [:], ids: Set<UUID> = [], earlier: Data?
         for n in 0..<8 {
             let db = try open()
             XCTAssertEqual(try values(db), model)
-            let catalog = try files()["meta"]
             model[try db.insert(record(n))] = n
-            if n > 0 { XCTAssertEqual(try files()["meta"], catalog, "the first write changed the catalog again") }
             ids.insert(try XCTUnwrap(db.collection.store.wal?.id))
             db.collection.store.simulateCrashForTests()
-            try withExtendedLifetime(db) { assertOpens(try files(), with: model, "kill \(n)", times: 1) }
+            try withExtendedLifetime(db) {
+                var files = try self.files()
+                assertOpens(files, with: model, "kill \(n)", times: 1)
+                let log = files["wal"]
+                if let earlier {
+                    files["wal"] = earlier
+                    try assertRefused(files, "the log of the session before", saying: "belongs to other files")
+                }
+                earlier = log
+            }
         }
-        XCTAssertEqual(ids.count, 1)
+        XCTAssertEqual(ids.count, 8)
     }
 
     func testSizesDoNotCountTheStart() throws {

@@ -9,8 +9,8 @@
 //
 //  The note is one of these:
 //    needed   From before the first record of a session is written. The log has to be there.
-//    unused   After a clean close, which leaves everything in the other files, and in a backup. A log can be missing. One
-//             with another id belongs to other files, and must not be replayed over these.
+//    unused   While everything is in the other files: after a close or persist(), after open until the first write, and in a
+//             backup. A log can be missing. One with another id belongs to other files, and must not be replayed over these.
 //    undone   In the copies that a rollback puts back. What the log with this id holds was undone. This version removes
 //             the log when it puts the copy back. 2.8.2 does not, and then refuses the log. No later session writes to a
 //             log with this id.

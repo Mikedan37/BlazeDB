@@ -109,8 +109,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// The catalog on disk may say so, because only the sync of the note failed.
     private var mayBeInCatalog = false
     /// The id for the log after a rollback to a savepoint. It goes on for the one that was removed, because the copy that
-    /// takes back the whole transaction names that one. Never in a later session: the writes in this log are not undone.
-    private var undoneID: UUID?
+    /// takes back the whole transaction names that one. Nil after the transaction: the writes in later logs are not undone.
+    var undoneID: UUID?
 
     /// Open (or create) the WAL file.
     init(logURL: URL) throws {
@@ -330,7 +330,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// - Parameter log: Nil when the catalog says nothing about a log. A log with an id has records only once its catalog
     ///   says so, and then belongs to other files.
     ///
-    /// Not noticed: a log of the same database from an earlier moment. It keeps its id when the process is killed.
+    /// Not noticed: a log from an earlier moment of the same session. Every session, and every `persist()`, begins a log
+    /// with an id of its own.
     static func requireFile(at url: URL, for log: CatalogLog?) throws {
         let isNeeded = log?.isNeeded ?? false
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -1021,6 +1022,6 @@ internal final class WriteAheadLog: @unchecked Sendable {
 public struct WALStats: Sendable, Codable {
     public let pendingWrites: Int
     public let lastCheckpoint: Date
-    /// Bytes of records. The start of the file, which is always there, does not count.
+    /// Bytes of records. The id and the mark at the start of the file do not count.
     public let logFileSize: Int64
 }

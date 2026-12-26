@@ -352,8 +352,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         do {
             let layout = try verifiedLayout
                 ?? StorageLayout.loadSecure(from: metaURL, signingKey: key, password: password, salt: kdfSalt)
-            let hasPages = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
-                || WriteAheadLog.recordBytes(at: fileURL.deletingPathExtension().appendingPathExtension("wal")) > 0
+            // An empty data file is fine while the log has everything. A missing one never is: open creates it before the catalog.
+            let dataSize = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.intValue
+            let hasPages = dataSize.map { $0 > 0 || WriteAheadLog.recordBytes(at: fileURL.deletingPathExtension().appendingPathExtension("wal")) > 0 } ?? false
             guard layout.indexMap.isEmpty || hasPages else {
                 throw BlazeDBError.corruptedData(
                     location: fileURL.path,
@@ -1913,6 +1914,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// Useful when you need to ensure data is persisted before critical operations
     ///
     /// Outside a transaction, the `.blazedb`, `.meta` and `.salt` files are a complete copy after it, until the next write.
+    /// The exception is a `.meta` file that is write protected. `backup(to:)` always makes a complete copy.
     public func persist() throws {
         try persist(keepingLog: false)
     }
@@ -2538,6 +2540,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     private func clearInMemoryTransactionState() {
         endAllSavepoints()
         if transactionIndexMapSnapshot != nil { uncommittedRows.end() }
+        collection.store.forgetUndoneWAL()
         transactionIndexMapSnapshot = nil
         transactionRecordSnapshot = nil
         transactionSecondaryIndexesSnapshot = nil
