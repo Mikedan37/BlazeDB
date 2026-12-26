@@ -34,6 +34,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Fixed
 
+- **Opening a database and saving its catalog no longer collect memory in programs without an autorelease pool**, such as command line tools or a long loop on the main thread. About five temporary objects per record stayed behind with every open, and three with every save of the catalog, until the caller's pool ended. 2.8.2 is affected as well.
 - **Typed queries work on iOS and tvOS 15.0 to 16.3 and on watchOS 8.0 to 9.3.** `where(\.title, equals:)`, `orderBy(\.title)` and the graph axes with key paths found nothing there, without an error, because those systems do not give the name of a key path.
 - **Dumps (`export(to:)`) that hold text like a UUID or a date can be restored, and the text stays the same.** `BlazeDBImporter` refused them with "Header hash mismatch - dump may be tampered", also in 2.8.2, although nothing was wrong with them. This includes dumps that 2.8.2 wrote. In untyped records, text spelled exactly as BlazeDB writes a UUID (`550E8400-E29B-41D4-A716-446655440000`) or a date (`2026-12-24T10:00:00Z`) still comes back as one.
 - Restoring a dump no longer changes numbers in arrays. In 2.8.2, `[1703371234567]` came back as an unrelated number.

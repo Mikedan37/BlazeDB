@@ -459,8 +459,17 @@ extension StorageLayout {
 
         // Step 2: Re-serialize via JSONSerialization with sorted keys, which applies
         // recursively across nested dictionaries to produce canonical bytes.
-        let object = try JSONSerialization.jsonObject(with: raw, options: [])
-        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        func sortedKeys() throws -> Data {
+            let object = try JSONSerialization.jsonObject(with: raw, options: [])
+            return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        }
+        #if canImport(ObjectiveC)
+        // Foundation leaves several autoreleased objects per record behind. They must not wait for the caller's
+        // pool: a command line tool or a loop on the main thread may not drain one for the life of the process.
+        return try autoreleasepool { try sortedKeys() }
+        #else
+        return try sortedKeys()
+        #endif
     }
     
     /// Secure storage layout with HMAC signature
