@@ -408,12 +408,12 @@ struct StorageLayout: Codable {
         from container: KeyedDecodingContainer<CodingKeys>
     ) -> [String: [String]] {
         if let decoded = try? container.decode([String: [String]].self, forKey: .secondaryIndexDefinitions) {
-            return decoded
+            return fieldOrderFromNames(decoded)
         }
         if let canonical = try? container.decode([CanonicalKVEntry<[String]>].self, forKey: .secondaryIndexDefinitions) {
-            return canonical.reduce(into: [String: [String]]()) { acc, entry in
+            return fieldOrderFromNames(canonical.reduce(into: [:]) { acc, entry in
                 acc[entry.key] = entry.value
-            }
+            })
         }
         return [:]
     }
