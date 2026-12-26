@@ -204,7 +204,7 @@ private enum OverflowCrashHook: String {
 
 extension PageStore {
     private static func activeOverflowCrashHook() -> OverflowCrashHook? {
-        guard let raw = ProcessInfo.processInfo.environment["BLAZEDB_OVERFLOW_CRASH_HOOK"] else {
+        guard let raw = environmentVariable("BLAZEDB_OVERFLOW_CRASH_HOOK") else {
             return nil
         }
         return OverflowCrashHook(rawValue: raw)
