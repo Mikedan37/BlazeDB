@@ -251,14 +251,23 @@ extension BlazeDBClient {
         do {
             try collection.close()
             try replaceFiles(withDatabaseAt: url)
-            collection = try reopenedCollection()
+            let reopened = try reopenedCollection()
+            try reopened.takeOverMemoryOnlyIndexes(of: collection)
+            collection = reopened
         } catch {
             BlazeLogger.error("Restore failed, putting the previous database back: \(error)")
             try restoreDurableTransactionBackup()
-            collection = try reopenedCollection()
+            let reopened = try reopenedCollection()
+            try reopened.takeOverMemoryOnlyIndexes(of: collection)
+            collection = reopened
             throw error
         }
-        clearDurableTransactionArtifacts()
+        do {
+            try clearDurableTransactionArtifacts()
+        } catch {
+            requireReopen()
+            throw error
+        }
         QueryCache.shared.clearAll()
         
         BlazeLogger.info("Database restored from backup")

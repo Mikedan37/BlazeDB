@@ -305,6 +305,7 @@ extension BlazeDBClient {
                 )
                 reopened.mvccEnabled = collection.mvccEnabled
                 reopened.resyncMVCCWithCatalog()
+                try reopened.takeOverMemoryOnlyIndexes(of: collection)
                 self.collection = reopened
             }
             

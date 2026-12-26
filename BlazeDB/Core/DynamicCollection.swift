@@ -174,6 +174,86 @@ public final class DynamicCollection {
     }
     internal var fieldTypes: [String: String] = [:]
 
+    /// What a transaction can change besides the records, their pages and the entries of their indexes.
+    internal struct CatalogSettings {
+        let metaData: [String: BlazeDocumentField]
+        let fieldTypes: [String: String]
+        let secondaryIndexDefinitions: [String: [String]]
+        let searchIndexedFields: [String]
+        let spatialIndexedFields: (latField: String, lonField: String)?
+        let vectorIndexedField: String?
+    }
+
+    /// After setting it, call `refillSearchSpatialAndVectorIndexes`.
+    internal var catalogSettings: CatalogSettings {
+        get {
+            CatalogSettings(metaData: metaData, fieldTypes: fieldTypes, secondaryIndexDefinitions: secondaryIndexDefinitions,
+                            searchIndexedFields: cachedSearchIndexedFields, spatialIndexedFields: cachedSpatialIndexedFields,
+                            vectorIndexedField: cachedVectorIndexedField)
+        }
+        set {
+            metaData = newValue.metaData
+            fieldTypes = newValue.fieldTypes
+            secondaryIndexDefinitions = newValue.secondaryIndexDefinitions
+            cachedSearchIndexedFields = newValue.searchIndexedFields
+            cachedSpatialIndexedFields = newValue.spatialIndexedFields
+            cachedVectorIndexedField = newValue.vectorIndexedField
+        }
+    }
+
+    /// Builds the ones that are switched on from `records`, and drops the others. Call it as a writer.
+    internal func refillSearchSpatialAndVectorIndexes(from records: [BlazeDataRecord]) {
+        if cachedSearchIndexedFields.isEmpty {
+            cachedSearchIndex = nil
+        } else {
+            let search = InvertedIndex()
+            search.indexRecords(records, fields: cachedSearchIndexedFields)
+            cachedSearchIndex = search
+        }
+        #if !BLAZEDB_LINUX_CORE
+        if let (latField, lonField) = cachedSpatialIndexedFields {
+            let spatial = SpatialIndex()
+            spatial.enable(on: latField, lonField: lonField)
+            // One by one, each would count the whole tree again.
+            spatial.indexRecords(records)
+            cachedSpatialIndex = spatial
+        } else {
+            cachedSpatialIndex = nil
+        }
+        if let field = cachedVectorIndexedField {
+            let vectors = VectorIndex()
+            for record in records {
+                guard let id = record.storage["id"]?.uuidValue, let vector = extractVector(from: record, fieldName: field) else { continue }
+                vectors.insert(vector, id: id)
+            }
+            _vectorIndex = vectors
+        } else {
+            _vectorIndex = nil
+        }
+        #endif
+    }
+
+    /// Range, spatial and vector indexes live only in memory. A collection that replaces another one, because its files
+    /// were replaced, has to build them again. Without the spatial index, location queries look for other field names
+    /// and find nothing.
+    internal func takeOverMemoryOnlyIndexes(of old: DynamicCollection) throws {
+        let (rangeFields, spatialFields, vectorField) = old.exclusively {
+            (old.btreeIndexManager.indexNames, old.cachedSpatialIndexedFields, old.cachedVectorIndexedField)
+        }
+        guard !rangeFields.isEmpty || spatialFields != nil || vectorField != nil else { return }
+        try exclusively {
+            let records = try _readAllNoSync().records
+            for field in rangeFields { _ = btreeIndexManager.getOrCreateIndex(for: field) }
+            for record in records {
+                guard let id = record.storage["id"]?.uuidValue else { continue }
+                btreeIndexManager.indexRecord(id: id, fields: record.storage)
+            }
+            cachedSpatialIndexedFields = spatialFields
+            cachedVectorIndexedField = vectorField
+            refillSearchSpatialAndVectorIndexes(from: records)
+        }
+    }
+
     private let queueKey = DispatchSpecificKey<Void>()
 
     /// Runs `body` as a writer. Safe to call from code that is already on `queue`.
@@ -183,7 +263,8 @@ public final class DynamicCollection {
     }
 
     /// Runs `body` as a reader. Writes change the catalog and the indexes on `queue`, and reading them anywhere else
-    /// at that moment can crash. Safe to call from code that is already on `queue`.
+    /// at that moment can crash. Safe to call from code that is already on `queue`, but only on the same thread: inside
+    /// `concurrentPerform` or on another thread it waits for a writer, which can wait for the caller.
     internal func reading<T>(_ body: () throws -> T) rethrows -> T {
         if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
         return try queue.sync(execute: body)
@@ -192,6 +273,21 @@ public final class DynamicCollection {
     // Track whether layout signature verification succeeded (`internal` for init recovery helper in extension file)
     internal var layoutSignatureVerified: Bool = true
     private var closed: Bool = false
+    /// The next open can put the backup of a transaction back, so nothing may be read as current or saved any more.
+    private var needsReopen = false
+
+    internal func requireReopen() {
+        exclusively {
+            needsReopen = true
+            // Nothing to save on close, and reads take the path that checks `needsReopen`.
+            unsavedChanges = 0
+            mvccEnabled = false
+            recordCache.clear()
+        }
+        #if !BLAZEDB_LINUX_CORE
+        clearFetchAllCache()
+        #endif
+    }
     
     /// Runs one write operation. When it throws, the pages it logged so far are taken back, or the
     /// next commit would include them and recovery would find records the caller was told failed.
@@ -1663,6 +1759,18 @@ public final class DynamicCollection {
             }
         }
 
+        /// Removes the id from the secondary and B-tree indexes. Call it as a writer, before the record
+        /// leaves indexMap and its pages, which the fetch needs.
+        private func removeFromIndexes(id: UUID, record: BlazeDataRecord?) {
+            // `record` was read before this write, so the secondary indexes can have the id
+            // under newer values. With such indexes it is only the fallback for the stored record.
+            let known = secondaryIndexes.isEmpty ? record : nil
+            if let recordToDeindex = known ?? (try? _fetchNoSync(id: id)) ?? record {
+                removeFromSecondaryIndexes(id: id, record: recordToDeindex)
+                btreeIndexManager.deindexRecord(id: id, fields: recordToDeindex.storage)
+            }
+        }
+
         internal func _deleteNoSync(id: UUID, record: BlazeDataRecord? = nil) throws {
             // Capture a snapshot of indexMap to avoid concurrent modification issues
             // This prevents crashes when indexMap is being modified by other threads
@@ -1680,14 +1788,7 @@ public final class DynamicCollection {
             
             do {
                 // Remove from all indexes (persisting mutations)
-                // OPTIMIZATION: Only fetch record if we have indexes to update
-                let recordToUse = record ?? (try? _fetchNoSync(id: id))
-                
-                if let record = recordToUse {
-                    removeFromSecondaryIndexes(id: id, record: record)
-                    // Deindex from B-tree indexes
-                    btreeIndexManager.deindexRecord(id: id, fields: record.storage)
-                }
+                removeFromIndexes(id: id, record: record)
                 
                 // OPTIMIZATION: Batch delete all pages in a single sync block to reduce overhead
                 // Delete all pages in overflow chain
@@ -1784,14 +1885,7 @@ public final class DynamicCollection {
                     // Trigger automatic GC (Phase 4)
                     gcManager.onTransactionCommit()
                     
-                    // Remove from the indexes before removing from indexMap, which the fetch needs.
-                    // `record` was read before this write, so the secondary indexes can have the id
-                    // under newer values. With such indexes it is only the fallback for the stored record.
-                    let known = secondaryIndexes.isEmpty ? record : nil
-                    if let recordToDeindex = known ?? (try? _fetchNoSync(id: id)) ?? record {
-                        removeFromSecondaryIndexes(id: id, record: recordToDeindex)
-                        btreeIndexManager.deindexRecord(id: id, fields: recordToDeindex.storage)
-                    }
+                    removeFromIndexes(id: id, record: record)
                     
                     // Update indexMap (remove from index)
                     let removedPages = indexMap.removeValue(forKey: id)
@@ -1965,6 +2059,9 @@ public final class DynamicCollection {
             guard !closed else {
                 throw BlazeDBError.transactionFailed("The database was closed or replaced by vacuum() during this read")
             }
+            guard !needsReopen else {
+                throw BlazeDBError.transactionFailed("The last transaction could not be finished; close and reopen the database before continuing")
+            }
         }
 
         // Synchronous vacuum closes the store while it already owns this queue. Release the
@@ -2028,6 +2125,7 @@ public final class DynamicCollection {
         }
 
         internal func saveLayout() throws {
+            try requireOpen()
             guard layoutSignatureVerified else {
                 let reason = "Cannot save layout because signature verification failed. Open database with correct password."
                 BlazeLogger.error("💾 [SAVELAYOUT] \(reason)")
@@ -2539,7 +2637,7 @@ public final class DynamicCollection {
         /// - Parameter ids: Array of UUIDs to fetch
         /// - Returns: Dictionary mapping UUID to record (nil for missing records)
         public func fetchBatch(ids: [UUID]) throws -> [UUID: BlazeDataRecord] {
-            let records = try queue.sync {
+            let records = try reading {
                 try requireOpen()
                 return try RecordReadReport(reading: Set(ids).filter { indexMap[$0] != nil }, with: _fetchNoSync).readableRecords()
             }
@@ -2581,122 +2679,122 @@ public final class DynamicCollection {
         ///   - primaryKey: Field name in the other collection to match against (typically "id")
         ///   - type: Type of join (inner, left, right, full)
         /// - Returns: Array of joined records
-        /// - Note: Uses batch fetching for optimal performance (O(N+M) not O(N*M))
+        /// - Note: Uses batch fetching for optimal performance (O(N+M) not O(N*M)). The two sides are read one after the
+        ///   other, so a write that comes in between can show in one of them only.
         public func join(
             with other: DynamicCollection,
             on foreignKey: String,
             equals primaryKey: String = "id",
             type: JoinType = .inner
         ) throws -> [JoinedRecord] {
-            return try queue.sync {
-                BlazeLogger.debug("Performing \(type) join on \(foreignKey) = \(primaryKey)")
+            BlazeLogger.debug("Performing \(type) join on \(foreignKey) = \(primaryKey)")
+            
+            // Step 1: Fetch all records from left (this) collection. This leaves its queue before the other one is read:
+            // two joins in opposite directions could otherwise wait for each other while something writes to both.
+            let leftRecords = try reading { try _fetchAllNoSync() }
+            
+            // Step 2: Determine what to fetch from right collection
+            let rightRecords: [UUID: BlazeDataRecord]
+            
+            if type == .right || type == .full {
+                // For RIGHT/FULL joins, fetch ALL right records
+                let allRightRecords = try other.reading { try other._fetchAllNoSync() }
                 
-                // Step 1: Fetch all records from left (this) collection
-                let leftRecords = try _fetchAllNoSync()
-                
-                // Step 2: Determine what to fetch from right collection
-                let rightRecords: [UUID: BlazeDataRecord]
-                
-                if type == .right || type == .full {
-                    // For RIGHT/FULL joins, fetch ALL right records
-                    let allRightRecords = try other._fetchAllNoSync()
-                    
-                    // Build dictionary, handling potential duplicates
-                    var tempDict: [UUID: BlazeDataRecord] = [:]
-                    for record in allRightRecords {
-                        guard let id = record.storage["id"]?.uuidValue else { continue }
-                        // If duplicate, keep the first one (or use uniquingKeysWith to keep last)
-                        if tempDict[id] == nil {
-                            tempDict[id] = record
-                        } else {
-                            BlazeLogger.warn("Duplicate ID \(id) found in right collection during join - using first occurrence")
-                        }
+                // Build dictionary, handling potential duplicates
+                var tempDict: [UUID: BlazeDataRecord] = [:]
+                for record in allRightRecords {
+                    guard let id = record.storage["id"]?.uuidValue else { continue }
+                    // If duplicate, keep the first one (or use uniquingKeysWith to keep last)
+                    if tempDict[id] == nil {
+                        tempDict[id] = record
+                    } else {
+                        BlazeLogger.warn("Duplicate ID \(id) found in right collection during join - using first occurrence")
                     }
-                    rightRecords = tempDict
-                    BlazeLogger.debug("Fetched ALL \(rightRecords.count) right records for \(type) join")
-                } else {
-                    // For INNER/LEFT joins, only fetch right records with matching foreign keys
-                    let foreignKeyValues = Set(leftRecords.compactMap { record -> UUID? in
-                        guard let field = record.storage[foreignKey] else { return nil }
-                        
-                        // Support both UUID and String representations
-                        switch field {
-                        case .uuid(let uuid):
-                            return uuid
-                        case .string(let str):
-                            return UUID(uuidString: str)
-                        default:
-                            return nil
-                        }
-                    })
-                    
-                    BlazeLogger.debug("Collected \(foreignKeyValues.count) unique foreign key values for batch fetch")
-                    
-                    // Batch fetch from right collection
-                    rightRecords = try other.fetchBatch(ids: Array(foreignKeyValues))
                 }
-                
-                // Step 4: Build joined results based on join type
-                var results: [JoinedRecord] = []
-                var matchedRightIDs = Set<UUID>()
-                
-                for leftRecord in leftRecords {
-                    guard let field = leftRecord.storage[foreignKey] else {
-                        // No foreign key in left record
-                        if type == .left || type == .full {
-                            results.append(JoinedRecord(left: leftRecord, right: nil))
-                        }
-                        continue
-                    }
+                rightRecords = tempDict
+                BlazeLogger.debug("Fetched ALL \(rightRecords.count) right records for \(type) join")
+            } else {
+                // For INNER/LEFT joins, only fetch right records with matching foreign keys
+                let foreignKeyValues = Set(leftRecords.compactMap { record -> UUID? in
+                    guard let field = record.storage[foreignKey] else { return nil }
                     
-                    // Extract foreign key value
-                    let foreignKeyValue: UUID?
+                    // Support both UUID and String representations
                     switch field {
                     case .uuid(let uuid):
-                        foreignKeyValue = uuid
+                        return uuid
                     case .string(let str):
-                        foreignKeyValue = UUID(uuidString: str)
+                        return UUID(uuidString: str)
                     default:
-                        foreignKeyValue = nil
+                        return nil
                     }
-                    
-                    guard let fkValue = foreignKeyValue else {
-                        if type == .left || type == .full {
-                            results.append(JoinedRecord(left: leftRecord, right: nil))
-                        }
-                        continue
-                    }
-                    
-                    // Look up right record
-                    if let rightRecord = rightRecords[fkValue] {
-                        // Match found!
-                        results.append(JoinedRecord(left: leftRecord, right: rightRecord))
-                        matchedRightIDs.insert(fkValue)
-                    } else {
-                        // No match
-                        if type == .left || type == .full {
-                            results.append(JoinedRecord(left: leftRecord, right: nil))
-                        }
-                    }
-                }
+                })
                 
-                // Step 5: For right/full joins, add unmatched right records
-                if type == .right || type == .full {
-                    BlazeLogger.debug("Adding unmatched right records. Total right: \(rightRecords.count), Matched: \(matchedRightIDs.count)")
-                    for (rightID, rightRecord) in rightRecords {
-                        if !matchedRightIDs.contains(rightID) {
-                            // Create empty left record for unmatched right
-                            let emptyLeft = BlazeDataRecord([:])
-                            results.append(JoinedRecord(left: emptyLeft, right: rightRecord))
-                            BlazeLogger.debug("Added unmatched right record: \(rightID)")
-                        }
-                    }
-                }
+                BlazeLogger.debug("Collected \(foreignKeyValues.count) unique foreign key values for batch fetch")
                 
-                BlazeLogger.info("Join complete: \(results.count) results from \(leftRecords.count) left × \(rightRecords.count) right")
-                
-                return results
+                // Batch fetch from right collection
+                rightRecords = try other.fetchBatch(ids: Array(foreignKeyValues))
             }
+            
+            // Step 4: Build joined results based on join type
+            var results: [JoinedRecord] = []
+            var matchedRightIDs = Set<UUID>()
+            
+            for leftRecord in leftRecords {
+                guard let field = leftRecord.storage[foreignKey] else {
+                    // No foreign key in left record
+                    if type == .left || type == .full {
+                        results.append(JoinedRecord(left: leftRecord, right: nil))
+                    }
+                    continue
+                }
+                
+                // Extract foreign key value
+                let foreignKeyValue: UUID?
+                switch field {
+                case .uuid(let uuid):
+                    foreignKeyValue = uuid
+                case .string(let str):
+                    foreignKeyValue = UUID(uuidString: str)
+                default:
+                    foreignKeyValue = nil
+                }
+                
+                guard let fkValue = foreignKeyValue else {
+                    if type == .left || type == .full {
+                        results.append(JoinedRecord(left: leftRecord, right: nil))
+                    }
+                    continue
+                }
+                
+                // Look up right record
+                if let rightRecord = rightRecords[fkValue] {
+                    // Match found!
+                    results.append(JoinedRecord(left: leftRecord, right: rightRecord))
+                    matchedRightIDs.insert(fkValue)
+                } else {
+                    // No match
+                    if type == .left || type == .full {
+                        results.append(JoinedRecord(left: leftRecord, right: nil))
+                    }
+                }
+            }
+            
+            // Step 5: For right/full joins, add unmatched right records
+            if type == .right || type == .full {
+                BlazeLogger.debug("Adding unmatched right records. Total right: \(rightRecords.count), Matched: \(matchedRightIDs.count)")
+                for (rightID, rightRecord) in rightRecords {
+                    if !matchedRightIDs.contains(rightID) {
+                        // Create empty left record for unmatched right
+                        let emptyLeft = BlazeDataRecord([:])
+                        results.append(JoinedRecord(left: emptyLeft, right: rightRecord))
+                        BlazeLogger.debug("Added unmatched right record: \(rightID)")
+                    }
+                }
+            }
+            
+            BlazeLogger.info("Join complete: \(results.count) results from \(leftRecords.count) left × \(rightRecords.count) right")
+            
+            return results
         }
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
