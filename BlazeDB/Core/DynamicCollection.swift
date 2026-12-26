@@ -376,14 +376,8 @@ public final class DynamicCollection {
     /// `vacuum()` builds only the indexes that have one.
     private func addMissingIndexDefinitions() {
         for (name, entries) in secondaryIndexes where secondaryIndexDefinitions[name] == nil {
-            secondaryIndexDefinitions[name] = Self.fields(ofIndex: name, oneOfItsKeys: entries.keys.first)
+            secondaryIndexDefinitions[name] = store.fields(ofIndex: name, entries: entries, indexMap: indexMap)
         }
-    }
-
-    /// The name of an index has its fields, joined with a plus. A single field can have a plus in its name too, but the
-    /// keys of its index have only one part.
-    internal static func fields(ofIndex name: String, oneOfItsKeys key: CompoundIndexKey?) -> [String] {
-        key?.components.count == 1 ? [name] : name.components(separatedBy: "+")
     }
 
     internal func loadLayoutForMutation() throws -> StorageLayout {

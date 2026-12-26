@@ -66,6 +66,44 @@ final class VacuumSecondaryIndexTests: XCTestCase {
         }
     }
 
+    /// A record without one of the two fields gets a key with one part when open fills the index. Such keys do not
+    /// make it an index on one field.
+    func testAnIndexOnTwoFieldsKeepsThemWithIncompleteRecords() throws {
+        func open() throws -> BlazeDBClient { try BlazeDBClient(name: "vacuum-secondary-index", fileURL: databaseURL, password: password) }
+        func found(_ db: BlazeDBClient) throws -> Int {
+            try db.collection.fetch(byIndexedFields: ["status", "area"], values: ["open", "west"]).count
+        }
+        let complete = BlazeDataRecord(["status": .string("open"), "area": .string("west")])
+        var db = try open()
+        for number in 0..<3 { _ = try db.insert(BlazeDataRecord(["status": .string("open \(number)")])) }
+        try db.createIndex(on: ["status", "area"])
+        try db.close()
+        db = try open()
+        XCTAssertEqual(db.collection.secondaryIndexes["status+area"]?.keys.map(\.components.count), [1, 1, 1])
+        var layout = db.collection.mutationLayoutFromMemory()
+        layout.secondaryIndexDefinitions = [:]
+        try db.close()
+        try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
+
+        // A crash right after 2.8.2: recovery is the first to look at the catalog.
+        let store = try PageStore(fileURL: databaseURL, key: db.collection.encryptionKey)
+        XCTAssertEqual(store.fields(ofIndex: "status+area", entries: layout.secondaryIndexes["status+area"] ?? [:], indexMap: layout.indexMap), ["status", "area"])
+        store.close()
+
+        db = try open()
+        XCTAssertEqual(db.collection.secondaryIndexDefinitions, ["status+area": ["status", "area"]])
+        _ = try db.insert(complete)
+        XCTAssertEqual(try found(db), 1)
+        db.collection.store.simulateCrashForTests()
+        let crashed = db
+        db = try open()
+        withExtendedLifetime(crashed) {}
+        XCTAssertEqual(try found(db), 1, "after a crash")
+        _ = try db.vacuum() as Int
+        XCTAssertEqual(try found(db), 1, "after vacuum")
+        try db.close()
+    }
+
     func testVacuumKeepsSecondaryIndexLookups() throws {
         let db = try BlazeDBClient(name: "vacuum-secondary-index", fileURL: databaseURL, password: password)
         defer { try? db.close() }
