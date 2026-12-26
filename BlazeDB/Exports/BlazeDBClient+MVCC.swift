@@ -29,6 +29,10 @@ extension BlazeDBClient {
     ///
     /// - Parameter enabled: true to enable MVCC, false for legacy mode (default)
     public func setMVCCEnabled(_ enabled: Bool) {
+        // Not while a write runs. It decides how it stores a record before it gets on the queue, and a record stored
+        // the old way after the switch is one that no read finds while MVCC is on.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         // Reading with MVCC would show the state that the next open replaces.
         guard !transactionRecoveryRequired else { return }
         let collection = self.collection
