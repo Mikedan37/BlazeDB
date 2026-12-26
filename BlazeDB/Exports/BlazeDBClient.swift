@@ -954,9 +954,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         if fm.fileExists(atPath: transactionMetaBackupURL.path) {
             try fm.removeItem(at: transactionMetaBackupURL)
         }
-        try fm.copyItem(at: fileURL, to: transactionBackupURL)
+        try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: transactionBackupURL)
         if fm.fileExists(atPath: metaURL.path) {
-            try fm.copyItem(at: metaURL, to: transactionMetaBackupURL)
+            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: transactionMetaBackupURL)
         }
         // The state file, written next, says that these copies are complete.
         try BlazeAuthoritativeFileOps.synchronize([transactionBackupURL, transactionMetaBackupURL])

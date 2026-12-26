@@ -182,7 +182,7 @@ extension BlazeDBClient {
         // A crash can have left files with this number.
         removeCheckpointFiles(number)
         BlazeLogger.debug("🔍 [SAVEPOINT] Copying database file from: \(fileURL.path) to: \(savepointURL.path)")
-        try FileManager.default.copyItem(at: fileURL, to: savepointURL)
+        try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: savepointURL)
         BlazeLogger.debug("🔍 [SAVEPOINT] Savepoint file created: \(savepointURL.path)")
         
         // Verify the savepoint file was created correctly
@@ -192,7 +192,7 @@ extension BlazeDBClient {
         
         // Also save the meta file if it exists
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            try FileManager.default.copyItem(at: metaURL, to: savepointMetaURL)
+            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: savepointMetaURL)
         }
         
         // CRITICAL: Verify savepoint was created correctly by checking indexMap count

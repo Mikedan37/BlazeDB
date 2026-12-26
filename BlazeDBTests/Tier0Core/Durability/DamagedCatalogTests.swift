@@ -619,6 +619,11 @@ final class DamagedCatalogTests: XCTestCase {
             }
         }
         // The last one would be right for the data file, and its catalog would replace the one that is open.
+        let other = dir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: other.appendingPathComponent("notes.txt"))
+        for folder in [dir!, other] { await assertRefused({ try backup(folder) }, "backup(to:) with a folder") }
+        XCTAssertEqual(try Data(contentsOf: other.appendingPathComponent("notes.txt")), Data("keep".utf8))
         for name in ["app.blazedb", "app.meta", "app.salt", "app.wal", "app.bak"] {
             await assertRefused({ try backup(self.dir.appendingPathComponent(name)) }, "backup(to: \(name))")
         }
@@ -637,6 +642,48 @@ final class DamagedCatalogTests: XCTestCase {
     }
 
     private func sync<T>(_ body: () throws -> T) rethrows -> T { try body() }
+
+    /// The data file is a link. A copy of the link would change with the database, as a backup and as the way back out
+    /// of a transaction.
+    func testBackupsOfADatabaseThatIsOpenedOverALink() throws {
+        for way in ["killed in a transaction", "rolled back to a savepoint", "restored"] {
+            try FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let records = try seed()
+            let folder = dir.appendingPathComponent("here"), backup = dir.appendingPathComponent("backup.blazedb")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let link = folder.appendingPathComponent("app.blazedb")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+            for ext in ["meta", "salt"] {
+                try FileManager.default.copyItem(at: dir.appendingPathComponent("app.\(ext)"), to: folder.appendingPathComponent("app.\(ext)"))
+            }
+
+            var db = try open(link)
+            let _: BackupStats = try db.backup(to: backup)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: backup.path)[.type] as? FileAttributeType, .typeRegular)
+            if way != "restored" { try db.beginTransaction() }
+            if way == "rolled back to a savepoint" { try db.savepoint("s") }
+            _ = try db.deleteMany(where: { _ in true })
+            _ = try db.insert(BlazeDataRecord(["value": .int(1)]))
+            try db.persist()
+            switch way {
+            case "killed in a transaction":
+                let dead = db
+                dead.collection.store.simulateCrashForTests()
+                db = try open(link)
+            case "rolled back to a savepoint":
+                try db.rollbackToSavepoint("s")
+                try db.commitTransaction()
+            default:
+                let restore: (URL) throws -> Void = db.restore
+                try restore(backup)
+                let mode = try FileManager.default.attributesOfItem(atPath: link.path)[.posixPermissions] as? NSNumber
+                XCTAssertEqual(mode?.intValue, 0o600, "the mode of the file, not of the link")
+            }
+            XCTAssertEqual(Set(try db.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), Set(records.keys), way)
+            try db.close()
+        }
+    }
 
     /// If another account opens the database through its group, it still can after a restore.
     func testRestoreKeepsThePermissionsOfTheDatabase() throws {

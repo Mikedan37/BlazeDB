@@ -93,10 +93,14 @@ extension BlazeDBClient {
         defer { writeLock.unlock() }
         try persist()
 
-        for ext in ["meta", "indexes", "salt"] {
-            try refuseOwnFile(url.deletingPathExtension().appendingPathExtension(ext))
+        // What is there is removed below, and a folder would go with everything in it.
+        for target in [url] + ["meta", "indexes", "salt"].map(url.deletingPathExtension().appendingPathExtension) {
+            try refuseOwnFile(target)
+            var isFolder: ObjCBool = false
+            if FileManager.default.fileExists(atPath: target.path, isDirectory: &isFolder), isFolder.boolValue {
+                throw BlazeDBError.invalidInput(reason: "\(target.lastPathComponent) is a folder. The path of a backup names its file.")
+            }
         }
-        try refuseOwnFile(url)
         
         // Count records for stats
         let recordCount = try count()
@@ -108,7 +112,7 @@ extension BlazeDBClient {
         }
         
         // Copy database file
-        try FileManager.default.copyItem(at: fileURL, to: url)
+        try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: url)
         
         // Copy metadata
         let backupMetaURL = url.deletingPathExtension().appendingPathExtension("meta")
@@ -116,7 +120,7 @@ extension BlazeDBClient {
             if FileManager.default.fileExists(atPath: backupMetaURL.path) {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: backupMetaURL, context: "backup(stale meta)")
             }
-            try FileManager.default.copyItem(at: metaURL, to: backupMetaURL)
+            try BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: backupMetaURL)
         }
         
         // Copy indexes if they exist
@@ -126,7 +130,7 @@ extension BlazeDBClient {
             if FileManager.default.fileExists(atPath: backupIndexesURL.path) {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: backupIndexesURL, context: "backup(stale indexes)")
             }
-            try FileManager.default.copyItem(at: indexesURL, to: backupIndexesURL)
+            try BlazeAuthoritativeFileOps.copyFile(at: indexesURL, to: backupIndexesURL)
         }
 
         // Copy per-database KDF salt sidecar (required to derive the same key after restore/open).
@@ -136,7 +140,7 @@ extension BlazeDBClient {
             if FileManager.default.fileExists(atPath: backupSaltURL.path) {
                 BlazeAuthoritativeFileOps.removeItemIfExists(at: backupSaltURL, context: "backup(stale salt)")
             }
-            try FileManager.default.copyItem(at: saltURL, to: backupSaltURL)
+            try BlazeAuthoritativeFileOps.copyFile(at: saltURL, to: backupSaltURL)
         }
         
         // Get aggregate backup size (main + metadata + optional indexes + optional salt).
@@ -298,7 +302,7 @@ extension BlazeDBClient {
         for ext in [nil, "meta", "indexes"] as [String?] {
             let source = ext.map { backup.deletingPathExtension().appendingPathExtension($0) } ?? backup
             let target = ext.map { fileURL.deletingPathExtension().appendingPathExtension($0) } ?? fileURL
-            let mode = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
+            let mode = (try? FileManager.default.attributesOfItem(atPath: target.resolvingSymlinksInPath().path))?[.posixPermissions]
             BlazeAuthoritativeFileOps.removeItemIfExists(at: target, context: "restore(replace)")
             guard FileManager.default.fileExists(atPath: source.path) else {
                 if ext == "indexes" { continue }
@@ -716,7 +720,7 @@ extension BlazeDBClient {
     /// A file of its own that can be changed: not a link to the source, and without its write protection or the lock
     /// that the Finder can put on a file.
     private func copyUnlocked(_ source: URL, to target: URL) throws {
-        try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: target)
+        try BlazeAuthoritativeFileOps.copyFile(at: source, to: target)
         #if canImport(Darwin)
         try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: target.path)
         #endif
