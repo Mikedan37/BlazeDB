@@ -110,6 +110,21 @@ struct CatalogLog: Equatable, Sendable {
     /// Changes the note of a catalog, and syncs it. Throws `NotSynced` when the new note can be there all the same.
     /// - Parameter makeRoom: saves a catalog of an older version again, which gives it room for the note.
     func write(to catalog: URL, makeRoom: () throws -> Void) throws {
+        try Self.oneAtATime(catalog) { try writeAlone(to: catalog, makeRoom: makeRoom) }
+    }
+
+    /// Saving a catalog reads the note, and replaces the file a moment later. A note that is written in between would be
+    /// lost, so only one of them runs at a time, also when they come from different queues. `body` must not wait for a
+    /// queue. Recursive, because `makeRoom` saves the catalog.
+    static func oneAtATime<T>(_ catalog: URL, _ body: () throws -> T) rethrows -> T {
+        let lock = locks[Int(UInt(bitPattern: catalog.path.hashValue) % UInt(locks.count))]
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+    private static let locks = (0..<32).map { _ in NSRecursiveLock() }
+
+    private func writeAlone(to catalog: URL, makeRoom: () throws -> Void) throws {
         #if DEBUG
         if ProcessInfo.processInfo.environment["BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE"] == "1" { throw CocoaError(.fileWriteNoPermission) }
         #endif

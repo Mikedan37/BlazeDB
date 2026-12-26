@@ -268,7 +268,80 @@ final class WriteAheadLogNoteTests: XCTestCase {
         }
     }
 
+    /// The first transaction gives the log its id without the queue of the collection. Another thread can be saving the
+    /// catalog, for example in `onInsert`: it has read the old note, and replaces the file a moment later.
+    func testTheNoteSurvivesASaveOnAnotherThread() throws {
+        let first = try open()
+        try insert(0..<5, into: first)
+        try first.close()
+        let db = try open()
+        try db.persist()
+        let temporary = folder.appendingPathComponent(".app.meta.tmp")
+        try Data().write(to: temporary)
+        let hasReadNote = DispatchSemaphore(value: 0), logHasID = DispatchSemaphore(value: 0), saved = expectation(description: "saved")
+        BlazeAuthoritativeFileOps.beforeStepForTests = { step, file in
+            guard step == .remove, file.lastPathComponent == temporary.lastPathComponent else { return }
+            BlazeAuthoritativeFileOps.beforeStepForTests = nil
+            hasReadNote.signal()
+            _ = logHasID.wait(timeout: .now() + 0.5)
+        }
+        DispatchQueue.global().async {
+            try? db.clearReuseablePages()
+            saved.fulfill()
+        }
+        hasReadNote.wait()
+        try db.createDurableTransactionBackups()  // What `beginTransaction` does after its snapshot.
+        logHasID.signal()
+        wait(for: [saved], timeout: 10)
+        XCTAssertEqual(note(), .needed(try XCTUnwrap(db.collection.store.wal?.id)))
+        try insert(5..<15, into: db)
+        db.collection.store.simulateCrashForTests()
+        withExtendedLifetime(db) { assertHolds(0..<15) }
+    }
+
+    /// The same without any help, and with every way to change the note.
+    func testTheNoteSurvivesManySavesOnOtherThreads() throws {
+        let db = try open()
+        try insert(0..<5, into: db)
+        nonisolated(unsafe) var stop = false
+        let group = DispatchGroup()
+        for _ in 0..<2 { DispatchQueue.global().async(group: group) { while !stop { try? db.clearReuseablePages() } } }
+        defer { stop = true; group.wait() }
+        for n in 5..<45 {
+            try db.persist()
+            try db.beginTransaction()
+            try insert(n..<n + 1, into: db)
+            try db.commitTransaction()
+            XCTAssertEqual(note(), .needed(try XCTUnwrap(db.collection.store.wal?.id)), "transaction \(n)")
+        }
+        stop = true
+        XCTAssertEqual(group.wait(timeout: .now() + 30), .success, "hangs")
+        db.collection.store.simulateCrashForTests()
+        withExtendedLifetime(db) { assertHolds(0..<45) }
+    }
+
     // MARK: - Copies and other files
+
+    /// A restore uses only the data file and the catalog, so it says what to do with files that need their log.
+    func testARestoreFromADatabaseThatWasNotClosedSaysWhatToDo() throws {
+        let killed = try open("copy")
+        try insert(0..<8, into: killed)
+        killed.collection.store.simulateCrashForTests()
+        // The same password and salt, or it would be refused for that.
+        try FileManager.default.copyItem(at: url("copy", "salt"), to: url("app", "salt"))
+        let db = try open()
+        try insert(100..<103, into: db)
+        XCTAssertThrowsError(try db.restore(from: url("copy", "blazedb"))) { error in
+            let text = "\(error)"
+            XCTAssertTrue(text.contains("was not closed") && text.contains("copy.wal") && text.contains(url("copy", "blazedb").path), text)
+        }
+        XCTAssertEqual(try numbers(db), Array(100..<103))
+        try open("copy").close()
+        try db.restore(from: url("copy", "blazedb"))
+        XCTAssertEqual(try numbers(db), Array(0..<8))
+        try db.close()
+        withExtendedLifetime(killed) {}
+    }
 
     /// The backup itself was opened, and that session was killed. The next backup goes to the same path.
     func testABackupOverOneThatWasOpened() throws {

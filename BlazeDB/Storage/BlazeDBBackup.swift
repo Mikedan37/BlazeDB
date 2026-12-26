@@ -249,6 +249,7 @@ extension BlazeDBClient {
         } catch {
             throw StorageLayout.openFailure(for: error, metaURL: backupMetaURL)
         }
+        try requireNoLogOf(backupAt: url)
         // Then all of it, on a copy, so that a damaged backup is refused while this database is open and stays untouched.
         do {
             if let problem = try problemOfBackup(at: url) { throw problem }
@@ -683,6 +684,19 @@ extension BlazeDBClient {
         return true
     }
 
+    /// The files can be a copy of a database that was open or was killed. A restore uses only the data file and the catalog.
+    private func requireNoLogOf(backupAt url: URL) throws {
+        let base = url.deletingPathExtension()
+        guard CatalogLog.read(from: base.appendingPathExtension("meta"))?.isNeeded == true else { return }
+        let log = base.appendingPathExtension("wal").lastPathComponent
+        throw BlazeDBError.corruptedData(
+            location: url.path,
+            reason: "these files are from a database that was not closed, so its latest writes can be in \(log) only, which is not "
+                + "read here; no data was changed. Open them once as a database, with \(log) next to them, and close it. Then use "
+                + "them again"
+        )
+    }
+
     /// The disk is full, or there is no temporary folder that can be written.
     private struct NoPlaceForACopy: Error { let reason: Error }
 
@@ -710,6 +724,7 @@ extension BlazeDBClient {
         do {
             try requireSameSalt(asBackupAt: url)
             _ = try StorageLayout.loadSecure(from: copyMeta, signingKey: encryptionKey, password: password, salt: kdfSalt)
+            try requireNoLogOf(backupAt: url)
             let backup = try openCollection(at: copy, metaURL: copyMeta, validating: true)
             try? backup.close()
             return nil
