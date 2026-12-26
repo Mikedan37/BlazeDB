@@ -78,6 +78,7 @@ final class TransactionEndTests: XCTestCase {
         XCTAssertEqual(try db.planMigration(to: target, migrations: [AddField()]).migrations.count, 1)
     }
 
+    #if !BLAZEDB_LINUX_CORE
     /// Search, location and vector queries find the records as they were, after a rollback of the whole transaction and
     /// after one to a savepoint.
     func testSearchLocationAndVectorQueriesAfterARollback() throws {
@@ -119,6 +120,7 @@ final class TransactionEndTests: XCTestCase {
             try db.close()
         }
     }
+    #endif
 
     // MARK: - Savepoints
 
