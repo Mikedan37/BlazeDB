@@ -7,13 +7,17 @@
 //  Confirmed writes are in the log only, until a checkpoint. Without this note, a log that is gone looks like one that
 //  was never needed: the database opens without its latest writes and says nothing.
 //
-//  The note is `needed` before the first record of a session is written, and `unused` again after a clean close, which
-//  leaves everything in the other files. A copy that is complete without a log says `unused` too.
+//  The note is one of these:
+//    needed   From before the first record of a session is written. The log has to be there.
+//    unused   After a clean close, which leaves everything in the other files, and in a backup. A log can be missing. One
+//             with another id belongs to other files, and must not be replayed over these.
+//    undone   In the copies that a rollback puts back. What the log with this id holds was undone. This version removes
+//             the log when it puts the copy back. 2.8.2 does not, and then refuses the log.
 //
 //  It is at the start of the catalog file and always has the same length, so it is changed in place. Saving the
 //  catalog for it would take time that grows with the database.
 //
-//    {"log":"<id of the log, 36 characters> <needed or unused> <crc32 of what is before it, 8 hex digits>",
+//    {"log":"<id of the log, 36 characters> <needed, unused or undone> <crc32 of what is before it, 8 hex digits>",
 //
 //  It is not signed. It protects from accidents, not from someone who changes files: they could also put an older copy
 //  of all files in place. Older versions ignore it, and drop it when they save the catalog.
@@ -29,29 +33,32 @@ import Android
 #endif
 
 struct CatalogLog: Equatable, Sendable {
+    enum State: String { case needed, unused, undone }
+
     /// The id in block 0 of the log.
     let id: UUID
-    let isNeeded: Bool
+    let state: State
+    var isNeeded: Bool { state == .needed }
 
     private static let opening = Data("{\"log\":\"".utf8), closing = Data("\",".utf8)
     private static let textLength = 36 + 1 + 6 + 1 + 8
     private static let length = opening.count + textLength + closing.count
 
     private var text: String {
-        let note = "\(id.uuidString) \(isNeeded ? "needed" : "unused")"
+        let note = "\(id.uuidString) \(state)"
         return note + " " + Self.checksum(note)
     }
 
-    private init(id: UUID, isNeeded: Bool) {
+    private init(id: UUID, state: State) {
         self.id = id
-        self.isNeeded = isNeeded
+        self.state = state
     }
 
     private init?(text: String) {
         let parts = text.split(separator: " ").map(String.init)
-        guard parts.count == 3, let id = UUID(uuidString: parts[0]), ["needed", "unused"].contains(parts[1]),
+        guard parts.count == 3, let id = UUID(uuidString: parts[0]), let state = State(rawValue: parts[1]),
               Self.checksum("\(parts[0]) \(parts[1])") == parts[2] else { return nil }
-        self.init(id: id, isNeeded: parts[1] == "needed")
+        self.init(id: id, state: state)
     }
 
     private static func checksum(_ text: String) -> String {
@@ -59,8 +66,8 @@ struct CatalogLog: Equatable, Sendable {
         return String(repeating: "0", count: 8 - digits.count) + digits
     }
 
-    static func needed(_ id: UUID) -> CatalogLog { CatalogLog(id: id, isNeeded: true) }
-    static func unused(_ id: UUID) -> CatalogLog { CatalogLog(id: id, isNeeded: false) }
+    static func needed(_ id: UUID) -> CatalogLog { CatalogLog(id: id, state: .needed) }
+    static func unused(_ id: UUID) -> CatalogLog { CatalogLog(id: id, state: .unused) }
 
     /// The start of a catalog file, when it has room for a note.
     private static func start(of catalog: URL) -> Data? {
@@ -99,11 +106,13 @@ struct CatalogLog: Equatable, Sendable {
         try handle.compatSynchronize()
     }
 
-    /// Copies the catalog of a database for a copy that is complete without a log. No log has the id in its note, so one
-    /// that is lying around where the copy is put is not replayed over it.
-    static func copyCatalog(at source: URL, to target: URL) throws {
+    /// Copies the catalog of a database for a copy that is complete without a log.
+    /// - Parameter undoing: true for a copy that takes back what is written to this log from now on. A backup gets an id
+    ///   that no log has.
+    static func copyCatalog(at source: URL, to target: URL, undoing: Bool) throws {
         try BlazeAuthoritativeFileOps.copyFile(at: source, to: target)
         guard start(of: target) != nil else { return }
-        try unused(UUID()).write(to: target, makeRoom: {})
+        let note = undoing ? read(from: source).map { CatalogLog(id: $0.id, state: .undone) } : nil
+        try (note ?? unused(UUID())).write(to: target, makeRoom: {})
     }
 }

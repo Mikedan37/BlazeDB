@@ -955,7 +955,9 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
         try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: transactionBackupURL)
         if fm.fileExists(atPath: metaURL.path) {
-            try CatalogLog.copyCatalog(at: metaURL, to: transactionMetaBackupURL)
+            // The copy names the log whose changes it takes back, so the log needs its id now.
+            try collection.store.giveWALAnID()
+            try CatalogLog.copyCatalog(at: metaURL, to: transactionMetaBackupURL, undoing: true)
         }
         // The state file, written next, says that these copies are complete.
         try BlazeAuthoritativeFileOps.synchronize([transactionBackupURL, transactionMetaBackupURL])

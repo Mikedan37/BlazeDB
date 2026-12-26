@@ -387,10 +387,11 @@ public final class PageStore: @unchecked Sendable {
             case .legacy:
                 // With the lock, or another process can be closing the database. Before the log is opened, which
                 // creates a missing one.
-                if catalogOwnsWAL, let log = CatalogLog.read(from: fileURL.deletingPathExtension().appendingPathExtension("meta")) {
-                    try WriteAheadLog.requireFile(at: walURL, for: log)
-                }
-                self.wal = try WriteAheadLog(logURL: walURL)
+                let log = catalogOwnsWAL ? CatalogLog.read(from: fileURL.deletingPathExtension().appendingPathExtension("meta")) : nil
+                if let log { try WriteAheadLog.requireFile(at: walURL, for: log) }
+                let wal = try WriteAheadLog(logURL: walURL)
+                self.wal = wal
+                if let log, log.state == .undone, wal.id == log.id { try wal.clear() }
                 BlazeLogger.debug("📜 WAL enabled (legacy) at \(walURL.lastPathComponent)")
             case .unified:
                 self.durabilityManager = try DurabilityManager(walURL: walURL)
@@ -1645,6 +1646,11 @@ public final class PageStore: @unchecked Sendable {
             }
             wal.attach(toCatalog: url, makeRoom: makeRoom)
         }
+    }
+
+    /// Before the first record, which does this itself otherwise.
+    internal func giveWALAnID() throws {
+        try queue.sync(flags: .barrier) { try wal?.enterInCatalog() }
     }
 
     /// For a close: has the catalog note that it needs no WAL, once everything is in the main file.

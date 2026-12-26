@@ -53,6 +53,12 @@ final class MissingWriteAheadLogTests: XCTestCase {
         for (ext, data) in files { try data.write(to: folder.appendingPathComponent("\(name).\(ext)")) }
     }
 
+    private func emptyFolder() throws {
+        for file in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+        }
+    }
+
     private func record(_ n: Int, large: Bool = false) -> BlazeDataRecord {
         BlazeDataRecord(["n": .int(n), "text": .string(String(repeating: "\(n) ", count: large ? 2_500 : 1))])
     }
@@ -264,8 +270,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
     /// missing one is fine.
     func testAnInterruptedTransactionIsUndoneWithoutItsLog() throws {
         for rollsBackToSavepoint in [false, true] {
-            try place([:], as: "app")
-            for file in try FileManager.default.contentsOfDirectory(atPath: folder.path) { try FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
+            try emptyFolder()
             let db = try open()
             for n in 0..<10 { _ = try db.insert(record(n)) }
             let model = try values(db)
@@ -286,6 +291,44 @@ final class MissingWriteAheadLogTests: XCTestCase {
                     XCTAssertEqual(try values(again), model)
                     try again.close()
                 }
+            }
+        }
+    }
+
+    /// 2.8.2 puts the copy back too, but leaves the log, and then refuses it. Everything from before the transaction is
+    /// there, so this version has to open it, without what the transaction wrote.
+    func testAnInterruptedTransactionThat282Undid() throws {
+        for (writesBefore, savepoint) in [(true, false), (false, false), (true, true)] {
+            try emptyFolder()
+            let other = try killed().files["wal"]
+            try emptyFolder()
+            let first = try open()
+            for n in 0..<10 { _ = try first.insert(record(n)) }
+            try first.close()
+            let db = try open()
+            if writesBefore { _ = try db.insert(record(10)) }
+            let model = try values(db)
+            try db.beginTransaction()
+            for n in 20..<25 { _ = try db.insert(record(n)) }
+            if savepoint {
+                try db.savepoint("half")
+                _ = try db.insert(record(30))
+                try db.rollbackToSavepoint("half")
+                _ = try db.insert(record(31))
+            }
+            db.collection.store.simulateCrashForTests()
+            try withExtendedLifetime(db) {
+                var files = try self.files()
+                XCTAssertGreaterThan(try XCTUnwrap(files["wal"]).count, start)
+                for (ext, copy) in [("blazedb", db.transactionBackupURL), ("meta", db.transactionBackupURL.deletingPathExtension().appendingPathExtension("meta"))] {
+                    files[ext] = try Data(contentsOf: copy)
+                }
+                assertOpens(files, with: model, "writes before \(writesBefore), savepoint \(savepoint)")
+                // The log of something else is still refused, and one that is gone is fine.
+                files["wal"] = other
+                try assertRefused(files, "another log", saying: "move copy.wal away")
+                files["wal"] = nil
+                assertOpens(files, with: model, "without the log")
             }
         }
     }

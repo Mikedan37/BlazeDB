@@ -218,9 +218,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
     ///
     /// The id is on the disk first, so the catalog never needs a log that is not there. When the catalog cannot be
     /// changed (a locked iPhone), the log goes on without an id, as in a database without a catalog.
-    private func enterInCatalog() throws {
+    func enterInCatalog() throws {
         guard let catalog, !isInCatalog, currentOffset == firstRecord else { return }
-        let id = start?.id ?? UUID()
+        // After a rollback to a savepoint, this log goes on for the one that was removed. The copy that takes back the
+        // whole transaction names that one.
+        let undone = CatalogLog.read(from: catalog.url).flatMap { $0.state == .undone ? $0.id : nil }
+        let id = start?.id ?? undone ?? UUID()
         do {
             if start == nil {
                 var blocks = Self.block0(id: id)
@@ -302,7 +305,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
             throw BlazeDBError.incompleteLog(at: url, size == 0 ? "the write-ahead log is empty" : "the write-ahead log was cut off or damaged at its start")
         }
         if start.id != log.id, log.isNeeded || size > off_t(startSize) {
-            throw BlazeDBError.incompleteLog(at: url, "the write-ahead log belongs to other files")
+            throw BlazeDBError.incompleteLog(at: url, "the write-ahead log belongs to other files", isComplete: !log.isNeeded)
         }
     }
 

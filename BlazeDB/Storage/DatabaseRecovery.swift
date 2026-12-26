@@ -56,13 +56,17 @@ extension StorageLayout {
 
 extension BlazeDBError {
     /// Confirmed writes can be missing, and opening the database would hide that.
-    static func incompleteLog(at url: URL, _ found: String) -> BlazeDBError {
-        .corruptedData(
+    /// - Parameter isComplete: The other files need no log, for example because an older copy of them was put here.
+    static func incompleteLog(at url: URL, _ found: String, isComplete: Bool = false) -> BlazeDBError {
+        let log = url.lastPathComponent
+        return .corruptedData(
             location: url.path,
             reason: "\(found), so writes that were confirmed can be missing; no file was changed. This happens when the files "
-                + "are copied without \(url.lastPathComponent) while the database is open or was not closed, and after some power "
-                + "losses. Put the \(url.lastPathComponent) back that belongs to these files, use a backup, or copy what is left "
-                + "into a new database with BlazeDBClient.recoverDatabase(at:password:to:)"
+                + "are copied without \(log) while the database is open or was not closed, and after some power losses. "
+                + (isComplete ? "If you put an older copy of the database here, it is complete: move \(log) away. Otherwise, put"
+                    : "Put")
+                + " the \(log) back that belongs to these files, use a backup, or copy what is left into a new database with "
+                + "BlazeDBClient.recoverDatabase(at:password:to:)"
         )
     }
 }

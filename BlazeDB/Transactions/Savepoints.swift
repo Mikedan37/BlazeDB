@@ -192,7 +192,7 @@ extension BlazeDBClient {
         
         // Also save the meta file if it exists
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            try CatalogLog.copyCatalog(at: metaURL, to: savepointMetaURL)
+            try CatalogLog.copyCatalog(at: metaURL, to: savepointMetaURL, undoing: true)
         }
         
         // CRITICAL: Verify savepoint was created correctly by checking indexMap count
