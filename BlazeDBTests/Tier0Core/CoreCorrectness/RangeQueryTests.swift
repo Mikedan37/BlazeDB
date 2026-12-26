@@ -171,7 +171,20 @@ final class RangeQueryTests: XCTestCase {
             // Only an empty snapshot looks at the list of records.
             try $0.delete(id: $0.insert(BlazeDataRecord(["value": .int(1)])))
         }, read: { _ = try $0.fetchAll() })
+        let left = try open("left"), right = try open("right")
+        defer { try? left.close(); try? right.close() }
+        nonisolated(unsafe) let (a, b) = (left.collection, right.collection)
+        try race("right join", write: addAndRemove, read: { _ = try a.join(with: $0.collection, on: "other", type: .right) })
+        try race("full joins in both directions", write: { _ in
+            for collection in [a, b] { try collection.delete(id: collection.insert(BlazeDataRecord(["other": .uuid(id)]))) }
+        }, read: { _ in
+            _ = try a.join(with: b, on: "other", type: .full)
+            _ = try b.join(with: a, on: "other", type: .full)
+            _ = try a.join(with: b, on: "other")
+            _ = try b.join(with: a, on: "other")
+        })
         #if !BLAZEDB_LINUX_CORE
+        try race("advancedSearch", write: addAndRemove, read: { _ = try $0.collection.advancedSearch(query: "a", in: ["text"]) })
         try race("fetchLazy", write: addAndRemove, read: { _ = try $0.collection.fetchLazy(id: id, useLazy: true) })
         try race("lazy fields", write: addAndRemove, read: { _ = try $0.collection.fetchLazyFieldRecord(id: id) })
         func switchSpatialIndex(_ db: BlazeDBClient) throws {

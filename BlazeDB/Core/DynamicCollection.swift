@@ -183,7 +183,8 @@ public final class DynamicCollection {
     }
 
     /// Runs `body` as a reader. Writes change the catalog and the indexes on `queue`, and reading them anywhere else
-    /// at that moment can crash. Safe to call from code that is already on `queue`.
+    /// at that moment can crash. Safe to call from code that is already on `queue`, but only on the same thread: inside
+    /// `concurrentPerform` or on another thread it waits for a writer, which can wait for the caller.
     internal func reading<T>(_ body: () throws -> T) rethrows -> T {
         if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
         return try queue.sync(execute: body)
@@ -2562,115 +2563,114 @@ public final class DynamicCollection {
             equals primaryKey: String = "id",
             type: JoinType = .inner
         ) throws -> [JoinedRecord] {
-            return try queue.sync {
-                BlazeLogger.debug("Performing \(type) join on \(foreignKey) = \(primaryKey)")
+            BlazeLogger.debug("Performing \(type) join on \(foreignKey) = \(primaryKey)")
+            
+            // Step 1: Fetch all records from left (this) collection. This leaves its queue before the other one is read:
+            // two joins in opposite directions could otherwise wait for each other while something writes to both.
+            let leftRecords = try reading { try _fetchAllNoSync() }
+            
+            // Step 2: Determine what to fetch from right collection
+            let rightRecords: [UUID: BlazeDataRecord]
+            
+            if type == .right || type == .full {
+                // For RIGHT/FULL joins, fetch ALL right records
+                let allRightRecords = try other.reading { try other._fetchAllNoSync() }
                 
-                // Step 1: Fetch all records from left (this) collection
-                let leftRecords = try _fetchAllNoSync()
-                
-                // Step 2: Determine what to fetch from right collection
-                let rightRecords: [UUID: BlazeDataRecord]
-                
-                if type == .right || type == .full {
-                    // For RIGHT/FULL joins, fetch ALL right records
-                    let allRightRecords = try other._fetchAllNoSync()
-                    
-                    // Build dictionary, handling potential duplicates
-                    var tempDict: [UUID: BlazeDataRecord] = [:]
-                    for record in allRightRecords {
-                        guard let id = record.storage["id"]?.uuidValue else { continue }
-                        // If duplicate, keep the first one (or use uniquingKeysWith to keep last)
-                        if tempDict[id] == nil {
-                            tempDict[id] = record
-                        } else {
-                            BlazeLogger.warn("Duplicate ID \(id) found in right collection during join - using first occurrence")
-                        }
+                // Build dictionary, handling potential duplicates
+                var tempDict: [UUID: BlazeDataRecord] = [:]
+                for record in allRightRecords {
+                    guard let id = record.storage["id"]?.uuidValue else { continue }
+                    // If duplicate, keep the first one (or use uniquingKeysWith to keep last)
+                    if tempDict[id] == nil {
+                        tempDict[id] = record
+                    } else {
+                        BlazeLogger.warn("Duplicate ID \(id) found in right collection during join - using first occurrence")
                     }
-                    rightRecords = tempDict
-                    BlazeLogger.debug("Fetched ALL \(rightRecords.count) right records for \(type) join")
-                } else {
-                    // For INNER/LEFT joins, only fetch right records with matching foreign keys
-                    let foreignKeyValues = Set(leftRecords.compactMap { record -> UUID? in
-                        guard let field = record.storage[foreignKey] else { return nil }
-                        
-                        // Support both UUID and String representations
-                        switch field {
-                        case .uuid(let uuid):
-                            return uuid
-                        case .string(let str):
-                            return UUID(uuidString: str)
-                        default:
-                            return nil
-                        }
-                    })
-                    
-                    BlazeLogger.debug("Collected \(foreignKeyValues.count) unique foreign key values for batch fetch")
-                    
-                    // Batch fetch from right collection
-                    rightRecords = try other.fetchBatch(ids: Array(foreignKeyValues))
                 }
-                
-                // Step 4: Build joined results based on join type
-                var results: [JoinedRecord] = []
-                var matchedRightIDs = Set<UUID>()
-                
-                for leftRecord in leftRecords {
-                    guard let field = leftRecord.storage[foreignKey] else {
-                        // No foreign key in left record
-                        if type == .left || type == .full {
-                            results.append(JoinedRecord(left: leftRecord, right: nil))
-                        }
-                        continue
-                    }
+                rightRecords = tempDict
+                BlazeLogger.debug("Fetched ALL \(rightRecords.count) right records for \(type) join")
+            } else {
+                // For INNER/LEFT joins, only fetch right records with matching foreign keys
+                let foreignKeyValues = Set(leftRecords.compactMap { record -> UUID? in
+                    guard let field = record.storage[foreignKey] else { return nil }
                     
-                    // Extract foreign key value
-                    let foreignKeyValue: UUID?
+                    // Support both UUID and String representations
                     switch field {
                     case .uuid(let uuid):
-                        foreignKeyValue = uuid
+                        return uuid
                     case .string(let str):
-                        foreignKeyValue = UUID(uuidString: str)
+                        return UUID(uuidString: str)
                     default:
-                        foreignKeyValue = nil
+                        return nil
                     }
-                    
-                    guard let fkValue = foreignKeyValue else {
-                        if type == .left || type == .full {
-                            results.append(JoinedRecord(left: leftRecord, right: nil))
-                        }
-                        continue
-                    }
-                    
-                    // Look up right record
-                    if let rightRecord = rightRecords[fkValue] {
-                        // Match found!
-                        results.append(JoinedRecord(left: leftRecord, right: rightRecord))
-                        matchedRightIDs.insert(fkValue)
-                    } else {
-                        // No match
-                        if type == .left || type == .full {
-                            results.append(JoinedRecord(left: leftRecord, right: nil))
-                        }
-                    }
-                }
+                })
                 
-                // Step 5: For right/full joins, add unmatched right records
-                if type == .right || type == .full {
-                    BlazeLogger.debug("Adding unmatched right records. Total right: \(rightRecords.count), Matched: \(matchedRightIDs.count)")
-                    for (rightID, rightRecord) in rightRecords {
-                        if !matchedRightIDs.contains(rightID) {
-                            // Create empty left record for unmatched right
-                            let emptyLeft = BlazeDataRecord([:])
-                            results.append(JoinedRecord(left: emptyLeft, right: rightRecord))
-                            BlazeLogger.debug("Added unmatched right record: \(rightID)")
-                        }
-                    }
-                }
+                BlazeLogger.debug("Collected \(foreignKeyValues.count) unique foreign key values for batch fetch")
                 
-                BlazeLogger.info("Join complete: \(results.count) results from \(leftRecords.count) left × \(rightRecords.count) right")
-                
-                return results
+                // Batch fetch from right collection
+                rightRecords = try other.fetchBatch(ids: Array(foreignKeyValues))
             }
+            
+            // Step 4: Build joined results based on join type
+            var results: [JoinedRecord] = []
+            var matchedRightIDs = Set<UUID>()
+            
+            for leftRecord in leftRecords {
+                guard let field = leftRecord.storage[foreignKey] else {
+                    // No foreign key in left record
+                    if type == .left || type == .full {
+                        results.append(JoinedRecord(left: leftRecord, right: nil))
+                    }
+                    continue
+                }
+                
+                // Extract foreign key value
+                let foreignKeyValue: UUID?
+                switch field {
+                case .uuid(let uuid):
+                    foreignKeyValue = uuid
+                case .string(let str):
+                    foreignKeyValue = UUID(uuidString: str)
+                default:
+                    foreignKeyValue = nil
+                }
+                
+                guard let fkValue = foreignKeyValue else {
+                    if type == .left || type == .full {
+                        results.append(JoinedRecord(left: leftRecord, right: nil))
+                    }
+                    continue
+                }
+                
+                // Look up right record
+                if let rightRecord = rightRecords[fkValue] {
+                    // Match found!
+                    results.append(JoinedRecord(left: leftRecord, right: rightRecord))
+                    matchedRightIDs.insert(fkValue)
+                } else {
+                    // No match
+                    if type == .left || type == .full {
+                        results.append(JoinedRecord(left: leftRecord, right: nil))
+                    }
+                }
+            }
+            
+            // Step 5: For right/full joins, add unmatched right records
+            if type == .right || type == .full {
+                BlazeLogger.debug("Adding unmatched right records. Total right: \(rightRecords.count), Matched: \(matchedRightIDs.count)")
+                for (rightID, rightRecord) in rightRecords {
+                    if !matchedRightIDs.contains(rightID) {
+                        // Create empty left record for unmatched right
+                        let emptyLeft = BlazeDataRecord([:])
+                        results.append(JoinedRecord(left: emptyLeft, right: rightRecord))
+                        BlazeLogger.debug("Added unmatched right record: \(rightID)")
+                    }
+                }
+            }
+            
+            BlazeLogger.info("Join complete: \(results.count) results from \(leftRecords.count) left × \(rightRecords.count) right")
+            
+            return results
         }
         
         /// Internal helper: Fetch all records without synchronization (already in queue.sync)
