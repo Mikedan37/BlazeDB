@@ -116,7 +116,7 @@ extension QueryBuilder {
         BlazeLogger.info("Generating query execution plan")
         
         if !filterFields.isEmpty {
-            let availableIndexes = collection.secondaryIndexes.keys
+            let availableIndexes = collection.indexKeyCounts.keys
             candidateIndexes = Array(filterFields).filter { field in
                 availableIndexes.contains { indexName in
                     indexName == field ||

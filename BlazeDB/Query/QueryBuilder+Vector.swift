@@ -33,9 +33,7 @@ extension QueryBuilder {
         
         // Use vector index if available (O(log n) instead of O(n))
         if let collection = collection,
-           let _ = collection.vectorIndex,
-           let indexedField = collection.cachedVectorIndexedField,
-           indexedField == field {
+           collection.vectorIndexedField == field {
             // Fast path: Use vector index
             BlazeLogger.debug("Using vector index for field '\(field)'")
             // Store index reference for execution

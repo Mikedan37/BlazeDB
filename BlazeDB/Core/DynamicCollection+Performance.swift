@@ -18,6 +18,7 @@ extension DynamicCollection {
     /// Note: This method is defined in DynamicCollection+Optimized.swift
     /// This is a duplicate - removed to avoid redeclaration error
     internal func _fetchAllOptimizedPerformance() throws -> [BlazeDataRecord] {
+        let indexMap = reading { self.indexMap }
         // OPTIMIZED: Prefetch pages in batches (read-ahead optimization!)
         // Note: prefetchPages may not be available on all platforms
         // Flatten indexMap.values which is [UUID: [Int]], so values are [Int] arrays

@@ -52,13 +52,14 @@ internal class QueryPlanner {
         let rowCount = stats.totalRows
         
         #if !BLAZEDB_LINUX_CORE
-        let hasSpatial = collection.spatialIndex != nil
+        let spatial = collection.spatialSettings
         #else
-        let hasSpatial = false
+        let spatial: (index: Void, latField: String, lonField: String)? = nil
         #endif
         // Check for search index via StorageLayout
         _ = (try? StorageLayout.load(from: collection.metaURL))?.searchIndex != nil
-        let hasRegularIndexes = !collection.secondaryIndexes.isEmpty
+        let indexes = collection.indexKeyCounts
+        let hasRegularIndexes = !indexes.isEmpty
         
         // Detect query types (spatial/vector builder state is omitted on Linux core builds)
         #if !BLAZEDB_LINUX_CORE
@@ -73,7 +74,7 @@ internal class QueryPlanner {
         var candidatePlans: [(plan: AdvancedQueryPlan, cost: Double)] = []
         
         // Strategy 1: Spatial index (if available and used)
-        if hasSpatial && hasSpatialQuery, let (latField, lonField) = collection.cachedSpatialIndexedFields {
+        if hasSpatialQuery, let (_, latField, lonField) = spatial {
             let estimatedResults = min(100, rowCount / 10)  // Estimate 10% of rows
             let cost = StatisticsCollector.costSpatialQuery(rowCount: rowCount, estimatedResults: estimatedResults)
             candidatePlans.append((
@@ -91,7 +92,7 @@ internal class QueryPlanner {
         if hasRegularIndexes {
             // Find best index for query filters
             // Simplified: use first available index
-            if let (indexName, _) = collection.secondaryIndexes.first {
+            if let (indexName, _) = indexes.first {
                 let selectivity = stats.indexStats[indexName]?.averageSelectivity ?? 0.5
                 let cost = StatisticsCollector.costIndexLookup(rowCount: rowCount, selectivity: selectivity)
                 candidatePlans.append((

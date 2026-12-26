@@ -181,6 +181,13 @@ public final class DynamicCollection {
         if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
         return try queue.sync(flags: .barrier, execute: body)
     }
+
+    /// Runs `body` as a reader. Writes change the catalog and the indexes on `queue`, and reading them anywhere else
+    /// at that moment can crash. Safe to call from code that is already on `queue`.
+    internal func reading<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
+        return try queue.sync(execute: body)
+    }
     
     // Track whether layout signature verification succeeded (`internal` for init recovery helper in extension file)
     internal var layoutSignatureVerified: Bool = true
@@ -1394,8 +1401,9 @@ public final class DynamicCollection {
             guard mvccEnabled else { return nil }
             let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
             let ids = versionManager.getAllVisibleRecordIDs(snapshot: tx.snapshotVersion)
-            if ids.isEmpty, !indexMap.isEmpty {
-                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(indexMap.count) entries. Reading the ones in indexMap.")
+            let listed = ids.isEmpty ? reading { indexMap.count } : 0
+            if listed > 0 {
+                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(listed) entries. Reading the ones in indexMap.")
                 return nil
             }
             var report = RecordReadReport(reading: ids, with: tx.read)
@@ -1981,16 +1989,23 @@ public final class DynamicCollection {
             do {
                 try saveLayout()
                 unsavedChanges = 0
-                // The catalog can now list records whose pages are only in the WAL. 2.8.2 applies just the
-                // first commit of such a WAL and then empties it, so what it can lose has to stay small.
-                if changesInLog >= metadataFlushThreshold || (store.walStats()?.logFileSize ?? 0) > metadataFlushThreshold * store.pageSize {
-                    try store.checkpoint()
-                    changesInLog = 0
-                }
             } catch {
                 // On iOS the catalog cannot be written while the device is locked. The next change tries again.
+                // It also tells close() to keep the WAL, which is the only place that lists these changes.
                 unsavedChanges = max(unsavedChanges, metadataFlushThreshold)
                 BlazeLogger.warn("Could not save the catalog, will retry: \(error)")
+                return
+            }
+            // The catalog can now list records whose pages are only in the WAL. 2.8.2 applies just the
+            // first commit of such a WAL and then empties it, so what it can lose has to stay small.
+            guard changesInLog >= metadataFlushThreshold || (store.walStats()?.logFileSize ?? 0) > metadataFlushThreshold * store.pageSize else { return }
+            // Every checkpoint writes the whole WAL to the data file. While that fails, trying again at each change
+            // would take longer and longer. The WAL keeps everything until it works.
+            changesInLog = 0
+            do {
+                try store.checkpoint()
+            } catch {
+                BlazeLogger.warn("Could not empty the WAL, will retry: \(error)")
             }
         }
 
@@ -2515,6 +2530,11 @@ public final class DynamicCollection {
             }
         }
         
+        /// The name of every index and how many keys it has. Queries use this instead of `secondaryIndexes`.
+        internal var indexKeyCounts: [String: Int] {
+            reading { secondaryIndexes.mapValues(\.count) }
+        }
+
         /// Get total count of records without loading them all
         /// - Returns: Total number of records in the collection
         public func count() -> Int {

@@ -448,6 +448,21 @@ extension StorageLayout {
 
     /// `sortingPages` reproduces the payload signed before page order was kept.
     private static func canonicalSignaturePayload(for layout: StorageLayout, sortingPages: Bool = false) throws -> Data {
+        try withoutLeftovers { try makeCanonicalSignaturePayload(for: layout, sortingPages: sortingPages) }
+    }
+
+    /// Runs `work` in an autorelease pool of its own. Foundation's JSON leaves several autoreleased objects per record
+    /// behind (which ones differs between system versions). They must not wait for the caller's pool: a command line tool
+    /// or a loop on the main thread may not end one for the life of the process.
+    private static func withoutLeftovers<Result>(_ work: () throws -> Result) rethrows -> Result {
+        #if canImport(ObjectiveC)
+        return try autoreleasepool(invoking: work)
+        #else
+        return try work()
+        #endif
+    }
+
+    private static func makeCanonicalSignaturePayload(for layout: StorageLayout, sortingPages: Bool) throws -> Data {
         // Canonicalize non-string-key dictionaries into sorted arrays so signatures
         // are stable across process restarts and hash-seed changes.
         let canonicalLayout = canonicalLayout(from: layout, sortingPages: sortingPages)
@@ -697,6 +712,10 @@ extension StorageLayout {
         to url: URL,
         signingKey: SymmetricKey
     ) throws {
+        try Self.withoutLeftovers { try writeSecure(to: url, signingKey: signingKey) }
+    }
+
+    private func writeSecure(to url: URL, signingKey: SymmetricKey) throws {
 #if DEBUG
         if ProcessInfo.processInfo.environment["BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE"] == "1" {
             throw NSError(
@@ -763,6 +782,18 @@ extension StorageLayout {
         password: String? = nil,
         salt: Data? = nil,
         allowUnsignedLayoutFallback: Bool = false
+    ) throws -> StorageLayout {
+        try withoutLeftovers {
+            try readSecure(from: url, signingKey: signingKey, password: password, salt: salt, allowUnsignedLayoutFallback: allowUnsignedLayoutFallback)
+        }
+    }
+
+    private static func readSecure(
+        from url: URL,
+        signingKey: SymmetricKey,
+        password: String?,
+        salt: Data?,
+        allowUnsignedLayoutFallback: Bool
     ) throws -> StorageLayout {
         let data = try Data(contentsOf: url)
         guard looksLikeJSONLayout(data) else {

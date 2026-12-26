@@ -220,12 +220,6 @@ public final class AutoMigration {
             return nil
         }
         
-        // DEBUG: Read raw JSON to see what's actually on disk
-        let rawData = try Data(contentsOf: metaURL)
-        if let rawJson = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
-            BlazeLogger.debug("🔍 readFormatVersion: RAW encodingFormat from disk = \(rawJson["encodingFormat"] ?? "nil")")
-        }
-        
         // Read format from StorageLayout JSON (not as binary prefix!)
         let layout = try? StorageLayout.load(from: metaURL)
         

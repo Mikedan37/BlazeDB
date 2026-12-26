@@ -17,7 +17,15 @@ extension DynamicCollection {
     
     /// Expose cached spatial index for query builder access
     public var spatialIndex: SpatialIndex? {
-        return cachedSpatialIndex
+        return reading { cachedSpatialIndex }
+    }
+
+    /// The index with the names of its fields, or nil while spatial indexing is off.
+    internal var spatialSettings: (index: SpatialIndex, latField: String, lonField: String)? {
+        reading {
+            guard let index = cachedSpatialIndex, let (latField, lonField) = cachedSpatialIndexedFields else { return nil }
+            return (index, latField, lonField)
+        }
     }
     
     /// Enable spatial indexing on latitude/longitude fields
@@ -108,11 +116,10 @@ extension DynamicCollection {
     
     /// Rebuild spatial index (useful after bulk updates)
     public func rebuildSpatialIndex() throws {
-        guard let (latField, lonField) = cachedSpatialIndexedFields else {
-            throw BlazeDBError.invalidQuery(reason: "Spatial index not enabled")
-        }
-        
         try queue.sync(flags: .barrier) {
+            guard let (latField, lonField) = cachedSpatialIndexedFields else {
+                throw BlazeDBError.invalidQuery(reason: "Spatial index not enabled")
+            }
             let index = SpatialIndex()
             index.enable(on: latField, lonField: lonField)
             

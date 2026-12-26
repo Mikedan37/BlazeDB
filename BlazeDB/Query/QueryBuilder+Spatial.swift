@@ -37,8 +37,7 @@ extension QueryBuilder {
         
         // Try to use spatial index first
         if let collection = collection,
-           let spatialIndex = collection.spatialIndex,
-           let (latField, lonField) = collection.cachedSpatialIndexedFields {
+           let (spatialIndex, latField, lonField) = collection.spatialSettings {
             
             BlazeLogger.debug("Using spatial index for radius query")
             let stats = spatialIndex.getStats()
@@ -71,8 +70,9 @@ extension QueryBuilder {
             filters.append { [weak self] (record: BlazeDataRecord) -> Bool in
                 guard let self = self else { return false }
                 // Try common field names
-                let latField = self.collection?.cachedSpatialIndexedFields?.latField ?? "latitude"
-                let lonField = self.collection?.cachedSpatialIndexedFields?.lonField ?? "longitude"
+                let settings = self.collection?.spatialSettings
+                let latField = settings?.latField ?? "latitude"
+                let lonField = settings?.lonField ?? "longitude"
                 
                 guard let lat = record.storage[latField]?.doubleValue,
                       let lon = record.storage[lonField]?.doubleValue else {
@@ -121,8 +121,7 @@ extension QueryBuilder {
         
         // Try to use spatial index first
         if let collection = collection,
-           let spatialIndex = collection.spatialIndex,
-           let (latField, lonField) = collection.cachedSpatialIndexedFields {
+           let (spatialIndex, latField, lonField) = collection.spatialSettings {
             
             BlazeLogger.debug("Using spatial index for bounding box query")
             let candidateIds = spatialIndex.withinBoundingBox(box)
@@ -145,8 +144,9 @@ extension QueryBuilder {
             BlazeLogger.debug("Spatial index not enabled, using full scan")
             filters.append { [weak self] (record: BlazeDataRecord) -> Bool in
                 guard let self = self else { return false }
-                let latField = self.collection?.cachedSpatialIndexedFields?.latField ?? "latitude"
-                let lonField = self.collection?.cachedSpatialIndexedFields?.lonField ?? "longitude"
+                let settings = self.collection?.spatialSettings
+                let latField = settings?.latField ?? "latitude"
+                let lonField = settings?.lonField ?? "longitude"
                 
                 guard let lat = record.storage[latField]?.doubleValue,
                       let lon = record.storage[lonField]?.doubleValue else {

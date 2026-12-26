@@ -63,7 +63,7 @@ public final class LazyQueryIterator: IteratorProtocol, Sequence {
         // Get all record IDs from the collection
         // For truly lazy execution with sorting, we need all IDs upfront
         // For unsorted queries, we could potentially stream IDs as well
-        self.allIDs = Array(collection.indexMap.keys)
+        self.allIDs = collection.queue.sync { Array(collection.indexMap.keys) }
         
         // If sorting is required, we need to sort IDs first
         // This requires reading all records (not fully lazy, but necessary for sorting)
