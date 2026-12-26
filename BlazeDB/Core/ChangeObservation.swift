@@ -174,6 +174,8 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     private var pendingFlushWorkItem: DispatchWorkItem?
     /// How many of the pending changes waited already when the next clean-up was scheduled. Nil when none is.
     private var waitedBeforeCleanup: Int?
+    /// Its own queue: a global one gets no thread while the program computes on all cores.
+    private let cleanupQueue = DispatchQueue(label: "com.blazedb.changes.cleanup")
     private let batchDelay: TimeInterval = 0.05  // 50ms batching
     
     /// Thread-safe singleton (caller must ensure thread safety)
@@ -233,7 +235,7 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
               !observers.values.contains(where: { $0.needsEachChange }) else { return }
         waitedBeforeCleanup = pendingChanges.count
         let manager = self
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2 * batchDelay) {
+        cleanupQueue.asyncAfter(deadline: .now() + 2 * batchDelay) {
             manager.cleanUp()
         }
     }
@@ -447,7 +449,8 @@ extension BlazeDBClient {
     
     /// Observe specific queries (filtered changes)
     ///
-    /// Only notifies when changes affect records matching the predicate.
+    /// Only notifies when changes affect records matching the predicate. As with `observe(_:)`, every change of the
+    /// database waits in memory, without a limit, while the main queue does not run.
     ///
     /// - Parameters:
     ///   - predicate: Filter for relevant changes

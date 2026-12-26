@@ -88,14 +88,14 @@ final class PendingChangesMemoryTests: XCTestCase {
 
     func testAnObserverThatReplacesAnotherHearsOfTheChangesThatWait() throws {
         let (_, first) = observe()
-        let id = try insert(1)
+        let expected = [try insert(1), try insert(2)]
         Thread.sleep(forTimeInterval: 0.25)
         first.invalidate()
         let (received, second) = observe()
         defer { second.invalidate() }
         Thread.sleep(forTimeInterval: 0.25)
         letMainQueueRun()
-        XCTAssertEqual(received.all, [id])
+        XCTAssertEqual(received.all, expected)
     }
 
     func testALiveQueryKeepsOneChangeAndRefreshes() throws {
