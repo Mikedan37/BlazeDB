@@ -72,6 +72,9 @@ extension BlazeDBClient {
     /// **Safety:** Requires exclusive database access. The database must be open and
     /// have exclusive file lock. Backup will fail if another process has the database open.
     ///
+    /// Outside a transaction, it first takes records out of this database whose pages are all empty. A delete leaves them
+    /// when the process is killed. `readAll()` names them as `empty` before that.
+    ///
     /// - Parameter url: Destination URL for the backup
     /// - Returns: Statistics about the backup operation
     /// - Throws: BlazeDBError if backup fails (e.g., database locked, disk full, permission denied)
@@ -91,6 +94,11 @@ extension BlazeDBClient {
         // and stay as they are until they are copied. persist() also checkpoints.
         writeLock.lock()
         defer { writeLock.unlock() }
+        // restore(from:) takes a listed record with empty pages for one whose content is missing, and refuses the backup.
+        // 2.8.2 left such records whenever the process was killed soon after a delete.
+        // Not in a transaction: its rollback lists them again, and their pages may hold other records by then.
+        try ensureNotClosed()
+        if transactionIndexMapSnapshot == nil { try collection.removeLeftoversOfDeletes() }
         try persist()
 
         // What is there is removed below, and a folder would go with everything in it.
