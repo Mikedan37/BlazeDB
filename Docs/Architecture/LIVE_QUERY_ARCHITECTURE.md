@@ -139,6 +139,10 @@ Two delivery stages, both main-queue oriented:
 **Implications for non-UI consumers:**
 
 - CLI and XCTest code must **pump `RunLoop.main`** (or run on the main actor) to receive observer-driven callbacks within a bounded time. See `CorePathSmoke` and `BlazeLiveQueryTests` for the ~150ms pump pattern.
+- While the main queue does not run, nothing is delivered and changes wait in memory:
+  - Without observers they are dropped after about 0.1 to 0.2 seconds. With live queries only, one change stays, which is enough to refresh them.
+  - An observer of `observe(_:)` gets each change once and in order, so all of them wait, **without a limit**: about 170 MB per million changes. They are released when they were delivered, or when the last such observer is gone. `close()` does not release them.
+  - After that BlazeDB holds nothing. macOS can still count the memory for the process, because the system allocator keeps freed blocks for reuse. To tell the two apart, look at the live allocations (`leaks`, `heap`, Instruments), not at the memory footprint.
 - Query execution (`runQuery()`) runs on whatever thread calls `refresh()` — typically the main queue callback chain after a write notification.
 - Future adapters (JNI/Flow) may need a configurable dispatch target; today delivery matches UI-safe defaults.
 
