@@ -491,8 +491,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// or missing. An intact log has no missing record, apart from the image of an emptied page.
     ///
     /// Confirmed writes that the disk loses again look the same if they fit this shape. That is always so for the
-    /// last one. Several have a commit record each, which makes the file longer than one write could be, unless it
-    /// happens to end where a block ends.
+    /// last one. Several have a commit record each, which gives the file a length that one write cannot have, unless
+    /// it happens to end where a block ends.
     private func isUnfinishedWrite(fileSize: Int) throws -> Bool {
         let start = Int(committedEnd)
         let tail = try readExact(count: fileSize - start, at: committedEnd, operation: "wal_pread_magic")
@@ -528,7 +528,10 @@ internal final class WriteAheadLog: @unchecked Sendable {
             if rest.count == walCommitRecordSize { return isIntactCommit(position) || isMissing(rest) }
             // A commit in there that is not the end of the file was followed by something, so it was confirmed.
             if word(position) == walEntryMagic { return !rest.contains(where: isIntactCommit) }
-            return fileSize % walBlockSize == 0 && isMissing(rest)
+            // The length of several writes: that many commit records, and at least one page record for each.
+            let commits = rest.count / walCommitRecordSize
+            if rest.count % walCommitRecordSize == 0, commits <= position / recordSize, fileSize % walBlockSize != 0 { return false }
+            return isMissing(rest)
         }
     }
 

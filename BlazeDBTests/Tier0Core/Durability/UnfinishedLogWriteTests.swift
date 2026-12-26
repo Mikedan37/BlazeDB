@@ -77,12 +77,13 @@ final class UnfinishedLogWriteTests: XCTestCase {
         let (files, start) = try pageLog(confirmed: 2, last: 2, key: key)
         let full = try XCTUnwrap(files["app.wal"])
         let commit = full.count - WriteAheadLog.commitRecordSize
-        // Lengths that a file has after a whole record, a whole block, or a part of the commit record.
-        let usual = [start + 16 + block] + Array(commit..<full.count) + (start..<commit).filter { $0 % block == 0 }
-        for end in usual + Array(stride(from: start, to: full.count, by: 61)) {
-            var logs = [("complete up to there", Data(full.prefix(end)))]
+        let blocks = (start..<commit).filter { $0 % block == 0 }
+        // The disk took a part of a write: 100 bytes are as long as five commit records, but these need five pages.
+        let parts = [40, 100, 4_000, 16 + block, 16 + block + 40, 16 + block + 100].map { start + $0 }
+        for end in blocks + parts + Array(commit..<full.count) + Array(stride(from: start, to: full.count, by: 61)) {
+            var logs = [("complete up to there", Data(full.prefix(end))), ("nothing arrived", full.prefix(end).replacing(start..<end))]
             let lastBlock = (end - 1) / block * block
-            if usual.contains(end), lastBlock > start {
+            if lastBlock > start {
                 logs.append(("the block before the last is missing", full.prefix(end).replacing(max(start, lastBlock - block)..<lastBlock)))
             }
             for (kind, log) in logs {
