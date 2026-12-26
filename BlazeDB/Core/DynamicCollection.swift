@@ -1483,6 +1483,10 @@ public final class DynamicCollection {
         }
         
         public func fetchAll() throws -> [BlazeDataRecord] {
+            #if !BLAZEDB_LINUX_CORE
+            // Off the queue, so that a repeated read does not wait for a write that runs. Every write clears the cache.
+            if let cached = getCachedFetchAll() { return cached }
+            #endif
             // MVCC Path: Fetch all visible records at current snapshot
             if let report = try mvccReport() { return try report.readableRecords() }
             
@@ -1529,7 +1533,8 @@ public final class DynamicCollection {
                     let ids = report.unreadable.map(\.id).filter { indexMap[$0] != nil }
                     // This can have waited for vacuum().
                     if !ids.isEmpty { try store.requireOpen() }
-                    return RecordReadReport(reading: ids, with: MVCCTransaction(versionManager: versionManager, pageStore: store).read)
+                    // From the catalog. MVCC can be off by now, and then nobody keeps its versions up to date.
+                    return RecordReadReport(reading: ids, with: _fetchNoSync)
                 }
                 report.records += again.records
                 report.unreadable = again.unreadable

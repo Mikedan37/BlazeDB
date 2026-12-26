@@ -18,7 +18,8 @@ extension BlazeDBClient {
     /// When enabled, BlazeDB uses Multi-Version Concurrency Control for:
     /// - Snapshot isolation (consistent views while a writer commits)
     /// - Optimistic locking (conflict detection)
-    /// - Non-blocking reads while writes are in flight (see concurrent benchmark #12)
+    /// - Several readers next to one writer (see concurrent benchmark #12). A read waits for the write that is
+    ///   running at that moment, so it never shows half of a batch.
     ///
     /// **Performance:** MVCC is not a single-threaded throughput boost. The honest harness
     /// (`BlazeDBBenchmarks` #12: N concurrent readers + 1 writer) is the workload that

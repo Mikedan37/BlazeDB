@@ -122,4 +122,57 @@ final class MVCCSwitchTests: XCTestCase {
             try db.rollbackTransaction()
         }
     }
+
+    /// A record that looks unreadable is read again, because a delete can have freed its page after it was listed. When
+    /// MVCC was switched off meanwhile, that second look used versions that nobody kept up to date, and called a record
+    /// that was deleted and inserted again damaged.
+    func testARecordInsertedAgainIsNotCalledDamagedAfterTheSwitch() throws {
+        let db = try open()
+        defer { try? db.close() }
+        let ids = (0..<1_500).map { _ in UUID() }
+        func record(_ i: Int) -> BlazeDataRecord { BlazeDataRecord(["id": .uuid(ids[i]), "value": .int(i)]) }
+        _ = try db.insertMany(ids.indices.map(record))
+        nonisolated(unsafe) let shared = db
+        for round in 0..<10 {
+            db.setMVCCEnabled(true)
+            let group = DispatchGroup(), started = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async(group: group) {
+                started.signal()
+                do {
+                    let report = try shared.collection.readAll()
+                    XCTAssertEqual(report.unreadable.count, 0, "round \(round)")
+                } catch { XCTFail("\(error)") }
+            }
+            started.wait()
+            usleep(2_000)
+            db.setMVCCEnabled(false)
+            // The records get each other's pages.
+            for i in ids.indices.suffix(100) { try db.delete(id: ids[i]) }
+            for i in ids.indices.suffix(100).reversed() { _ = try db.insert(record(i)) }
+            group.wait()
+        }
+    }
+
+    /// The list of all records is kept for some seconds. Reading it again does not wait for a write that is running.
+    func testARepeatedFetchAllDoesNotWaitForAWrite() throws {
+        let db = try open()
+        defer { try? db.close() }
+        _ = try db.insertMany((0..<10).map { BlazeDataRecord(["value": .int($0)]) })
+        XCTAssertEqual(try db.fetchAll().count, 10)
+        nonisolated(unsafe) let shared = db
+        let writing = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0), read = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { shared.collection.queue.sync(flags: .barrier) { writing.signal(); finish.wait() } }
+        writing.wait()
+        DispatchQueue.global().async {
+            XCTAssertEqual(try? shared.fetchAll().count, 10)
+            read.signal()
+        }
+        #if !BLAZEDB_LINUX_CORE
+        XCTAssertEqual(read.wait(timeout: .now() + 3), .success, "fetchAll() waited for the write")
+        #endif
+        finish.signal()
+        #if BLAZEDB_LINUX_CORE
+        read.wait()
+        #endif
+    }
 }
