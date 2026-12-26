@@ -1078,23 +1078,13 @@ public final class PageStore: @unchecked Sendable {
 
     /// Whether the page holds nothing at all, in the log or in the file.
     internal func isEmptyPage(_ index: Int) throws -> Bool {
-        try queue.sync {
+        func check() throws -> Bool {
             let page = try stagedPageImages[index] ?? uncheckpointedPageImages[index]
                 ?? atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize)
             return page.count == pageSize && page.allSatisfy { $0 == 0 }
         }
-    }
-
-    /// Whether a page that is listed as free can hold a new record: it is empty, or was never written.
-    internal func canBeReused(_ index: Int) throws -> Bool {
-        func hasNoContent() throws -> Bool {
-            if let image = stagedPageImages[index] ?? uncheckpointedPageImages[index] { return image.allSatisfy { $0 == 0 } }
-            guard try fileSize() > index * pageSize else { return true }
-            let page = try atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize)
-            return page.count == pageSize && page.allSatisfy { $0 == 0 }
-        }
-        // Pages are also taken while a large record is written, which already is on this queue.
-        return try DispatchQueue.getSpecific(key: queueKey) != nil ? hasNoContent() : queue.sync(execute: hasNoContent)
+        // While a large record is written, new pages are taken on this queue.
+        return try DispatchQueue.getSpecific(key: queueKey) != nil ? check() : queue.sync(execute: check)
     }
 
     /// Records in the WAL that these pages no longer hold a record, without changing what

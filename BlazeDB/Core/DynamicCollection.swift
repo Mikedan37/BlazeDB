@@ -320,10 +320,11 @@ public final class DynamicCollection {
     internal func drainCachedDeletedPagesIntoMVCC() {
         guard mvccEnabled, !cachedDeletedPages.isEmpty else { return }
         let drained = cachedDeletedPages.count
-        for pageIdx in cachedDeletedPages where isReallyFree(pageIdx) {
-            versionManager.pageGC.markPageObsolete(pageIdx)
+        cachedDeletedPages = cachedDeletedPages.filter { page in
+            let isFree = isReallyFree(page)
+            if isFree == true { versionManager.pageGC.markPageObsolete(page) }
+            return isFree == nil
         }
-        cachedDeletedPages.removeAll()
         BlazeLogger.debug("♻️ [MVCC] Moved \(drained) cached deleted pages to pageGC")
     }
     

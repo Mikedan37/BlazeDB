@@ -78,10 +78,13 @@ extension DynamicCollection {
         }
 
         // Try to reuse deleted page first (FIFO for better locality)
-        while !layout.deletedPages.isEmpty {
-            let reusablePage = layout.deletedPages.removeFirst()
+        while let reusablePage = layout.deletedPages.first {
+            let isFree = isReallyFree(reusablePage)
+            layout.deletedPages.removeFirst()
+            if isFree == nil { layout.deletedPages.append(reusablePage) }
             cachedDeletedPages = layout.deletedPages
-            guard isReallyFree(reusablePage) else { continue }
+            guard let isFree else { break }
+            guard isFree else { continue }
             BlazeLogger.trace("♻️  Reusing deleted page \(reusablePage)")
             return reusablePage
         }
@@ -95,14 +98,16 @@ extension DynamicCollection {
     
     /// A page is emptied before it gets on the free list. In the list of 2.8.2, pages can still belong to a large record
     /// that was stored with MVCC on. The catalog names only the first page of it, so only the content tells.
-    internal func isReallyFree(_ page: Int) -> Bool {
+    /// `nil` when the page cannot be read right now. It stays on the list then.
+    internal func isReallyFree(_ page: Int) -> Bool? {
         do {
-            if try store.canBeReused(page) { return true }
+            if try store.isEmptyPage(page) { return true }
             BlazeLogger.warn("Page \(page) is listed as free but is not empty. It is left alone.")
+            return false
         } catch {
-            BlazeLogger.warn("Page \(page) is listed as free but cannot be read, so it is left alone: \(error.localizedDescription)")
+            BlazeLogger.warn("Page \(page) is listed as free but cannot be read, so it is not used now: \(error.localizedDescription)")
+            return nil
         }
-        return false
     }
 
     /// Track deleted page for reuse

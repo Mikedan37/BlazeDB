@@ -111,8 +111,8 @@ final class StalePageListTests: XCTestCase {
                 let large = try XCTUnwrap(db.collection.indexMap.values.first { $0.count > 1 })
                 var layout = db.collection.mutationLayoutFromMemory()
                 layout.indexMap = layout.indexMap.mapValues { [$0[0]] }
-                // Also a page that is really free, and one that was never written.
-                layout.deletedPages = large + emptied + [layout.nextPageIndex + 5]
+                // Also a page that is really free, and two that were never written: a large record could get them twice.
+                layout.deletedPages = large + emptied + [layout.nextPageIndex, layout.nextPageIndex + 1]
                 try db.close()
                 try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
 
@@ -133,6 +133,29 @@ final class StalePageListTests: XCTestCase {
                 XCTAssertEqual(try again.fetchAll().compactMap { $0.storage["s"]?.stringValue?.count }.max(), 9_000, what)
                 try again.close()
             }
+        }
+    }
+
+    /// While the disk or a locked device refuses reads, free pages are not used. They must not be forgotten either.
+    func testFreePagesStayOnTheListWhenTheyCannotBeRead() throws {
+        for mvcc in [false, true] {
+            try FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let db = try open()
+            let ids = try (0..<11).map { try db.insert(BlazeDataRecord(["v": .int($0)])) }
+            for id in ids.dropFirst() { try db.delete(id: id) }
+            try db.persist()
+            try db.collection.store.checkpoint()
+            let free = Set(db.collection.cachedDeletedPages)
+            XCTAssertEqual(free.count, 10)
+            PageStore._setReadFailureForTests(EPERM)
+            defer { PageStore._setReadFailureForTests(nil) }
+            if mvcc { db.setMVCCEnabled(true) } else { _ = try? db.insert(BlazeDataRecord(["v": .int(100)])) }
+            XCTAssertEqual(Set(db.collection.cachedDeletedPages), free, "MVCC \(mvcc)")
+            PageStore._setReadFailureForTests(nil)
+            let new = try (200..<205).map { try db.insert(BlazeDataRecord(["v": .int($0)])) }
+            XCTAssertTrue(free.isSuperset(of: new.compactMap { db.collection.indexMap[$0]?.first }), "MVCC \(mvcc)")
+            try db.close()
         }
     }
 
