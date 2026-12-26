@@ -83,7 +83,7 @@ sequenceDiagram
  PS->>DB: pwrite encrypted payload or zero page
  end
  PS->>DB: fsync main file
- PS->>DM: checkpoint() + truncate/clear per mode
+ PS->>DM: checkpoint() + truncate, clear or set aside
 ```
 
 ## Encryption and Page Format
