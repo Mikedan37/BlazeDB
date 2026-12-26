@@ -184,8 +184,11 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
         }
         set {
             handlerLock.lock()
+            let replaced = resultsHandler
             resultsHandler = newValue
             handlerLock.unlock()
+            // Not freed before the unlock: it can be the last owner of an object that sets this property as it goes.
+            withExtendedLifetime(replaced) {}
         }
     }
 
