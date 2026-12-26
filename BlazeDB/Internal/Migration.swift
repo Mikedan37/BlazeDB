@@ -45,11 +45,11 @@ extension BlazeDBClient {
         let backupMetaURL = dir.appendingPathComponent("backup_v\(version)_\(uuid).meta")
         
         // Copy database file
-        try FileManager.default.copyItem(at: fileURL, to: backupURL)
+        try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: backupURL)
         
         // Copy meta file if it exists
         if FileManager.default.fileExists(atPath: metaURL.path) {
-            try? FileManager.default.copyItem(at: metaURL, to: backupMetaURL)
+            try? BlazeAuthoritativeFileOps.copyFile(at: metaURL, to: backupMetaURL)
         }
         
         return (backupURL, backupMetaURL)
