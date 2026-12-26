@@ -208,11 +208,27 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// Syncs, and has the drive keep the order: what is written after this must not get there before it.
     private func syncInOrder() throws {
         #if canImport(Darwin)
-        // `fsync` leaves the order to the drive here. Some file systems do not know the other call.
-        if fcntl(fd, F_BARRIERFSYNC) == 0 { return }
+        // `fsync` leaves the order to the drive here.
+        var code = fcntl(fd, F_BARRIERFSYNC) == -1 ? errno : 0
+        #else
+        var code = fsync(fd) == 0 ? 0 : errno
         #endif
-        guard fsync(fd) == 0 else { throw systemError("WAL fsync failed", errno) }
+        #if DEBUG
+        if let failure = Self.nextOrderedSyncFailsForTests {
+            Self.nextOrderedSyncFailsForTests = nil
+            code = failure
+        }
+        #endif
+        // Some file systems do not know that call. After any other failure the system may have dropped what it could not
+        // write, and a second sync would report success without it.
+        if [ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY].contains(code) { code = fsync(fd) == 0 ? 0 : errno }
+        guard code == 0 else { throw systemError("WAL fsync failed", code) }
     }
+
+    #if DEBUG
+    /// Test-only: the error of the next sync that has to keep the order.
+    nonisolated(unsafe) static var nextOrderedSyncFailsForTests: Int32?
+    #endif
 
     /// Before the first record: gives the log its id, and has the catalog say that it needs the log.
     ///
@@ -231,7 +247,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 blocks += Data(count: Self.startSize - blocks.count)
                 try overwrite(blocks, at: 0)
                 try syncInOrder()
-                try? BlazeAuthoritativeFileOps.syncFolder(of: logURL)
+                // The file can be new, and must not be gone after a power loss when the catalog needs it.
+                try BlazeAuthoritativeFileOps.syncFolder(of: logURL)
             }
             try CatalogLog.needed(id).write(to: catalog.url, makeRoom: catalog.makeRoom)
             start = start ?? Start(id: id, confirmed: off_t(Self.startSize))
@@ -291,9 +308,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Refuses a log that is not the one the catalog needs. Only reads. Call it with the lock on the database, before
     /// anything opens the log, because that creates a missing one.
-    static func requireFile(at url: URL, for log: CatalogLog) throws {
+    /// - Parameter log: Nil when the catalog says nothing about a log. A log with an id has records only once its catalog
+    ///   says so, and then belongs to other files.
+    static func requireFile(at url: URL, for log: CatalogLog?) throws {
+        let isNeeded = log?.isNeeded ?? false
         guard FileManager.default.fileExists(atPath: url.path) else {
-            if log.isNeeded { throw BlazeDBError.incompleteLog(at: url, "the write-ahead log is missing") }
+            if isNeeded { throw BlazeDBError.incompleteLog(at: url, "the write-ahead log is missing") }
             return
         }
         // When it cannot be read, opening it reports why.
@@ -301,11 +321,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
         defer { handle.compatClose() }
         let size = lseek(handle.fileDescriptor, 0, SEEK_END)
         guard let start = readStart(handle.fileDescriptor, fileSize: size) else {
-            guard log.isNeeded else { return }
+            guard isNeeded else { return }
             throw BlazeDBError.incompleteLog(at: url, size == 0 ? "the write-ahead log is empty" : "the write-ahead log was cut off or damaged at its start")
         }
-        if start.id != log.id, log.isNeeded || size > off_t(startSize) {
-            throw BlazeDBError.incompleteLog(at: url, "the write-ahead log belongs to other files", isComplete: !log.isNeeded)
+        if start.id != log?.id, isNeeded || size > off_t(startSize) {
+            throw BlazeDBError.incompleteLog(at: url, "the write-ahead log belongs to other files", isComplete: !isNeeded)
         }
     }
 
@@ -875,8 +895,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
         if let start, start.confirmed != end {
             // First, and in this order: a log that is shorter than its mark looks cut off.
             try overwrite(Self.mark(id: start.id, confirmed: end), at: off_t(walBlockSize))
-            self.start?.confirmed = end
             try syncInOrder()
+            // Not before the sync: when it fails, the next try has to do all of this again.
+            self.start?.confirmed = end
         }
         try cut(to: end)
     }

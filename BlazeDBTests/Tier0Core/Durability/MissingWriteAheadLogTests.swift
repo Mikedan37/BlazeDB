@@ -22,6 +22,8 @@ final class MissingWriteAheadLogTests: XCTestCase {
         unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
         PageStore._setCheckpointFsyncFailureForTests(false)
         WriteAheadLog.cutFailsForTests = false
+        WriteAheadLog.nextOrderedSyncFailsForTests = nil
+        BlazeAuthoritativeFileOps.beforeStepForTests = nil
         KeyManager.setTestPBKDF2IterationsOverride(nil)
         BlazeDBClient.clearCachedKey()
         try? FileManager.default.removeItem(at: folder)
@@ -478,6 +480,60 @@ final class MissingWriteAheadLogTests: XCTestCase {
         try db.close()
     }
 
+    /// After a failed sync the system may have dropped the blocks. The catalog must not need a log whose id never got to
+    /// the disk, so this log goes on without one.
+    func testAFailedSyncOfTheStartIsNotTakenForASuccess() throws {
+        let first = try open()
+        _ = try first.insert(record(0))
+        try first.close()
+        for what in ["blocks", "folder"] {
+            let db = try open()
+            if what == "blocks" {
+                WriteAheadLog.nextOrderedSyncFailsForTests = EIO
+            } else {
+                BlazeAuthoritativeFileOps.beforeStepForTests = { step, _ in if step == .syncFolder { throw POSIXError(.EIO) } }
+            }
+            _ = try db.insert(record(1))
+            BlazeAuthoritativeFileOps.beforeStepForTests = nil
+            XCTAssertNil(db.collection.store.wal?.id, what)
+            XCTAssertNotEqual(CatalogLog.read(from: url("app", "meta"))?.isNeeded, true, what)
+            assertOpens(try files(), with: try values(db), what)
+            // The next empty log gets one.
+            try db.persist()
+            _ = try db.insert(record(2))
+            XCTAssertNotNil(db.collection.store.wal?.id, what)
+            assertOpens(try files(), with: try values(db), "\(what), later")
+            try db.close()
+        }
+        // A file system that does not know the ordered sync gets the ordinary one.
+        let db = try open()
+        WriteAheadLog.nextOrderedSyncFailsForTests = ENOTSUP
+        _ = try db.insert(record(3))
+        XCTAssertNotNil(db.collection.store.wal?.id)
+        try db.close()
+    }
+
+    /// The mark is set back before the log is cut. When that did not get to the disk, the next checkpoint has to do it
+    /// again, or the log is shorter than the mark that is there.
+    func testAFailedSyncOfTheMarkIsRepeatedByTheNextCheckpoint() throws {
+        let db = try open()
+        for n in 0..<5 { _ = try db.insert(record(n)) }
+        let model = try values(db)
+        let mark = try XCTUnwrap(try files()["wal"])[4_096..<start]
+        WriteAheadLog.nextOrderedSyncFailsForTests = EIO
+        XCTAssertThrowsError(try db.persist())
+        assertOpens(try files(), with: model, "after the failed checkpoint")
+        // What the drive still has, once the system dropped the block it could not write.
+        let handle = try FileHandle(forUpdating: url("app", "wal"))
+        try handle.seek(toOffset: 4_096)
+        try handle.write(contentsOf: Data(mark))
+        try handle.close()
+        try db.persist()
+        XCTAssertEqual(try files()["wal"]?.count, start)
+        assertOpens(try files(), with: model, "after the next one")
+        try db.close()
+    }
+
     func testACloseThatCannotSaveTheCatalogKeepsTheLogKnown() throws {
         let db = try open()
         _ = try db.insert(record(1))
@@ -555,6 +611,32 @@ final class MissingWriteAheadLogTests: XCTestCase {
         XCTAssertEqual(catalog.prefix(8), Data(#"{"log":""#.utf8))
         let end = try XCTUnwrap(catalog.range(of: Data(#"",""#.utf8))).lowerBound + 2
         return Data("{".utf8) + catalog[end...]
+    }
+
+    /// Going back to a copy that 2.8.2 made: its catalog says nothing about a log, and the log of the newer files is still
+    /// there. Its records would be written over the copy.
+    func testAnOldCopyNextToANewerLogIsRefused() throws {
+        let first = try open()
+        for n in 0..<20 { _ = try first.insert(record(n)) }
+        let model = try values(first)
+        try first.close()
+        var copy = try files()
+        copy["meta"] = try withoutNote(try XCTUnwrap(copy["meta"]))
+        copy["wal"] = nil
+        let db = try open()
+        for n in 20..<30 { _ = try db.insert(record(n)) }
+        try db.persist()
+        let emptied = try files()["wal"]
+        _ = try db.insert(record(30))
+        db.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(db) {
+            var mixed = copy
+            mixed["wal"] = try files()["wal"]
+            try assertRefused(mixed, "a copy of 2.8.2 next to a newer log", saying: "move copy.wal away")
+            assertOpens(copy, with: model, "the copy without that log")
+            mixed["wal"] = emptied
+            assertOpens(mixed, with: model, "a log without records can do no harm")
+        }
     }
 
     /// An update from 2.8.2: its catalog has no room for the note, also after a kill. The first write makes room.

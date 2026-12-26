@@ -78,6 +78,12 @@ struct CatalogLog: Equatable, Sendable {
         return start
     }
 
+    /// Whether there is a note that cannot be read. Nothing follows from it then.
+    static func isDamaged(in catalog: URL) -> Bool {
+        guard let start = start(of: catalog) else { return false }
+        return read(from: catalog) == nil && start.dropFirst(opening.count).dropLast(closing.count).contains { $0 != 0x20 }
+    }
+
     /// Nil when nothing is known: there is no log with an id, or an older version saved the catalog.
     static func read(from catalog: URL) -> CatalogLog? {
         start(of: catalog).flatMap { CatalogLog(text: String(decoding: $0.dropFirst(opening.count).dropLast(closing.count), as: UTF8.self)) }

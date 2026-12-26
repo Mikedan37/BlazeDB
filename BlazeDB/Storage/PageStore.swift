@@ -387,8 +387,9 @@ public final class PageStore: @unchecked Sendable {
             case .legacy:
                 // With the lock, or another process can be closing the database. Before the log is opened, which
                 // creates a missing one.
-                let log = catalogOwnsWAL ? CatalogLog.read(from: fileURL.deletingPathExtension().appendingPathExtension("meta")) : nil
-                if let log { try WriteAheadLog.requireFile(at: walURL, for: log) }
+                let metaURL = fileURL.deletingPathExtension().appendingPathExtension("meta")
+                let log = catalogOwnsWAL ? CatalogLog.read(from: metaURL) : nil
+                if catalogOwnsWAL, !CatalogLog.isDamaged(in: metaURL) { try WriteAheadLog.requireFile(at: walURL, for: log) }
                 let wal = try WriteAheadLog(logURL: walURL)
                 self.wal = wal
                 if let log, log.state == .undone, wal.id == log.id { try wal.clear() }
