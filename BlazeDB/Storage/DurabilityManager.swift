@@ -13,7 +13,7 @@ import Android
 /// - Uncommitted transaction on recovery → discarded (no .commit record)
 /// - Committed transaction after crash before page flush → replayed by RecoveryManager
 /// - Unreadable end of the WAL, with no intact entry behind it → ignored if one unfinished write can be that long
-/// - A longer one held confirmed writes → hard failure (BlazeDBError.corruptedData)
+/// - A longer one can have held confirmed writes → hard failure (BlazeDBError.corruptedData)
 /// - Unreadable entry with an intact one behind it → hard failure (WALError.midLogCorruption)
 /// - No committed write in the WAL → PageStore empties it on open
 /// - Anything ignored at the end of the WAL → PageStore keeps that WAL under another name on open, and starts a new one
@@ -310,7 +310,7 @@ public final class DurabilityManager: @unchecked Sendable {
                 if data.count % blockSize != 0, isLongerThanOneWrite(remaining, isInTransaction: isInTransaction) {
                     throw BlazeDBError.corruptedData(
                         location: url.path,
-                        reason: "The log cannot be read from byte \(offset) on (\(remaining) bytes). That is more than one unfinished write, so confirmed writes may be missing. The log was not changed. If you move it away, the store opens with what its data file has"
+                        reason: "The log cannot be read from byte \(offset) on (\(remaining) bytes). That is more than one unfinished write, so confirmed writes may be missing. The log was not changed. It can also hold confirmed writes in front of that byte that the data file does not have. If you move the log away, the store opens without them, so keep it"
                     )
                 }
                 BlazeLogger.warn("WAL scan: unfinished end at offset \(offset), \(remaining) bytes left out")
@@ -330,7 +330,8 @@ public final class DurabilityManager: @unchecked Sendable {
     /// page look the same.
     ///
     /// The length is not always right:
-    /// - 4,137 short entries are as long as 41 page entries, so 2,069 or 2,070 lost writes look like one.
+    /// - 4,137 short entries are as long as 41 page entries, so for example 2,069 or 2,070 lost writes look
+    ///   like one.
     /// - Two or more writes that were given up in front of an unfinished one are refused if all of them are unreadable.
     ///   So are a few lengths that end within a page entry.
     /// - DELETE and ABORT entries are short too. Only `BlazeTransaction` writes them, and no code of the library uses it.
@@ -419,8 +420,9 @@ public final class DurabilityManager: @unchecked Sendable {
     /// Renames the WAL to the first free `<name>.wal-kept-<n>` and starts an empty one. Caller must hold `lock`, and
     /// the lock on the database file.
     ///
-    /// It is not a copy, because a full disk has no room for one. The library never deletes a kept file. If this
-    /// throws, the WAL cannot be used until the store is opened again. That works with and without a file at `walURL`.
+    /// It is not a copy, because a full disk has no room for one. The library never deletes a kept file. If the
+    /// rename or a later step throws, the WAL cannot be used until the store is opened again. That works with and
+    /// without a file at `walURL`.
     private func startNewLog(keeping fh: FileHandle) throws {
         try Self.synchronize(fh)
         var old = stat()
