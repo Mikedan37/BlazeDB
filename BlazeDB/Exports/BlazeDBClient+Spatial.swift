@@ -45,7 +45,7 @@ extension BlazeDBClient {
     
     /// Check if spatial indexing is enabled
     public func isSpatialIndexEnabled() -> Bool {
-        return collection.cachedSpatialIndex != nil
+        return collection.spatialIndex != nil
     }
     
     /// Get spatial index statistics

@@ -16,11 +16,14 @@ extension DynamicCollection {
     
     /// Public accessor for vector index (delegates to stored property)
     public var vectorIndex: VectorIndex? {
-        return queue.sync {
-            return self._vectorIndex  // Accesses the stored property
-        }
+        return reading { _vectorIndex }
     }
     
+    /// The field that the vector index covers, or nil while vector indexing is off.
+    internal var vectorIndexedField: String? {
+        reading { _vectorIndex == nil ? nil : cachedVectorIndexedField }
+    }
+
     // MARK: - Vector Index Management
     
     /// Enable vector index for a field
@@ -69,11 +72,10 @@ extension DynamicCollection {
     
     /// Rebuild vector index (useful after bulk updates)
     public func rebuildVectorIndex() throws {
-        guard let fieldName = cachedVectorIndexedField else {
-            throw BlazeDBError.invalidQuery(reason: "Vector index not enabled")
-        }
-        
         try queue.sync(flags: .barrier) {
+            guard let fieldName = cachedVectorIndexedField else {
+                throw BlazeDBError.invalidQuery(reason: "Vector index not enabled")
+            }
             let index = VectorIndex()
             _vectorIndex = index
             

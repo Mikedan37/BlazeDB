@@ -178,6 +178,8 @@ final class OverflowChainCrashAtomicityTests: XCTestCase {
             return nextCycle
         }
         XCTAssertGreaterThan(cycleIndices.count, 2)
+        // Until a checkpoint the store reads the pages it wrote from memory, not from the file.
+        try storeCycle.checkpoint()
         try overwriteOverflowNextPointer(fileURL: cycleURL, pageIndex: cycleIndices[1], nextPageIndex: UInt32(cycleIndices[1]))
         XCTAssertEqual(storeCycle.validateOverflowChain(rootPageID: 0), .cycleDetected(cycleIndices[1]))
     }
@@ -222,6 +224,7 @@ final class OverflowChainCrashAtomicityTests: XCTestCase {
         let firstCycle = try parseFirstOverflowIndexFromV2Trailer(legacyMainCycle)
         try rewriteMainPageAsLegacyPointer(mainPageData: &legacyMainCycle, firstOverflowIndex: firstCycle)
         try storeLegacyCycle.writePage(index: 0, plaintext: legacyMainCycle)
+        try storeLegacyCycle.checkpoint()
         try overwriteOverflowNextPointer(fileURL: cycleURL, pageIndex: cycleIndices[1], nextPageIndex: UInt32(cycleIndices[1]))
         XCTAssertEqual(storeLegacyCycle.validateOverflowChain(rootPageID: 0), .cycleDetected(cycleIndices[1]))
     }

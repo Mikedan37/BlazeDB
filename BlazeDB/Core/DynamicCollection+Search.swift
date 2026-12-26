@@ -293,12 +293,12 @@ extension DynamicCollection {
         }
         
         // Already indexed?
-        if cachedSearchIndex != nil {
+        let (isIndexed, recordCount) = reading { (cachedSearchIndex != nil, indexMap.count) }
+        if isIndexed {
             return
         }
         
         // Check if threshold reached
-        let recordCount = indexMap.count
         if recordCount >= threshold {
             let fields = fieldValues.compactMap { field -> String? in
                 if case .string(let str) = field { return str }
