@@ -224,6 +224,7 @@ extension BlazeDBClient {
     /// Delete multiple records by IDs
     ///
     /// More efficient than calling delete() in a loop.
+    /// Ids that are not in the database are skipped, and a repeated id counts once.
     ///
     /// - Parameter ids: Array of UUIDs to delete
     /// - Returns: Number of records actually deleted
