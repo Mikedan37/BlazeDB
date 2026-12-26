@@ -51,12 +51,15 @@ final class SecureLayoutSignatureTests: XCTestCase {
 
         try autoreleasepool {       // stands for the caller's pool: it ends after all saves, not after each
             for _ in 0..<3 { try layout.saveSecure(to: url, signingKey: key) }      // what is created once
-            let before = bytesInUse()
-            for _ in 0..<120 { try layout.saveSecure(to: url, signingKey: key) }
-            let grown = Double(bytesInUse() - before) / 1_048_576
-            print("120 saves of a catalog with 2,000 records left \(grown) MB behind")
-            // The whole process is measured, so other work in it counts too: CI measured 0.2 to 2.03 MB for good code.
-            XCTAssertLessThan(grown, 6, "without a pool of its own it was 50 MB")
+            // The whole process is measured, so other work in it counts too, and once it was 7 MB on CI. That does not come
+            // back in every round. What a save leaves behind does.
+            let rounds = try (0..<5).map { _ in
+                let before = bytesInUse()
+                for _ in 0..<30 { try layout.saveSecure(to: url, signingKey: key) }
+                return Double(bytesInUse() - before) / 1_048_576
+            }
+            print("30 saves of a catalog with 2,000 records left these MB behind: \(rounds)")
+            XCTAssertLessThan(rounds.min() ?? 99, 1.5, "without a pool of its own it was 12 MB in every round")
         }
         XCTAssertEqual(try StorageLayout.loadSecure(from: url, signingKey: key).indexMap.count, 2_003)
     }
