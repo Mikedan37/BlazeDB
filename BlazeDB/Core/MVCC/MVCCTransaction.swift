@@ -40,6 +40,8 @@ public class MVCCTransaction {
     
     /// Changes made in this transaction (for rollback)
     private var pendingWrites: [(UUID, RecordVersion)] = []
+    /// Records this transaction deleted. The version manager hears of them in `commit()`.
+    private var pendingDeletes: Set<UUID> = []
     /// This transaction appended page records that a later commit must not cover if we abort.
     private var appendedWALPages = false
     
@@ -85,11 +87,11 @@ public class MVCCTransaction {
         }
         
         // Get the version visible to this snapshot
-        guard let version = versionManager.getVersion(
+        guard !pendingDeletes.contains(recordID), let version = versionManager.getVersion(
             recordID: recordID,
             snapshot: snapshotVersion
         ) else {
-            return nil  // Record doesn't exist at this snapshot
+            return nil  // Record doesn't exist at this snapshot, or this transaction deleted it
         }
         
         // Read from page store
@@ -228,7 +230,7 @@ public class MVCCTransaction {
         return pageIndices
     }
     
-    /// Delete a record (creates a deleted version)
+    /// Delete a record. Other transactions see it until `commit()` succeeds.
     public func delete(recordID: UUID) throws {
         guard isActive else {
             throw BlazeDBError.transactionFailed(
@@ -238,7 +240,7 @@ public class MVCCTransaction {
         }
         
         // Check if record exists at our snapshot
-        guard versionManager.getVersion(
+        guard !pendingDeletes.contains(recordID), versionManager.getVersion(
             recordID: recordID,
             snapshot: snapshotVersion
         ) != nil else {
@@ -258,12 +260,8 @@ public class MVCCTransaction {
             )
         }
         
-        // Mark as deleted
-        try versionManager.deleteVersion(
-            recordID: recordID,
-            atSnapshot: snapshotVersion,
-            byTransaction: transactionID
-        )
+        // Track for commit/rollback
+        pendingDeletes.insert(recordID)
     }
     
     // MARK: - Transaction Control
@@ -287,12 +285,23 @@ public class MVCCTransaction {
         // Flush all pending writes to disk
         try pageStore.synchronize()
         
+        // Before the writes: a record deleted and then written again keeps its new version.
+        for recordID in pendingDeletes {
+            // It throws only if the record is already gone, and the commit is on disk by now.
+            try? versionManager.deleteVersion(
+                recordID: recordID,
+                atSnapshot: snapshotVersion,
+                byTransaction: transactionID
+            )
+        }
+        
         // Add all versions to version manager
         for (_, version) in pendingWrites {
             versionManager.addVersion(version)
         }
         
         pendingWrites.removeAll()
+        pendingDeletes.removeAll()
         isActive = false
         
         BlazeLogger.debug("✅ Transaction \(transactionID) committed")
@@ -307,6 +316,7 @@ public class MVCCTransaction {
         // Discard pending writes. Page bytes may already be in the WAL;
         // aborting the open group keeps a later commit from covering them.
         pendingWrites.removeAll()
+        pendingDeletes.removeAll()
         isActive = false
         if appendedWALPages {
             pageStore?.abortUncommittedWALGroup()
