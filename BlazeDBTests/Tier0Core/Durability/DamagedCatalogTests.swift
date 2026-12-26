@@ -511,6 +511,22 @@ final class DamagedCatalogTests: XCTestCase {
         try await db.close()
     }
 
+    /// The name of this index does not say where one field ends and the next begins.
+    func testRestoreKeepsAnIndexOnAFieldWithAPlus() async throws {
+        var db = try open(url)
+        for i in 0..<30 { try await db.insert(BlazeDataRecord(["c": .string("s\(i % 3)"), "a+b": .int(i % 2)])) }
+        try db.collection.createIndex(on: ["c", "a+b"])
+        try await db.close()
+        db = try open(url)
+        func found() throws -> Int { try db.collection.fetch(byIndexedFields: ["c", "a+b"], values: ["s1", 1]).count }
+        XCTAssertEqual(try found(), 5)
+        let backup = dir.appendingPathComponent("backup.blazedb")
+        _ = try await db.backup(to: backup)
+        try await db.restore(from: backup)
+        XCTAssertEqual(try found(), 5)
+        try await db.close()
+    }
+
     /// The backup is checked before anything is closed, so whatever the open database had stays.
     func testARefusedRestoreLeavesTheOpenDatabaseAlone() async throws {
         let db = try open(url)
@@ -530,12 +546,145 @@ final class DamagedCatalogTests: XCTestCase {
         let collection = ObjectIdentifier(db.collection)
         do { try await db.restore(from: backup); XCTFail("restored a damaged backup") } catch BlazeDBError.corruptedData {}
         XCTAssertEqual(ObjectIdentifier(db.collection), collection)
+        // This one cannot even be copied.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: backup.path)
+        do { try await db.restore(from: backup); XCTFail("restored a backup that cannot be read") } catch {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+        XCTAssertEqual(ObjectIdentifier(db.collection), collection)
         XCTAssertTrue(db.collection.hasRangeIndex(for: "value"))
         #if !BLAZEDB_LINUX_CORE
         XCTAssertEqual(try near(), 5)
         XCTAssertNotNil(db.collection.vectorIndex)
         #endif
         try await db.close()
+    }
+
+    /// The old files are gone already when this backup cannot be copied completely, so they have to be put back.
+    func testARestoreThatFailsHalfWayPutsTheDatabaseBack() throws {
+        for mvcc in [false, true] {
+            let records = try seed()
+            let db = try open(url)
+            db.setMVCCEnabled(mvcc)
+            let backup = dir.appendingPathComponent("backup.blazedb")
+            _ = try db.backup(to: backup)
+            // Copied last, and a folder cannot be opened as a file.
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent("backup.indexes"), withIntermediateDirectories: true)
+            let restore: (URL) throws -> Void = db.restore
+            for round in 1...2 {
+                try db.insert(BlazeDataRecord(["value": .int(round)]))
+                XCTAssertThrowsError(try restore(backup))
+                XCTAssertEqual(try db.fetchAll().count, records.count + round)
+            }
+            try db.close()
+            let reopened = try open(url)
+            XCTAssertEqual(try reopened.fetchAll().count, records.count + 2)
+            for (id, record) in records { XCTAssertEqual(try reopened.fetch(id: id)?.storage["value"], record.storage["value"]) }
+            try reopened.close()
+            try FileManager.default.removeItem(at: dir)
+            try setUpWithError()
+        }
+    }
+
+    /// Someone picks the open database itself, or a link to it.
+    func testTheOpenDatabaseIsNotRestoredFromItself() throws {
+        let records = try seed()
+        let db = try open(url)
+        let link = dir.appendingPathComponent("latest.blazedb")
+        for ext in ["blazedb", "meta"] {
+            try FileManager.default.createSymbolicLink(
+                at: dir.appendingPathComponent("latest.\(ext)"), withDestinationURL: dir.appendingPathComponent("app.\(ext)"))
+        }
+        let restore: (URL) throws -> Void = db.restore
+        for source in [url, link] {
+            XCTAssertThrowsError(try restore(source)) {
+                guard case BlazeDBError.invalidInput = $0 else { return XCTFail("\($0)") }
+            }
+            XCTAssertEqual(try db.fetchAll().count, records.count)
+        }
+        try db.close()
+        let reopened = try open(url)
+        XCTAssertEqual(try reopened.fetchAll().count, records.count)
+        try reopened.close()
+    }
+
+    /// The drive with the backup is ejected after the check. Restore waits for the lock at that moment.
+    func testABackupThatDisappearsIsNotTakenForAnEmptyDatabase() throws {
+        let records = try seed()
+        let db = try open(url)
+        let backup = dir.appendingPathComponent("backup.blazedb"), meta = dir.appendingPathComponent("backup.meta")
+        _ = try db.backup(to: backup)
+        let timeout = FileSwapLock.timeout
+        FileSwapLock.timeout = 20
+        defer { FileSwapLock.timeout = timeout }
+        nonisolated(unsafe) let busy = try FileSwapLock(for: url, operation: "test")
+        let folder = dir!
+        Thread.detachNewThread {
+            func isPreparing() -> Bool {
+                ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).contains { $0.hasPrefix("txn_") }
+            }
+            for _ in 0..<1_000 where !isPreparing() { usleep(10_000) }
+            usleep(100_000)
+            for file in [backup, meta] { try? FileManager.default.removeItem(at: file) }
+            busy.release()
+        }
+        let restore: (URL) throws -> Void = db.restore
+        XCTAssertThrowsError(try restore(backup)) { XCTAssertTrue("\($0)".contains("backup.blazedb is missing"), "\($0)") }
+        XCTAssertEqual(try db.fetchAll().count, records.count)
+        try db.close()
+        let reopened = try open(url)
+        XCTAssertEqual(try reopened.fetchAll().count, records.count)
+        try reopened.close()
+    }
+
+    /// The restored database is a file of its own that can be written, whatever the backup is.
+    func testRestoreFromALinkAndFromAWriteProtectedBackup() async throws {
+        let records = try seed()
+        let db = try open(url)
+        let folder = dir.appendingPathComponent("backups")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let backup = folder.appendingPathComponent("monday.blazedb"), link = folder.appendingPathComponent("latest.blazedb")
+        _ = try await db.backup(to: backup)
+        for ext in ["blazedb", "meta"] {
+            let file = folder.appendingPathComponent("monday.\(ext)")
+            try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("latest.\(ext)"), withDestinationURL: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+        }
+        let before = try Data(contentsOf: backup)
+        for source in [backup, link] {
+            let valid = try await db.verifyBackup(at: source)
+            XCTAssertTrue(valid)
+            try await db.insert(BlazeDataRecord(["value": .int(1)]))
+            try await db.restore(from: source)
+            var count = try await db.fetchAll().count
+            XCTAssertEqual(count, records.count)
+            for i in 0..<5 { try await db.insert(BlazeDataRecord(["value": .int(i)])) }
+            try await db.persist()
+            count = try await db.fetchAll().count
+            XCTAssertEqual(count, records.count + 5)
+            XCTAssertEqual(try Data(contentsOf: backup), before, "the backup was changed")
+        }
+        try await db.close()
+    }
+
+    /// With MVCC on, only the list of free pages is wrong. Inserts must not be given those pages.
+    func testRestoreCorrectsAFreeListThatNamesPagesInUseWithMVCC() throws {
+        let records = try seed()
+        let db = try open(url)
+        db.setMVCCEnabled(true)
+        let backup = dir.appendingPathComponent("backup.blazedb"), catalog = dir.appendingPathComponent("backup.meta")
+        _ = try db.backup(to: backup)
+        let key = db.collection.encryptionKey
+        var layout = try StorageLayout.loadSecure(from: catalog, signingKey: key)
+        layout.deletedPages += Array(Set(layout.indexMap.values.joined()))
+        try layout.saveSecure(to: catalog, signingKey: key)
+        let restore: (URL) throws -> Void = db.restore
+        try restore(backup)
+        for i in 0..<30 { XCTAssertNoThrow(try db.insert(BlazeDataRecord(["value": .int(500 + i)]))) }
+        try db.close()
+        let reopened = try open(url)
+        XCTAssertEqual(try reopened.fetchAll().count, records.count + 30)
+        for (id, record) in records { XCTAssertEqual(try reopened.fetch(id: id)?.storage["value"], record.storage["value"]) }
+        try reopened.close()
     }
 
     /// verifyBackup says no to what restore refuses, and its copy does not stay behind.

@@ -218,6 +218,11 @@ extension BlazeDBClient {
             )
         }
         
+        // Restoring replaces this file, so it cannot be the source as well.
+        guard url.resolvingSymlinksInPath().path != fileURL.resolvingSymlinksInPath().path else {
+            throw BlazeDBError.invalidInput(reason: "\(url.lastPathComponent) is the open database itself, not a backup of it")
+        }
+
         // Verify backup metadata exists
         let backupMetaURL = url.deletingPathExtension().appendingPathExtension("meta")
         guard FileManager.default.fileExists(atPath: backupMetaURL.path) else {
@@ -237,8 +242,8 @@ extension BlazeDBClient {
         // Then all of it, on a copy, so that a damaged backup is refused while this database is open and stays untouched.
         do {
             if let problem = try problemOfBackup(at: url) { throw problem }
-        } catch let error as CocoaError {
-            // No room for the copy, for example. The same check runs again below, before the old database is given up.
+        } catch where Self.isOutOfSpace(error) {
+            // No room for the copy. The same check runs again below, before the old database is given up.
             BlazeLogger.warn("Could not check a copy of the backup first: \(error.localizedDescription)")
         }
 
@@ -280,7 +285,11 @@ extension BlazeDBClient {
             let source = ext.map { backup.deletingPathExtension().appendingPathExtension($0) } ?? backup
             let target = ext.map { fileURL.deletingPathExtension().appendingPathExtension($0) } ?? fileURL
             BlazeAuthoritativeFileOps.removeItemIfExists(at: target, context: "restore(replace)")
-            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            guard FileManager.default.fileExists(atPath: source.path) else {
+                if ext == "indexes" { continue }
+                // The drive with the backup is gone, for example. Without this, an empty database would be opened.
+                throw BlazeDBError.corruptedData(location: "backup", reason: "\(source.lastPathComponent) is missing")
+            }
             try copyUnlocked(source, to: target)
             let handle = try FileHandle(forUpdating: target)
             defer { handle.compatClose() }
@@ -631,7 +640,8 @@ extension BlazeDBClient {
     private func problemOfBackup(at url: URL) throws -> Error? {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("blazedb-verify-\(UUID().uuidString)")
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        // The catalog holds values of indexed fields, and others can read the temporary folder on Linux.
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { BlazeAuthoritativeFileOps.removeItemIfExists(at: folder, context: "problemOfBackup") }
 
         let copy = folder.appendingPathComponent("backup.blazedb")
@@ -654,12 +664,22 @@ extension BlazeDBClient {
         }
     }
 
-    /// Without the lock that the Finder can put on a file. A locked copy could not be changed or removed again.
+    /// A file of its own that can be changed: not a link to the source, and without its write protection or the lock
+    /// that the Finder can put on a file.
     private func copyUnlocked(_ source: URL, to target: URL) throws {
-        try FileManager.default.copyItem(at: source, to: target)
+        try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: target)
         #if canImport(Darwin)
         try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: target.path)
         #endif
+        // Some file systems have no permissions. Opening the file fails later if it matters.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+    }
+
+    private static func isOutOfSpace(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain, error.code == CocoaError.fileWriteOutOfSpace.rawValue { return true }
+        if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOSPC) { return true }
+        return (error.userInfo[NSUnderlyingErrorKey] as? Error).map(isOutOfSpace) ?? false
     }
 
     private func requireSameSalt(asBackupAt url: URL) throws {

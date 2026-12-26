@@ -55,7 +55,7 @@ extension DynamicCollection {
                     reason: "\(damaged) of \(indexMap.count) records cannot be read or share a page with another record. recoverDatabase(at:password:to:) can save the others"
                 )
             }
-            for name in secondaryIndexDefinitions.keys {
+            for name in definitions.keys {
                 let entries = secondaryIndexes[name]?.values.reduce(0) { $0 + $1.count } ?? 0
                 if entries != expectedEntries[name, default: 0] { stale.insert(name) }
             }
@@ -77,10 +77,16 @@ extension DynamicCollection {
         resyncMVCCWithCatalog()
     }
 
-    /// A saved catalog lists the fields of an index in alphabetical order (#663). Its name has them in the order of its keys.
-    private static func fieldsInKeyOrder(of name: String, defined fields: [String]) -> [String] {
-        let named = name.components(separatedBy: "+")
-        return named.sorted() == fields.sorted() ? named : fields
+    /// A saved catalog lists the fields of an index in alphabetical order (#663). Its name has them in the order of its
+    /// keys, joined with a plus, which a field name can hold too. Nil if the fields cannot be joined to this name.
+    private static func fieldsInKeyOrder(of name: String, defined fields: [String]) -> [String]? {
+        if fields.count == 1 { return name == fields[0] ? fields : nil }
+        for (position, field) in fields.enumerated() where name.hasPrefix(field + "+") {
+            var others = fields
+            others.remove(at: position)
+            if let rest = fieldsInKeyOrder(of: String(name.dropFirst(field.count + 1)), defined: others) { return [field] + rest }
+        }
+        return nil
     }
 
     /// The key under which `insert` and `createIndex(on:)` list a record.
