@@ -12,8 +12,9 @@ import Android
 /// Replay policy:
 /// - Uncommitted transaction on recovery → discarded (no .commit record)
 /// - Committed transaction after crash before page flush → replayed by RecoveryManager
-/// - Partial trailing WAL entry → ignored (torn write)
-/// - Corruption in middle of WAL → hard failure (WALError.midLogCorruption)
+/// - Unreadable end of the WAL, with no intact entry behind it → ignored (unfinished write)
+/// - Unreadable entry with an intact one behind it → hard failure (WALError.midLogCorruption)
+/// - No committed write in the WAL → PageStore empties it on open
 public final class DurabilityManager: @unchecked Sendable {
 
     // MARK: - State
@@ -220,9 +221,14 @@ public final class DurabilityManager: @unchecked Sendable {
     /// Handles:
     /// - Empty file → return `[]`
     /// - Valid entries → collect in array
-    /// - Torn trailing entry (remaining bytes < 2 * minEntrySize after parse failure) → stop, return what we have
-    /// - Mid-log corruption (significant data remains after parse failure) → throw `WALError.midLogCorruption`
-    /// - LSN monotonicity violation → throw `WALError.midLogCorruption`
+    /// - An entry fails, and fewer than 2 * minEntrySize bytes are left → stop, return what we have
+    /// - An entry fails, and an intact one lies at or behind its position → throw `WALError.midLogCorruption`.
+    ///   An entry whose LSN does not increase is intact, so it is refused here too.
+    /// - An entry fails, and no intact one follows → the unfinished end of a crash: stop, return what we have
+    /// - A log of the legacy mode → throw `WALError.midLogCorruption`
+    ///
+    /// If the disk loses confirmed writes up to the end of the log, that looks like an unfinished end, and they are
+    /// left out.
     public static func scanEntries(from url: URL) throws -> [WALEntry] {
         let data = try Data(contentsOf: url)
         if data.isEmpty { return [] }
@@ -249,14 +255,28 @@ public final class DurabilityManager: @unchecked Sendable {
                 if remaining < 2 * minEntrySize {
                     // Torn trailing entry — tolerate it
                     break
-                } else {
-                    // Significant data remains — this is mid-log corruption
+                }
+                // A log of the legacy mode has no entry of this format, but it can hold confirmed writes.
+                if WriteAheadLog.isLog(data) || containsIntactEntry(in: data, from: offset) {
                     throw WALError.midLogCorruption
                 }
+                BlazeLogger.warn("WAL scan: unfinished end at offset \(offset), \(remaining) bytes left out")
+                break
             }
         }
 
         return entries
+    }
+
+    /// Searches every position, because a damaged length field hides where the next entry starts.
+    private static func containsIntactEntry(in data: Data, from offset: Int) -> Bool {
+        let magic = Data(WALEntry.magic)
+        var position = offset
+        while let found = data.range(of: magic, in: position..<data.endIndex) {
+            if (try? WALEntry.readNext(from: data, at: found.lowerBound)) != nil { return true }
+            position = found.lowerBound + 1
+        }
+        return false
     }
 
     // MARK: - Checkpoint
@@ -290,15 +310,34 @@ public final class DurabilityManager: @unchecked Sendable {
         }
         try Self.fsyncDirectory(at: metaURL.deletingLastPathComponent())
 
-        // Truncate WAL file to 0
+        try truncateToZero(fh)
+
+        _lastCheckpointLSN = checkpointLSN
+    }
+
+    /// Empties a WAL without a committed write. Call it on open, with the lock on the database file.
+    ///
+    /// The next commit would land behind what a crash left, and a scan could not read past an unfinished entry.
+    /// Unlike `checkpoint()`, this writes no `.wal-meta`, so it also works on a full disk.
+    internal func discardUncommittedEntries() throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let fh = fileHandle else {
+            throw WALError.recoveryFailed("WAL file handle is closed")
+        }
+        guard lseek(fh.fileDescriptor, 0, SEEK_END) != 0 else { return }
+        try truncateToZero(fh)
+    }
+
+    /// Caller must hold `lock`.
+    private func truncateToZero(_ fh: FileHandle) throws {
         guard ftruncate(fh.fileDescriptor, 0) == 0 else {
             throw WALError.recoveryFailed("could not truncate the WAL: \(String(cString: strerror(errno)))")
         }
         durableOffset = 0
         try Self.synchronize(fh)
         cutNeedsSync = false
-
-        _lastCheckpointLSN = checkpointLSN
         entriesSinceCheckpoint = 0
     }
 

@@ -739,7 +739,12 @@ public final class PageStore: @unchecked Sendable {
     // MARK: - Unified WAL Recovery
 
     private func _replayUnifiedWAL() throws {
-        guard try _applyCommittedUnifiedWALLocked() > 0 else { return }
+        guard try _applyCommittedUnifiedWALLocked() > 0 else {
+            // Nothing was committed. Drop what a crash left, or the next commit lands behind it. It may never have
+            // been synced, so the log must not count it as durable either.
+            try durabilityManager?.discardUncommittedEntries()
+            return
+        }
 
         #if DEBUG
         if Self.replayFsyncFailureEnabledForTests() {

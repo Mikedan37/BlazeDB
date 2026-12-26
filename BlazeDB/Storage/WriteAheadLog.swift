@@ -78,6 +78,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// Fixed size of a commit record. Tests use this to locate records.
     internal static let commitRecordSize = 20
 
+    /// Whether `data` begins with a page record, as every log of this format does.
+    static func isLog(_ data: Data) -> Bool {
+        data.count >= 4 && data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } == walEntryMagic.littleEndian
+    }
+
     /// Open (or create) the WAL file.
     init(logURL: URL) throws {
         self.logURL = logURL

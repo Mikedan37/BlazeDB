@@ -23,8 +23,8 @@ public struct RecoveryResult: Sendable {
 /// 5. Return them in LSN order for the caller to apply
 ///
 /// Torn-write handling is delegated to DurabilityManager.scanEntries:
-/// - Invalid trailing entry → ignored (torn write from crash)
-/// - Invalid entry in the middle with valid entries after → hard failure
+/// - Invalid entry with no intact entry behind it → ignored, with everything after it (unfinished write)
+/// - Invalid entry with an intact entry behind it → hard failure
 public enum RecoveryManager {
 
     /// Recover committed writes from a WAL file.
