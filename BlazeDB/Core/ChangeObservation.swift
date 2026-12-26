@@ -110,7 +110,8 @@ internal final class UncommittedReads: @unchecked Sendable {
         func end() { overlapped = start.isOpen || rows.state.begun != start.begun }
 
         /// Call this right before the result is shown, because showing it can lead to the next rollback.
-        func show() { reads.finish(isStale: overlapped) }
+        /// An error replaces no rows: rows that were shown before and can be stale stay so.
+        func show(isError: Bool = false) { reads.finish(isStale: isError && !overlapped ? nil : overlapped) }
 
         /// The result will not be shown. What was shown before stays.
         func drop() { reads.finish(isStale: nil) }

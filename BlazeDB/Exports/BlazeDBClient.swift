@@ -2300,6 +2300,9 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         transactionIndexMapSnapshot = snapshot.0
         uncommittedRows.begin()
+        // A write that is still running can begin a transaction, for example in the closure of
+        // `updateMany(where:)`. What it changed before is not taken back by a rollback.
+        settlePendingChanges()
         transactionSecondaryIndexesSnapshot = snapshot.1
         transactionRecordSnapshot = snapshot.2
         transactionFreePagesSnapshot = snapshot.3

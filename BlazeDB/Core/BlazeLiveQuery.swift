@@ -266,12 +266,13 @@ public final class BlazeLiveQuery<T: BlazeStorable>: @unchecked Sendable {
         guard let handler else { return read.drop() }
 
         let box = ResultBox(value: result)
+        let isError = (try? result.get()) == nil
         if Thread.isMainThread {
-            read.show()
+            read.show(isError: isError)
             handler(box.value)
         } else {
             DispatchQueue.main.async {
-                read.show()
+                read.show(isError: isError)
                 handler(box.value)
             }
         }

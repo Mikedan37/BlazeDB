@@ -115,6 +115,98 @@ final class LiveQueryRollbackTests: XCTestCase {
         await MainActor.run { screen.query.stop() }
     }
 
+    /// The closure that picks the records begins a transaction after the first record was changed.
+    func testAChangeMadeBeforeTheTransactionIsShownAfterItsRollback() throws {
+        for title in ["one", "two"] { _ = try db.put(Note(title: title)) }
+        pump(0.2)
+        for rollsBackInside in [true, false] {
+            let screen = Screen(db)
+            screen.query.start()
+            let db = self.db!
+            let title = "changed \(rollsBackInside)"
+            var calls = 0
+            _ = try db.updateMany(where: { _ in
+                calls += 1
+                guard calls == 2 else { return calls == 1 }
+                do {
+                    try db.beginTransaction()
+                    if rollsBackInside { try db.rollbackTransaction() }
+                } catch { XCTFail("\(error)") }
+                return false
+            }, set: ["title": .string(title)])
+            if !rollsBackInside { try db.rollbackTransaction() }
+            pump(0.4)
+            let expected = try stored()
+            XCTAssertTrue(expected.contains(title))
+            XCTAssertEqual(screen.titles, expected)
+            screen.query.stop()
+        }
+    }
+
+    /// The handler ignores the error and keeps the rows it got before, which the rollback took back.
+    func testAFailedRefreshAfterTheRollbackDoesNotPreventTheNextOne() throws {
+        let db = self.db!
+        _ = try db.put(Note(title: "kept"))
+        pump(0.2)
+        let query = BlazeLiveQuery<Note>(db: db)
+        var titles: Set<String> = []
+        var failures = 0
+        query.onResults = { result in
+            switch result {
+            case .success(let rows): titles = Set(rows.map(\.title))
+            case .failure: failures += 1
+            }
+        }
+        query.start()
+        try db.beginTransaction()
+        _ = try db.put(Note(title: "gone"))
+        query.refresh()
+        XCTAssertEqual(titles, ["kept", "gone"])
+        try db.rollbackTransaction()
+
+        // A closed collection, as the refresh meets it while vacuum() replaces the file.
+        let other = try BlazeDBClient(name: "closed", fileURL: tempDir.appendingPathComponent("closed.blazedb"), password: "Live-Stress-2026!")
+        let closed = other.collection
+        try other.close()
+        let open = db.collection
+        db.collection = closed
+        query.refresh()
+        db.collection = open
+        XCTAssertEqual(failures, 1)
+        pump(0.4)
+        XCTAssertEqual(titles, ["kept"])
+        query.stop()
+    }
+
+    /// The transaction begins and ends while the query reads, so it is open neither before nor after.
+    func testAResultCanBeStaleWhenATransactionCameAndWentDuringTheRead() {
+        let rows = UncommittedRows()
+        let reads = UncommittedReads()
+        let read = reads.begin(rows)
+        rows.begin()
+        rows.end()
+        read.end()
+        read.show()
+        XCTAssertTrue(reads.canBeStale)
+
+        let next = reads.begin(rows)
+        next.end()
+        next.show()
+        XCTAssertFalse(reads.canBeStale)
+    }
+
+    /// The rollback asks while the query still reads. It has shown nothing yet, but it will.
+    func testAResultCanBeStaleUntilARunningReadIsShown() {
+        let rows = UncommittedRows()
+        let reads = UncommittedReads()
+        let read = reads.begin(rows)
+        XCTAssertTrue(reads.canBeStale)
+        read.end()
+        XCTAssertTrue(reads.canBeStale)
+        read.drop()
+        XCTAssertFalse(reads.canBeStale)
+    }
+
     // MARK: - A rollback in the handler does not start a loop
 
     func testHandlersThatRollBackAreCalledOnce() throws {
