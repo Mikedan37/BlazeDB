@@ -110,8 +110,10 @@ internal final class UncommittedReads: @unchecked Sendable {
         func end() { overlapped = start.isOpen || rows.state.begun != start.begun }
 
         /// Call this right before the result is shown, because showing it can lead to the next rollback.
-        /// An error replaces no rows: rows that were shown before and can be stale stay so.
-        func show(isError: Bool = false) { reads.finish(isStale: isError && !overlapped ? nil : overlapped) }
+        func show() { reads.finish(isStale: overlapped) }
+
+        /// The same for an error. It replaces no rows: rows that were shown before and can be stale stay so.
+        func fail() { reads.finish(isStale: overlapped ? true : nil) }
 
         /// The result will not be shown. What was shown before stays.
         func drop() { reads.finish(isStale: nil) }
@@ -121,7 +123,7 @@ internal final class UncommittedReads: @unchecked Sendable {
     private var running = 0
     private var stale = false
 
-    /// Every read must end with `show()` or `drop()`.
+    /// Every read must end with `show()`, `fail()` or `drop()`.
     func begin(_ rows: UncommittedRows) -> Read {
         lock.lock()
         running += 1
@@ -136,10 +138,14 @@ internal final class UncommittedReads: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Also true until the result of a running refresh is shown, because it may hold such rows.
-    var canBeStale: Bool {
+    /// Whether a rollback has to refresh the query. Also true until the result of a running refresh is shown, because
+    /// it may hold such rows.
+    ///
+    /// Each stale result gets one refresh. If that fails, the next rollback does not ask for another one: the handler
+    /// of the error can be what rolls back, and it would never end.
+    func takeStale() -> Bool {
         lock.lock()
-        defer { lock.unlock() }
+        defer { stale = false; lock.unlock() }
         return stale || running > 0
     }
 }
@@ -248,7 +254,7 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         let observersCopy = currentObservers.values.compactMap { registration -> ChangeObserver? in
             var wantsRollback = false
             if let client = registration.rollbackClient, let toAll = rollbacks[client] {
-                wantsRollback = toAll || registration.reads?.canBeStale ?? true
+                wantsRollback = (registration.reads?.takeStale() ?? true) || toAll
             }
             return changesToNotify.isEmpty && !wantsRollback ? nil : registration.observer
         }

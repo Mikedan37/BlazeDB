@@ -286,6 +286,9 @@ public final class BlazeQueryObserver: ObservableObject {
 
             } catch {
                 BlazeLogger.error("@BlazeDataQuery fetch failed: \(error)")
+                shown = true
+                read.end()
+                read.fail()
                 self.error = error
                 self.isLoading = false
             }

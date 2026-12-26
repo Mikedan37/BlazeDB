@@ -54,9 +54,9 @@ final class LiveQueryRollbackTests: XCTestCase {
         Set(try db.fetchAll(Note.self).map(\.title))
     }
 
-    private func rollBackAWrite() {
+    private func rollBackAWrite(title: String? = "never stored") {
         guard (try? db.beginTransaction()) != nil else { return }
-        _ = try? db.put(Note(title: "never stored"))
+        if let title { _ = try? db.put(Note(title: title)) }
         try? db.rollbackTransaction()
     }
 
@@ -187,12 +187,12 @@ final class LiveQueryRollbackTests: XCTestCase {
         rows.end()
         read.end()
         read.show()
-        XCTAssertTrue(reads.canBeStale)
+        XCTAssertTrue(reads.takeStale())
 
         let next = reads.begin(rows)
         next.end()
         next.show()
-        XCTAssertFalse(reads.canBeStale)
+        XCTAssertFalse(reads.takeStale())
     }
 
     /// The rollback asks while the query still reads. It has shown nothing yet, but it will.
@@ -200,11 +200,11 @@ final class LiveQueryRollbackTests: XCTestCase {
         let rows = UncommittedRows()
         let reads = UncommittedReads()
         let read = reads.begin(rows)
-        XCTAssertTrue(reads.canBeStale)
+        XCTAssertTrue(reads.takeStale())
         read.end()
-        XCTAssertTrue(reads.canBeStale)
+        XCTAssertTrue(reads.takeStale())
         read.drop()
-        XCTAssertFalse(reads.canBeStale)
+        XCTAssertFalse(reads.takeStale())
     }
 
     // MARK: - A rollback in the handler does not start a loop
@@ -219,6 +219,37 @@ final class LiveQueryRollbackTests: XCTestCase {
         XCTAssertEqual(screens.map(\.deliveries), [2, 2])
         XCTAssertEqual(screens.map(\.titles), [["kept"], ["kept"]])
         screens.forEach { $0.query.stop() }
+    }
+
+    /// After the rollback no record has the field to sort by, so the query fails from then on. Its handler rolls back
+    /// a transaction for each error.
+    func testAHandlerThatRollsBackAfterAnErrorIsNotCalledForever() throws {
+        let db = self.db!
+        _ = try db.insert(BlazeDataRecord(["name": .string("no title")]))
+        pump(0.2)
+        let query = BlazeLiveQuery<Note>(db: db, sortBy: "title")
+        var titles: [String] = [], errors = 0, inTransaction = true
+        query.onResults = { [unowned self] result in
+            switch result {
+            case .success(let rows): titles = rows.map(\.title)
+            case .failure:
+                errors += 1
+                if !inTransaction { rollBackAWrite(title: nil) }
+            }
+        }
+        query.start()
+        try db.beginTransaction()
+        _ = try db.put(Note(title: "gone"))
+        query.refresh()
+        XCTAssertEqual(titles, ["gone"])
+        inTransaction = false
+        try db.rollbackTransaction()
+        pump(0.4)
+        let after = errors
+        XCTAssertGreaterThan(after, 0, "the query has to fail")
+        pump(0.4)
+        XCTAssertEqual(errors, after)
+        query.stop()
     }
 
     /// The handler refreshes its query while its own transaction is open: that has to be undone, once.
@@ -258,6 +289,33 @@ final class LiveQueryRollbackTests: XCTestCase {
         try db.rollbackTransaction()
         pump(0.4)
         XCTAssertEqual(observer.results.count, 0)
+    }
+
+    /// The same query as in `testAHandlerThatRollsBackAfterAnErrorIsNotCalledForever`.
+    @MainActor
+    func testASwiftUIObserverWhoseErrorsRollBackIsNotRefreshedForever() throws {
+        _ = try db.insert(BlazeDataRecord(["name": .string("no title")]))
+        pump(0.2)
+        let observer = BlazeQueryObserver(db: db, filters: [], sortField: "title", sortDescending: false, limitCount: nil)
+        pump(0.2)
+        try db.beginTransaction()
+        _ = try db.put(Note(title: "gone"))
+        observer.refresh()
+        pump(0.2)
+        XCTAssertEqual(observer.results.count, 2)
+        var errors = 0
+        let looping = observer.$error.dropFirst().sink { [unowned self] error in
+            guard error != nil else { return }
+            errors += 1
+            rollBackAWrite(title: nil)
+        }
+        try db.rollbackTransaction()
+        pump(0.4)
+        let after = errors
+        XCTAssertGreaterThan(after, 0, "the query has to fail")
+        pump(0.4)
+        XCTAssertEqual(errors, after)
+        looping.cancel()
     }
     #endif
 
