@@ -18,7 +18,8 @@ extension BlazeDBClient {
     /// When enabled, BlazeDB uses Multi-Version Concurrency Control for:
     /// - Snapshot isolation (consistent views while a writer commits)
     /// - Optimistic locking (conflict detection)
-    /// - Non-blocking reads while writes are in flight (see concurrent benchmark #12)
+    /// - Several readers next to one writer (see concurrent benchmark #12). A read waits for the write that is
+    ///   running at that moment, so it never shows half of a batch.
     ///
     /// **Performance:** MVCC is not a single-threaded throughput boost. The honest harness
     /// (`BlazeDBBenchmarks` #12: N concurrent readers + 1 writer) is the workload that
@@ -29,6 +30,10 @@ extension BlazeDBClient {
     ///
     /// - Parameter enabled: true to enable MVCC, false for legacy mode (default)
     public func setMVCCEnabled(_ enabled: Bool) {
+        // Not while a write runs. It decides how it stores a record before it gets on the queue, and a record stored
+        // the old way after the switch is one that no read finds while MVCC is on.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         // Reading with MVCC would show the state that the next open replaces.
         guard !transactionRecoveryRequired else { return }
         let collection = self.collection

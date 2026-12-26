@@ -1324,26 +1324,12 @@ public final class DynamicCollection {
         
         /// Fetch a record by ID. Public version, synchronizes access via queue.
         public func fetch(id: UUID) throws -> BlazeDataRecord? {
-            // MVCC Path: Use snapshot isolation (CONCURRENT READS! 🚀)
-            if mvccEnabled {
-                // CRITICAL: Use sync (not barrier) to wait for any pending writes to complete
-                // This ensures that all versions registered in barrier blocks are visible
-                // before we create a transaction and get a snapshot.
-                // This is a read barrier - it waits for write barriers to complete, but
-                // allows multiple concurrent reads.
-                return try queue.sync {
-                    // CRITICAL: Create transaction INSIDE the sync block to ensure proper ordering
-                    // The sync block ensures all barrier blocks (writes) complete before we
-                    // create a transaction and get a snapshot. This guarantees that all
-                    // versions registered in barrier blocks are fully visible.
-                    let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
-                    let result = try tx.read(recordID: id)
-                    return result
-                }
-            }
-            
-            // Legacy Path: Original single-version (serial)
             return try queue.sync {
+                // Asked and read on the queue, so that every write before this one is visible, and
+                // MVCC is not switched in between.
+                if mvccEnabled {
+                    return try MVCCTransaction(versionManager: versionManager, pageStore: store).read(recordID: id)
+                }
                 try requireOpen()
                 return try _fetchNoSync(id: id)
             }
@@ -1497,6 +1483,10 @@ public final class DynamicCollection {
         }
         
         public func fetchAll() throws -> [BlazeDataRecord] {
+            #if !BLAZEDB_LINUX_CORE
+            // Off the queue, so that a repeated read does not wait for a write that runs. Every write clears the cache.
+            if let cached = getCachedFetchAll() { return cached }
+            #endif
             // MVCC Path: Fetch all visible records at current snapshot
             if let report = try mvccReport() { return try report.readableRecords() }
             
@@ -1523,22 +1513,28 @@ public final class DynamicCollection {
 
         /// The records visible to a new MVCC snapshot. Nil when MVCC is off or has no versions.
         internal func mvccReport() throws -> RecordReadReport? {
-            guard mvccEnabled else { return nil }
-            let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
-            let ids = versionManager.getAllVisibleRecordIDs(snapshot: tx.snapshotVersion)
-            let listed = ids.isEmpty ? reading { indexMap.count } : 0
-            if listed > 0 {
-                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(listed) entries. Reading the ones in indexMap.")
+            // Switching MVCC on lists the records one by one, as a writer. Off the queue, a read at that moment
+            // would find only the ones listed so far.
+            let snapshot = reading { () -> (tx: MVCCTransaction, ids: [UUID])? in
+                guard mvccEnabled else { return nil }
+                let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
+                let ids = versionManager.getAllVisibleRecordIDs(snapshot: tx.snapshotVersion)
+                guard ids.isEmpty, !indexMap.isEmpty else { return (tx, ids) }
+                BlazeLogger.warn("⚠️ [FETCHALL] MVCC lists no records while indexMap has \(indexMap.count) entries. Reading the ones in indexMap.")
                 return nil
             }
+            guard let (tx, ids) = snapshot else { return nil }
             var report = RecordReadReport(reading: ids, with: tx.read)
             if !report.isComplete {
                 // A store that vacuum() closed meanwhile says nothing about the records.
                 try store.requireOpen()
                 // A delete may have freed the page after the record was listed. Look again without writers.
-                let again = exclusively {
+                let again = try exclusively {
                     let ids = report.unreadable.map(\.id).filter { indexMap[$0] != nil }
-                    return RecordReadReport(reading: ids, with: MVCCTransaction(versionManager: versionManager, pageStore: store).read)
+                    // This can have waited for vacuum().
+                    if !ids.isEmpty { try store.requireOpen() }
+                    // From the catalog. MVCC can be off by now, and then nobody keeps its versions up to date.
+                    return RecordReadReport(reading: ids, with: _fetchNoSync)
                 }
                 report.records += again.records
                 report.unreadable = again.unreadable
@@ -1679,15 +1675,9 @@ public final class DynamicCollection {
         }
         
         public func contains(_ id: UUID) -> Bool {
-            // MVCC Path: Check if record is visible at current snapshot
-            if mvccEnabled {
-                let snapshot = versionManager.getCurrentVersion()
-                return versionManager.getVersion(recordID: id, snapshot: snapshot) != nil
-            }
-            
-            // Legacy Path: Use indexMap
-            return queue.sync {
-                return indexMap[id] != nil
+            queue.sync {
+                guard mvccEnabled else { return indexMap[id] != nil }
+                return versionManager.getVersion(recordID: id, snapshot: versionManager.getCurrentVersion()) != nil
             }
         }
         
@@ -2665,20 +2655,8 @@ public final class DynamicCollection {
         /// Get total count of records without loading them all
         /// - Returns: Total number of records in the collection
         public func count() -> Int {
-            // MVCC Path: Use indexMap as source of truth (it's updated on every insert/delete)
-            // The version manager is for MVCC isolation, but indexMap tracks what's actually in the DB
-            if mvccEnabled {
-                // Always use indexMap for count - it's the most reliable source
-                // The version manager is for transaction isolation, not for counting
-                return queue.sync {
-                    return indexMap.count
-                }
-            }
-            
-            // Legacy Path: Use indexMap
-            return queue.sync {
-                return indexMap.count
-            }
+            // With MVCC too: indexMap is updated on every insert and delete.
+            queue.sync { indexMap.count }
         }
         
         // MARK: - JOIN Operations

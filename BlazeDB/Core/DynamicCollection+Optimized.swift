@@ -34,7 +34,7 @@ extension DynamicCollection {
     }
 
     /// Get cached fetchAll result if available
-    private func getCachedFetchAll() -> [BlazeDataRecord]? {
+    internal func getCachedFetchAll() -> [BlazeDataRecord]? {
         Self.cacheLock.lock()
         defer { Self.cacheLock.unlock() }
 
