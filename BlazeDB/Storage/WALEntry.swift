@@ -46,7 +46,7 @@ public struct WALEntry: Sendable, Equatable {
     public static let trailerSize: Int = 4
 
     /// Magic bytes identifying a WAL entry.
-    private static let magic: [UInt8] = [0x57, 0x41, 0x4C, 0x56] // "WALV"
+    static let magic: [UInt8] = [0x57, 0x41, 0x4C, 0x56] // "WALV"
 
     public let lsn: UInt64
     public let transactionID: UUID

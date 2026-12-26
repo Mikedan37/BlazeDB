@@ -31,6 +31,7 @@ final class FailedSyncTests: XCTestCase {
         PageStore.mainFileWriteForTests = nil
         PageStore._setReplayFailureForTests(entryIndex: nil)
         DurabilityManager._setSyncFailureForTests(false)
+        DurabilityManager.cutFailsForTests = false
         WriteAheadLog.syncsToFailForTests = 0
         WriteAheadLog.cutFailsForTests = false
         KeyManager.setTestPBKDF2IterationsOverride(nil)
@@ -436,6 +437,42 @@ final class FailedSyncTests: XCTestCase {
         XCTAssertThrowsError(try transaction.rollback(), "the log cannot be synced, so the commit can come back")
         DurabilityManager._setSyncFailureForTests(false)
         try transaction.rollback()
+        store.simulateCrashForTests()
+        XCTAssertEqual(try pageAfterReopen(.unified), old)
+    }
+
+    /// The failed commit can neither be synced nor cut off, so all of it stays in the log. The next open applies it,
+    /// and a rollback that reported success before would have been wrong.
+    func testARollbackFailsWhileItsCommitIsStillInTheLog() throws {
+        let store = try storeWithSyncedPage(.unified)
+        let transaction = BlazeTransaction(store: store)
+        try transaction.write(pageID: 0, data: new)
+        DurabilityManager._setSyncFailureForTests(true)
+        DurabilityManager.cutFailsForTests = true
+        XCTAssertThrowsError(try transaction.commit())
+        DurabilityManager._setSyncFailureForTests(false)
+        DurabilityManager.cutFailsForTests = false
+        XCTAssertThrowsError(try transaction.rollback(), "the commit is still in the log")
+        XCTAssertThrowsError(try transaction.rollback(), "a second try changes nothing")
+        XCTAssertEqual(transaction.debugState, .open)
+        store.simulateCrashForTests()
+        XCTAssertEqual(try pageAfterReopen(.unified), new)
+    }
+
+    /// The commit was cut off, but that is not synced, and the rollback can neither sync it nor cut the log again. The
+    /// commit entry can still be on the disk, so a second try must not report success either.
+    func testARollbackKeepsFailingWhenTheLogCanNeitherBeSyncedNorCut() throws {
+        let store = try storeWithSyncedPage(.unified)
+        let transaction = BlazeTransaction(store: store)
+        try transaction.write(pageID: 0, data: new)
+        DurabilityManager._setSyncFailureForTests(true)
+        XCTAssertThrowsError(try transaction.commit())
+        DurabilityManager.cutFailsForTests = true
+        XCTAssertThrowsError(try transaction.rollback())
+        XCTAssertThrowsError(try transaction.rollback(), "the log is still not synced")
+        XCTAssertEqual(transaction.debugState, .open)
+        DurabilityManager._setSyncFailureForTests(false)
+        DurabilityManager.cutFailsForTests = false
         store.simulateCrashForTests()
         XCTAssertEqual(try pageAfterReopen(.unified), old)
     }

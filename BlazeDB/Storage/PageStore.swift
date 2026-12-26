@@ -739,7 +739,17 @@ public final class PageStore: @unchecked Sendable {
     // MARK: - Unified WAL Recovery
 
     private func _replayUnifiedWAL() throws {
-        guard try _applyCommittedUnifiedWALLocked() > 0 else { return }
+        guard let dm = durabilityManager else { return }
+        let log = try dm.readForRecovery()
+        // What is left out can be a confirmed write, and only the log shows it.
+        let keepsLog = log.bytesLeftOut > 0
+        let committedWrites = try _applyCommittedUnifiedWALLocked(log.entries)
+        guard committedWrites > 0 else {
+            // Nothing was committed. Drop what a crash left, or the next commit lands behind it. It may never have
+            // been synced, so the log must not count it as durable either.
+            try dm.discardUncommittedEntries(keepingLog: keepsLog)
+            return
+        }
 
         #if DEBUG
         if Self.replayFsyncFailureEnabledForTests() {
@@ -761,15 +771,14 @@ public final class PageStore: @unchecked Sendable {
             throw RecoveryError.walReplayFsyncFailed(underlying: error)
         }
 
-        // Checkpoint: truncate WAL now that all committed writes are durable in the main file
-        try durabilityManager?.checkpoint()
+        // Checkpoint: truncate WAL, or set it aside, now that all committed writes are durable in the main file
+        try dm.checkpoint(keepingLog: keepsLog)
         BlazeLogger.info("📜 WAL recovery complete, checkpoint cleared (unified)")
     }
 
     /// Copy committed unified WAL pages into the main file, in commit order. Does not fsync or truncate.
-    private func _applyCommittedUnifiedWALLocked() throws -> Int {
-        guard let dm = durabilityManager else { return 0 }
-        let result = RecoveryManager.processEntries(try dm.readAllEntries())
+    private func _applyCommittedUnifiedWALLocked(_ entries: [WALEntry]) throws -> Int {
+        let result = RecoveryManager.processEntries(entries)
         guard !result.committedWrites.isEmpty else { return 0 }
         BlazeLogger.info("📜 Writing \(result.committedWrites.count) committed writes of the WAL to the main file (unified), \(result.uncommittedTransactions) uncommitted transactions left out")
 
