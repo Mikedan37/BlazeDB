@@ -93,7 +93,8 @@ extension BlazeDBClient {
         defer { writeLock.unlock() }
         // restore(from:) takes a listed record with empty pages for one whose content is missing, and refuses the backup.
         // 2.8.2 left such records whenever the process was killed soon after a delete.
-        try collection.removeLeftoversOfDeletes()
+        // Not in a transaction: its rollback lists them again, and their pages may hold other records by then.
+        if transactionIndexMapSnapshot == nil { try collection.removeLeftoversOfDeletes() }
         try persist()
 
         // What is there is removed below, and a folder would go with everything in it.

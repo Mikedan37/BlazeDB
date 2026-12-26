@@ -329,12 +329,28 @@ public final class DynamicCollection {
         return (try? pages.allSatisfy { try store.isEmptyPage($0) }) ?? false
     }
 
-    /// Takes such records out of the catalog. Reads one page of each record from the file.
+    /// Takes such records out of the catalog, all in one step. Reads one page of each record from the file.
     internal func removeLeftoversOfDeletes() throws {
-        let leftovers = queue.sync { indexMap.keys.filter(isLeftoverOfDelete) }
-        guard !leftovers.isEmpty else { return }
-        BlazeLogger.warn("The catalog still lists deleted records, removing them: \(leftovers.map(\.uuidString).joined(separator: ", "))")
-        for id in leftovers { try delete(id: id) }
+        let found = try queue.sync { try requireOpen(); return indexMap.keys.filter(isLeftoverOfDelete) }
+        guard !found.isEmpty else { return }
+        write {
+            // Again as a writer: another thread may have written one of them meanwhile.
+            let leftovers = Set(found.filter(isLeftoverOfDelete))
+            BlazeLogger.warn("The catalog lists records whose pages are all empty, as a delete leaves them when the process is killed. Removing them: \(leftovers.map(\.uuidString).joined(separator: ", "))")
+            for id in leftovers {
+                cachedDeletedPages += indexMap.removeValue(forKey: id) ?? []
+                if mvccEnabled { _ = versionManager.removeRecord(id) }
+                recordCache.remove(id: id)
+            }
+            // Their content is gone, so nothing tells under which keys they are.
+            for name in Array(secondaryIndexes.keys) {
+                for (key, ids) in secondaryIndexes[name] ?? [:] where !ids.isDisjoint(with: leftovers) {
+                    let others = ids.subtracting(leftovers)
+                    secondaryIndexes[name]?[key] = others.isEmpty ? nil : others
+                }
+            }
+            countChange()
+        }
     }
 
     /// Call it when something other than an MVCC write changed the catalog. Stale versions would make reads

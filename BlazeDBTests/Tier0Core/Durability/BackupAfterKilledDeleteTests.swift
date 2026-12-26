@@ -66,4 +66,52 @@ final class BackupAfterKilledDeleteTests: XCTestCase {
         XCTAssertThrowsError(try db.restore(from: copy))
         XCTAssertEqual(try db.readAll().unreadable.map(\.id), [ids[3]])
     }
+
+    /// A database that still lists `count` deleted records. Its index has them too.
+    private func databaseWithLeftovers(_ name: String, count: Int) throws -> (db: BlazeDBClient, kept: [UUID], deleted: [UUID]) {
+        let db = try BlazeDBClient(name: "app", fileURL: dir.appendingPathComponent("\(name).blazedb"), password: "Killed-Delete-2026!")
+        try db.createIndex(on: "tag")
+        let ids = try (0..<count + 4).map { try db.insert(BlazeDataRecord(["n": .int($0), "tag": .string("old")])) }
+        try db.persist()
+        for id in ids.suffix(count) {
+            for page in try XCTUnwrap(db.collection.indexMap[id]) { try db.collection.store.deletePage(index: page) }
+            db.collection.recordCache.remove(id: id)
+        }
+        return (db, Array(ids.prefix(4)), Array(ids.suffix(count)))
+    }
+
+    /// A rollback lists the deleted records again. If the backup had given their pages away, they would hold records of
+    /// the transaction by then, and stay in the file under the deleted ids.
+    func testABackupInATransactionLeavesNoTraceAfterARollback() throws {
+        let (db, _, _) = try databaseWithLeftovers("transaction", count: 3)
+        try db.beginTransaction()
+        _ = try db.backup(to: dir.appendingPathComponent("inside.blazedb"))
+        for n in 100..<120 { _ = try db.insert(BlazeDataRecord(["n": .int(n)])) }
+        try db.rollbackTransaction()
+        XCTAssertEqual(try numbers(db), [0, 1, 2, 3])
+
+        let copy = dir.appendingPathComponent("after.blazedb")
+        XCTAssertEqual(try db.backup(to: copy).recordCount, 4)
+        try db.restore(from: copy)
+        XCTAssertNoThrow(try db.vacuum())
+        XCTAssertEqual(try numbers(db), [0, 1, 2, 3])
+        try db.close()
+    }
+
+    /// The deleted id can be used again. Nothing tells under which index keys the deleted record was, so its id has to go
+    /// from all of them. Otherwise the new record would be found under the old value.
+    func testTheDeletedIdCanBeUsedAgain() throws {
+        for mvcc in [false, true] {
+            let (db, kept, deleted) = try databaseWithLeftovers("again-\(mvcc)", count: 3)
+            defer { try? db.close() }
+            db.setMVCCEnabled(mvcc)
+            _ = try db.backup(to: dir.appendingPathComponent("copy-\(mvcc).blazedb"))
+            for id in deleted { XCTAssertNil(try db.fetch(id: id), "MVCC \(mvcc)") }
+            XCTAssertEqual(try db.collection.versionManager.getAllVisibleRecordIDs(snapshot: .max).count, mvcc ? 4 : 0)
+            try db.insert(BlazeDataRecord(["n": .int(50), "tag": .string("new")]), id: deleted[0])
+            XCTAssertEqual(try numbers(db), [0, 1, 2, 3, 50], "MVCC \(mvcc)")
+            XCTAssertEqual(Set(try db.collection.fetch(byIndexedField: "tag", value: "old").compactMap { $0.storage["id"]?.uuidValue }), Set(kept), "MVCC \(mvcc)")
+            XCTAssertEqual(try db.collection.fetch(byIndexedField: "tag", value: "new").count, 1, "MVCC \(mvcc)")
+        }
+    }
 }
