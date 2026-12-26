@@ -414,7 +414,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
     }
 
     /// The first transaction gives the log its id without the queue of the collection. Another thread can be saving the
-    /// catalog, for example in `onInsert`: it has read the old note, and replaces the file a moment later.
+    /// catalog on that queue: it has read the old note, and replaces the file a moment later.
     func testTheNoteSurvivesASaveOnAnotherThread() throws {
         let first = try open()
         try insert(0..<5, into: first)
@@ -431,7 +431,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
             _ = logHasID.wait(timeout: .now() + 0.5)
         }
         DispatchQueue.global().async {
-            try? db.clearReuseablePages()
+            try? self.saveCatalog(of: db)
             saved.fulfill()
         }
         hasReadNote.wait()
@@ -444,14 +444,21 @@ final class WriteAheadLogNoteTests: XCTestCase {
         withExtendedLifetime(db) { assertHolds(0..<15) }
     }
 
+    /// Below the client, whose lock would keep a save away from `beginTransaction`.
+    private func saveCatalog(of db: BlazeDBClient) throws {
+        try db.collection.exclusively { try db.collection.saveLayout() }
+    }
+
     /// The same without any help, and with every way to change the note.
     func testTheNoteSurvivesManySavesOnOtherThreads() throws {
         let db = try open()
         try insert(0..<5, into: db)
+        let group = DispatchGroup(), lock = NSLock()
         nonisolated(unsafe) var stop = false
-        let group = DispatchGroup()
-        for _ in 0..<2 { DispatchQueue.global().async(group: group) { while !stop { try? db.clearReuseablePages() } } }
-        defer { stop = true; group.wait() }
+        for _ in 0..<2 {
+            DispatchQueue.global().async(group: group) { while !lock.withLock({ stop }) { try? self.saveCatalog(of: db) } }
+        }
+        defer { lock.withLock { stop = true }; group.wait() }
         for n in 5..<45 {
             try db.persist()
             try db.beginTransaction()
@@ -459,7 +466,7 @@ final class WriteAheadLogNoteTests: XCTestCase {
             try db.commitTransaction()
             XCTAssertEqual(note(), .needed(try XCTUnwrap(db.collection.store.wal?.id)), "transaction \(n)")
         }
-        stop = true
+        lock.withLock { stop = true }
         XCTAssertEqual(group.wait(timeout: .now() + 30), .success, "hangs")
         db.collection.store.simulateCrashForTests()
         withExtendedLifetime(db) { assertHolds(0..<45) }
