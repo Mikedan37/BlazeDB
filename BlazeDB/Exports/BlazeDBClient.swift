@@ -525,6 +525,11 @@ public final class BlazeDBClient: @unchecked Sendable {
     var transactionNextPageIndexSnapshot: Int = 0
     /// How many `performSafeWrite` calls are running inside each other. Guarded by `writeLock`.
     var safeWriteDepth = 0
+    /// Open while a transaction or an outermost `performSafeWrite` runs.
+    let uncommittedRows = UncommittedRows()
+    /// A failed write took records back after a trigger had begun the open transaction. Rolling that back restores
+    /// them, and no live query knows. Guarded by `writeLock`.
+    var rollbackRestoresTakenBackRecords = false
     /// Changes before `pendingChanges`, which no transaction rollback drops. They wait only for the outermost
     /// `performSafeWrite` to end. Guarded by `writeLock`.
     var settledChanges: [DatabaseChange] = []
@@ -2095,10 +2100,12 @@ public final class BlazeDBClient: @unchecked Sendable {
         try ensureNotClosed()
 
         safeWriteDepth += 1
+        if safeWriteDepth == 1 { uncommittedRows.begin() }
         // Last, after the invalidation, so an observer cannot get a cached result from before the write. A trigger
         // of a nested write can have begun or ended a transaction, so ask again whether one is open.
         defer {
             safeWriteDepth -= 1
+            if safeWriteDepth == 0 { uncommittedRows.end() }
             if transactionIndexMapSnapshot == nil { settlePendingChanges() }
             publishSettledChanges()
         }
@@ -2153,7 +2160,10 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             settledChanges.replaceSubrange(settledBefore..., with: settledChanges[settledBefore...].filter(stays))
             pendingChanges = pendingChanges.filter(stays)
-            if tookRecordsBack { ChangeNotificationManager.shared.notifyRollback(of: self) }
+            if tookRecordsBack {
+                ChangeNotificationManager.shared.notifyRollback(of: self)
+                if transactionIndexMapSnapshot != nil { rollbackRestoresTakenBackRecords = true }
+            }
             throw error
         }
     }
@@ -2289,6 +2299,10 @@ public final class BlazeDBClient: @unchecked Sendable {
         try writeDurableTransactionState(phase: Self.openPhase)
 
         transactionIndexMapSnapshot = snapshot.0
+        uncommittedRows.begin()
+        // A write that is still running can begin a transaction, for example in the closure of
+        // `updateMany(where:)`. What it changed before is not taken back by a rollback.
+        settlePendingChanges()
         transactionSecondaryIndexesSnapshot = snapshot.1
         transactionRecordSnapshot = snapshot.2
         transactionFreePagesSnapshot = snapshot.3
@@ -2351,7 +2365,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     ///
     /// Restores the database to the state it was in when `beginTransaction()` was called.
     /// All operations performed during the transaction are undone, and observers are not told of them.
-    /// Live queries on this client refresh, because they can have read the undone rows.
+    /// Live queries on this client that can show undone rows refresh.
     ///
     /// - Throws: BlazeDBError.transactionFailed if no transaction is active or rollback fails
     ///
@@ -2424,7 +2438,10 @@ public final class BlazeDBClient: @unchecked Sendable {
                 do {
                     try collection.store.deletePage(index: pageIndex)
                 } catch {
-                    BlazeLogger.warn("rollbackTransaction: could not delete staged page \(pageIndex): \(error.localizedDescription)")
+                    // The WAL still holds this page as committed, and a crash would bring its record back. If it
+                    // cannot be deleted now either, the rollback fails, and the next open restores the backup.
+                    BlazeLogger.warn("rollbackTransaction: trying again to delete staged page \(pageIndex): \(error.localizedDescription)")
+                    try collection.store.deletePage(index: pageIndex)
                 }
             }
 
@@ -2463,7 +2480,7 @@ public final class BlazeDBClient: @unchecked Sendable {
 
         clearDurableTransactionArtifacts()
         rollbackSucceeded = true
-        ChangeNotificationManager.shared.notifyRollback(of: self)
+        ChangeNotificationManager.shared.notifyRollback(of: self, toAll: rollbackRestoresTakenBackRecords)
 
         metrics.incrementTransactionsAborted()
         BlazeLogger.info("Transaction rolled back (indexMap restored to \(snapshot.count) records)")
@@ -2471,12 +2488,14 @@ public final class BlazeDBClient: @unchecked Sendable {
 
     private func clearInMemoryTransactionState() {
         endAllSavepoints()
+        if transactionIndexMapSnapshot != nil { uncommittedRows.end() }
         transactionIndexMapSnapshot = nil
         transactionRecordSnapshot = nil
         transactionSecondaryIndexesSnapshot = nil
         transactionRangeIndexFieldsSnapshot = []
         transactionFreePagesSnapshot = []
         transactionNextPageIndexSnapshot = 0
+        rollbackRestoresTakenBackRecords = false
         pendingChanges = []
     }
 

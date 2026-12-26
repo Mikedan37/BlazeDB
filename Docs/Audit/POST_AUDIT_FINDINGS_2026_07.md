@@ -177,7 +177,7 @@ Promote when backlog has capacity. Ordered by decreasing accessibility.
 | M11 | Planned | `close()` → `rollbackTransaction()` re-enters `writeLock` (ordering risk) | Medium | Confirmed |
 | M4 | Held | Key material never zeroized; process-wide key cache | High | Confirmed |
 | M7 | Needs investigation | Vacuum non-atomic remove+move; collection swap concurrency | High | Strong evidence |
-| M8 | Held | Unified-mode buffered writes cleared before main fsync succeeds | Medium | Confirmed |
+| M8 | Fixed ([#680](https://github.com/Mikedan37/BlazeDB/issues/680)) | Unified-mode buffered writes cleared before main fsync succeeds | High | Confirmed |
 | M12 | Held | `beginTransaction` backup vs snapshot ordering under concurrent writers | Medium | Strong evidence |
 | SYNC-AUTH | Held | `BlazeSyncEngine` logs auth failures then still applies ops | Critical | Confirmed — Distributed experimental; promote only if sync is a product path |
 | SYNC-RLS | Held | `SyncPolicy.respectRLS` never read by engine | High | Confirmed — same gate as SYNC-AUTH |

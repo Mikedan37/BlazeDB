@@ -74,6 +74,7 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
     private var changeObserverToken: ObserverToken?
     @MainActor private var autoRefreshTimer: Timer?
     private let refreshSink = BlazeQueryTypedRefreshSink()
+    private let reads = UncommittedReads()
 
     // MARK: - Initialization
 
@@ -108,7 +109,7 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
     }
 
     private func subscribeToChanges(db: BlazeDBClient) {
-        changeObserverToken = db.observeForRefresh { [refreshSink] in
+        changeObserverToken = db.observeForRefresh(reads: reads) { [refreshSink] in
             refreshSink.notifyChange()
         }
     }
@@ -133,6 +134,9 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
         refreshTask = Task { @MainActor in
             self.isLoading = true
             self.error = nil
+            let read = reads.begin(db.uncommittedRows)
+            var shown = false
+            defer { if !shown { read.drop() } }
 
             do {
                 // Build query
@@ -170,17 +174,23 @@ public final class BlazeQueryTypedObserver<T: BlazeDocument>: ObservableObject {
                 
                 // Execute and convert to type
                 let result = try await query.execute()
+                read.end()
                 let records = try result.records
                 let typed = try records.map { try T(from: $0) }
                 
                 BlazeLogger.debug("@BlazeQuery fetched \(typed.count) documents of type \(T.self)")
 
                 // Update results on main thread
+                shown = true
+                read.show()
                 self.results = typed
                 self.isLoading = false
 
             } catch {
                 BlazeLogger.error("@BlazeQuery fetch failed: \(error)")
+                shown = true
+                read.end()
+                read.fail()
                 self.error = error
                 self.isLoading = false
             }

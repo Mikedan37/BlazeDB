@@ -39,6 +39,8 @@ private let walEntryMagic: UInt32 = 0x57414C45  // "WALE" in ASCII (big-endian r
 private let walCommitMagic: UInt32 = 0x57414C43  // "WALC" in ASCII (big-endian reading)
 private let walEntryHeaderSize = 16
 private let walCommitRecordSize = 20
+/// File systems write whole blocks. Larger ones are multiples of this. A page has the same size.
+private let walBlockSize = 4096
 
 // MARK: - WriteAheadLog
 
@@ -63,6 +65,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private var nextTransactionID: UInt32 = 1
     /// End of the last commit that was synced. A failed or abandoned group is cut off here.
     private var durableOffset: off_t = 0
+    /// A group whose sync failed could not be cut off. Nothing may be added, confirmed or read behind it.
+    private var hasFailedTail = false
     /// End of the last complete commit that `replayCommits` found.
     private var committedEnd: off_t = 0
 
@@ -111,6 +115,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Append a page write to the WAL without fsync. Call `sync()` before treating the write as durable.
     func appendDeferred(pageIndex: Int, data: Data) throws {
+        try removeFailedTail()
         try WriteProfileCollector.measure("wal.append") {
             let raw = try appendEntry(pageIndex: pageIndex, data: data)
             openGroupRaw.append(raw)
@@ -121,17 +126,40 @@ internal final class WriteAheadLog: @unchecked Sendable {
         needsFsync = true
     }
 
+    /// Whether pages were appended that no commit record covers yet.
+    var hasPendingGroup: Bool { !openGroupRaw.isEmpty }
+    /// How many bytes of the file those pages take.
+    var pendingGroupSize: Int { openGroupRaw.reduce(0) { $0 + $1.count } }
+
     /// Drop page records that were appended but not committed.
     /// Also undoes a commit whose sync failed, so an operation that threw does not take effect later.
     func abortPendingGroup() {
         openGroupRaw.removeAll()
         guard fd >= 0, currentOffset > durableOffset else { return }
-        guard ftruncate(fd, durableOffset) == 0 else {
+        #if DEBUG
+        let cut = Self.cutFailsForTests ? -1 : ftruncate(fd, durableOffset)
+        #else
+        let cut = ftruncate(fd, durableOffset)
+        #endif
+        guard cut == 0 else {
             BlazeLogger.error("Could not cut an abandoned group off the WAL: \(String(cString: strerror(errno)))")
+            hasFailedTail = true
             return
         }
+        hasFailedTail = false
         currentOffset = durableOffset
         needsFsync = true
+    }
+
+    /// Tries again to cut off a group that `abortPendingGroup` had to leave.
+    private func removeFailedTail() throws {
+        guard hasFailedTail else { return }
+        abortPendingGroup()
+        if hasFailedTail {
+            throw NSError(domain: "WriteAheadLog", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "A write failed, and what it left in the WAL could not be removed"
+            ])
+        }
     }
 
     /// Append a commit record for the current page group. Does not fsync.
@@ -175,9 +203,15 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Fsync pending WAL appends from `appendDeferred`.
     func sync() throws {
+        try removeFailedTail()
+        try removePartialWrite()
         guard fd >= 0, needsFsync else { return }
         try WriteProfileCollector.measure("wal.fsync") {
             #if DEBUG
+            if Self.syncsToFailForTests > 0 {
+                Self.syncsToFailForTests -= 1
+                throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
+            }
             if Self.emptiedLogSyncsToFail > 0, currentOffset == 0 {
                 Self.emptiedLogSyncsToFail -= 1
                 throw NSError(domain: "WriteAheadLog", code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Injected"])
@@ -196,6 +230,13 @@ internal final class WriteAheadLog: @unchecked Sendable {
             if openGroupRaw.isEmpty { durableOffset = currentOffset }
         }
     }
+
+    #if DEBUG
+    /// Test-only: how many of the next calls of `sync()` fail.
+    nonisolated(unsafe) static var syncsToFailForTests = 0
+    /// Test-only: an abandoned group cannot be cut off.
+    nonisolated(unsafe) static var cutFailsForTests = false
+    #endif
 
     /// Append a page write to the WAL. Fsyncs before returning.
     ///
@@ -248,7 +289,23 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return combined
     }
 
+    /// A write stopped part way, for example on a full disk, and its first bytes may still be behind `currentOffset`.
+    /// A commit record written over them would leave the rest behind it, and open would take that for damage.
+    private var hasPartialWrite = false
+
+    private func removePartialWrite() throws {
+        guard hasPartialWrite else { return }
+        guard ftruncate(fd, currentOffset) == 0 else {
+            throw NSError(domain: "WriteAheadLog", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "A write stopped part way, and what it left in the WAL could not be removed"
+            ])
+        }
+        hasPartialWrite = false
+        needsFsync = true
+    }
+
     private func pwriteAll(_ bytes: Data) throws {
+        try removePartialWrite()
         try bytes.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else {
                 throw NSError(domain: "WriteAheadLog", code: -1, userInfo: [
@@ -288,6 +345,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 ])
             }
             if written != bytes.count {
+                hasPartialWrite = true
+                // When this fails, the next write or sync tries again before it does anything else.
+                do { try removePartialWrite() } catch { BlazeLogger.error(error.localizedDescription) }
                 throw NSError(domain: "WriteAheadLog", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "WAL short write: \(written)/\(bytes.count)"
                 ])
@@ -317,6 +377,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// The same records, one element per commit, in commit order.
     func replayCommits() throws -> [Commit] {
+        try removeFailedTail()
         committedEnd = 0
         guard fd >= 0 else { return [] }
 
@@ -382,7 +443,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
             guard magic == walEntryMagic.littleEndian else {
                 let remaining = fileSize - offset
-                if remaining > walEntryHeaderSize {
+                if remaining > walEntryHeaderSize, try !isUnfinishedWrite(fileSize: fileSize) {
                     BlazeLogger.error("WAL replay: invalid magic at offset \(offset) with \(remaining) bytes remaining")
                     throw WALError.midLogCorruption
                 }
@@ -421,6 +482,73 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return committed
     }
 
+    /// Whether everything behind the last complete commit can be one write that a power loss interrupted before its
+    /// sync returned, so nothing in it was confirmed.
+    ///
+    /// The disk can take the blocks of such a write in any order, and the new length of the file before any of them.
+    /// What did not arrive reads as zeros. The next write only starts after the sync, so nothing follows this one:
+    /// its page records come first and its only commit record is the end of the file. Every record has to be intact
+    /// or missing. An intact log has no missing record, apart from the image of an emptied page.
+    ///
+    /// Confirmed writes that the disk loses again look the same if they fit this shape. That is always so for the
+    /// last one. Several have a commit record each, which gives the file a length that one write cannot have. Two
+    /// exceptions: the file ends where a block ends, or their commit records are as long as whole page records (1028
+    /// of them, or a multiple).
+    private func isUnfinishedWrite(fileSize: Int) throws -> Bool {
+        let start = Int(committedEnd)
+        let tail = try readExact(count: fileSize - start, at: committedEnd, operation: "wal_pread_magic")
+        return tail.withUnsafeBytes { bytes in
+            func word(_ position: Int) -> UInt32 {
+                bytes.loadUnaligned(fromByteOffset: position, as: UInt32.self).littleEndian
+            }
+            /// Whether the record is zero in one of its blocks, up to the end of that block or of the file. It can
+            /// begin within a block that was written before the record was added.
+            func isMissing(_ record: Range<Int>) -> Bool {
+                let blocks = (start + record.lowerBound) / walBlockSize...(start + record.upperBound - 1) / walBlockSize
+                return blocks.contains { block in
+                    let from = max(record.lowerBound, block * walBlockSize - start)
+                    return bytes[from..<min(bytes.count, (block + 1) * walBlockSize - start)].allSatisfy { $0 == 0 }
+                }
+            }
+            func isIntactCommit(_ position: Int) -> Bool {
+                position + walCommitRecordSize <= bytes.count && word(position) == walCommitMagic
+                    && crc32Checksum(Data(bytes[position..<(position + 16)])) == word(position + 16)
+            }
+            let recordSize = walEntryHeaderSize + walBlockSize
+            var position = 0
+            while bytes.count - position >= recordSize {
+                let record = position..<(position + recordSize)
+                let isIntact = word(position) == walEntryMagic && Int(word(position + 8)) == walBlockSize
+                    && crc32Checksum(Data(bytes[(position + walEntryHeaderSize)..<record.upperBound])) == word(position + 12)
+                guard isIntact || isMissing(record) else { return false }
+                position = record.upperBound
+            }
+            // What is left is shorter than a page record.
+            let rest = position..<bytes.count
+            guard !rest.isEmpty else { return true }
+            // The start of another page record. A commit in it that is not the end of the file was followed by
+            // something, so it was confirmed.
+            if rest.count >= 4, word(position) == walEntryMagic { return !rest.contains(where: isIntactCommit) }
+            if rest.count == walCommitRecordSize { return isIntactCommit(position) || isMissing(rest) }
+            if fileSize % walBlockSize != 0, isLengthOfSeveralWrites(bytes.count) { return false }
+            return rest.count < walCommitRecordSize || isMissing(rest)
+        }
+    }
+
+    /// Whether two or more complete writes can be this long: a commit record each, and at least one page record each.
+    private func isLengthOfSeveralWrites(_ length: Int) -> Bool {
+        let recordSize = walEntryHeaderSize + walBlockSize
+        guard length / recordSize >= 2 else { return false }
+        return (2...length / recordSize).contains { commits in
+            let pages = length - commits * walCommitRecordSize
+            return pages >= commits * recordSize && pages % recordSize == 0
+        }
+    }
+
+    /// Whether the last replay found every commit that this log synced or found when it was opened. A store that is
+    /// open has nothing unfinished in front of this point, so a commit that is missing there was damaged.
+    var replayFoundEverythingConfirmed: Bool { committedEnd >= durableOffset }
+
     /// Cuts off what a crash left behind the last complete commit. Call it after a replay that did not throw,
     /// before anything is appended: a commit behind a torn record would make it look like damage in the middle.
     func cutTornTail() throws {
@@ -435,11 +563,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
         durableOffset = committedEnd
     }
 
-    /// A failure is a torn tail when no later page record exists. A later page record
-    /// means the failure is in the middle of the log: `offset` is the record that failed,
-    /// `next` is where the following one starts if its length is right.
+    /// A failure is a torn tail when no later page record exists, or when it is part of an unfinished write.
+    /// Any other later page record means the failure is in the middle of the log: `offset` is the record that
+    /// failed, `next` is where the following one starts if its length is right.
     private func stopOrThrowMidLog(fileSize: Int, failedAt offset: Int, next: Int, reason: String) throws {
-        if try containsLaterPageRecord(fileSize: fileSize, from: next) || containsIntactRecord(fileSize: fileSize, from: offset) {
+        if try !isUnfinishedWrite(fileSize: fileSize),
+           try containsIntactRecord(fileSize: fileSize, from: offset) || containsLaterPageRecord(fileSize: fileSize, from: next) {
             BlazeLogger.error("WAL replay: \(reason) with later page records")
             throw WALError.midLogCorruption
         }
@@ -546,6 +675,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         // The file is empty now, so the next record goes to its start, also when the sync fails.
         currentOffset = 0
         durableOffset = 0
+        hasFailedTail = false
         openGroupRaw.removeAll()
         needsFsync = true
         do {

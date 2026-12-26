@@ -156,7 +156,7 @@ extension PageStore {
     }
 
     private func readRawPage(_ index: Int) throws -> Data {
-        try queue.sync { try atomicRead(offset: off_t(index) * off_t(pageSize), count: pageSize) }
+        try queue.sync { try _storedPage(index) ?? Data() }
     }
 }
 
