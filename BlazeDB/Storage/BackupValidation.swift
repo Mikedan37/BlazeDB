@@ -14,7 +14,7 @@ extension DynamicCollection {
     /// right instead: the free pages, the next page and the secondary indexes. A backup made by an older version can
     /// have stale entries there, and its records are still good.
     ///
-    /// It keeps one record in memory at a time.
+    /// It keeps one record in memory at a time. Call it before MVCC is switched on.
     internal func validateRestoredContents() throws {
         var staleIndexes: [[String]] = []
         let repaired = try queue.sync(flags: .barrier) { () throws -> Bool in
@@ -74,7 +74,6 @@ extension DynamicCollection {
         for fields in staleIndexes { try createIndex(on: fields) }
         guard repaired else { return }
         try queue.sync(flags: .barrier) { try saveLayout() }
-        resyncMVCCWithCatalog()
     }
 
     /// A saved catalog lists the fields of an index in alphabetical order (#663). Its name has them in the order of its

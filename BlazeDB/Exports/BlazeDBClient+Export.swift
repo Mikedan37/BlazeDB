@@ -26,6 +26,8 @@ extension BlazeDBClient {
     /// try db.export(to: dumpURL)
     /// ```
     public func export(to url: URL) throws {
+        try refuseOwnFile(url)
+
         // Get schema version (or default to 0.0 for legacy)
         let schemaVersion = try getSchemaVersion() ?? SchemaVersion(major: 0, minor: 0)
         

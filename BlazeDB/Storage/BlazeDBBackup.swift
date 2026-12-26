@@ -92,6 +92,11 @@ extension BlazeDBClient {
         writeLock.lock()
         defer { writeLock.unlock() }
         try persist()
+
+        for ext in ["meta", "indexes", "salt"] {
+            try refuseOwnFile(url.deletingPathExtension().appendingPathExtension(ext))
+        }
+        try refuseOwnFile(url)
         
         // Count records for stats
         let recordCount = try count()
@@ -219,9 +224,7 @@ extension BlazeDBClient {
         }
         
         // Restoring replaces this file, so it cannot be the source as well.
-        guard url.resolvingSymlinksInPath().path != fileURL.resolvingSymlinksInPath().path else {
-            throw BlazeDBError.invalidInput(reason: "\(url.lastPathComponent) is the open database itself, not a backup of it")
-        }
+        try refuseOwnFile(url)
 
         // Verify backup metadata exists
         let backupMetaURL = url.deletingPathExtension().appendingPathExtension("meta")
@@ -242,9 +245,9 @@ extension BlazeDBClient {
         // Then all of it, on a copy, so that a damaged backup is refused while this database is open and stays untouched.
         do {
             if let problem = try problemOfBackup(at: url) { throw problem }
-        } catch where Self.isOutOfSpace(error) {
-            // No room for the copy. The same check runs again below, before the old database is given up.
-            BlazeLogger.warn("Could not check a copy of the backup first: \(error.localizedDescription)")
+        } catch let error as NoPlaceForACopy {
+            // The same check runs again below, before the old database is given up.
+            BlazeLogger.warn("Could not check a copy of the backup first: \(error.reason.localizedDescription)")
         }
 
         writeLock.lock()
@@ -263,20 +266,29 @@ extension BlazeDBClient {
         let swapLock = try FileSwapLock(for: fileURL, operation: "restore")
         defer { swapLock.release() }
         try writeDurableTransactionState(phase: Self.openPhase)
+        // Readers can use the collection as soon as it is assigned, so everything else comes first.
+        func useFiles(validating: Bool) throws {
+            let opened = try openCollection(at: fileURL, metaURL: metaURL, validating: validating)
+            do { try opened.takeOverMemoryOnlyIndexes(of: collection) } catch { try? opened.close(); throw error }
+            collection = opened
+        }
         do {
             try collection.close()
             try replaceFiles(withDatabaseAt: url)
-            collection = try openCollection(at: fileURL, metaURL: metaURL)
             // The signature of the catalog does not show that the data file is whole.
-            try collection.validateRestoredContents()
+            try useFiles(validating: true)
         } catch {
             BlazeLogger.error("Restore failed, putting the previous database back: \(error)")
-            try? collection.close()
             try restoreDurableTransactionBackup()
-            collection = try openCollection(at: fileURL, metaURL: metaURL)
+            try useFiles(validating: false)
             throw error
         }
-        clearDurableTransactionArtifacts()
+        do {
+            try clearDurableTransactionArtifacts()
+        } catch {
+            requireReopen()
+            throw error
+        }
         QueryCache.shared.clearAll()
         
         BlazeLogger.info("Database restored from backup")
@@ -286,6 +298,7 @@ extension BlazeDBClient {
         for ext in [nil, "meta", "indexes"] as [String?] {
             let source = ext.map { backup.deletingPathExtension().appendingPathExtension($0) } ?? backup
             let target = ext.map { fileURL.deletingPathExtension().appendingPathExtension($0) } ?? fileURL
+            let mode = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
             BlazeAuthoritativeFileOps.removeItemIfExists(at: target, context: "restore(replace)")
             guard FileManager.default.fileExists(atPath: source.path) else {
                 if ext == "indexes" { continue }
@@ -296,11 +309,13 @@ extension BlazeDBClient {
             let handle = try FileHandle(forUpdating: target)
             defer { handle.compatClose() }
             try handle.compatSynchronize()
+            // Who could open the database before still can.
+            if let mode { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: target.path) }
         }
     }
 
     /// Opens this database's files again, or a copy of a backup of it.
-    private func openCollection(at url: URL, metaURL: URL) throws -> DynamicCollection {
+    private func openCollection(at url: URL, metaURL: URL, validating: Bool) throws -> DynamicCollection {
         let reopened = try DynamicCollection(
             store: PageStore(fileURL: url, key: encryptionKey),
             metaURL: metaURL,
@@ -309,9 +324,28 @@ extension BlazeDBClient {
             password: password,
             kdfSalt: kdfSalt
         )
+        if validating {
+            // Before MVCC takes over the list of free pages, or a wrong one stays in the file.
+            do { try reopened.validateRestoredContents() } catch { try? reopened.close(); throw error }
+        }
         reopened.mvccEnabled = collection.mvccEnabled
         reopened.resyncMVCCWithCatalog()
         return reopened
+    }
+
+    /// Throws when the path leads to a file of this open database, also over a link or with other letter case. Writing
+    /// there would destroy the database.
+    internal func refuseOwnFile(_ url: URL) throws {
+        func identity(_ url: URL) -> [NSNumber]? {
+            guard let file = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path),
+                  let volume = file[.systemNumber] as? NSNumber, let number = file[.systemFileNumber] as? NSNumber else { return nil }
+            return [volume, number]
+        }
+        guard let target = identity(url) else { return }
+        let base = fileURL.deletingPathExtension()
+        for own in [fileURL, metaURL] + ["indexes", "salt", "wal"].map(base.appendingPathExtension) where identity(own) == target {
+            throw BlazeDBError.invalidInput(reason: "\(url.lastPathComponent) is a file of the open database itself. Use another path.")
+        }
     }
 
     /// Restore database from a backup (async - convenience wrapper)
@@ -577,6 +611,7 @@ extension BlazeDBClient {
                     }
                     
                     // Export as JSON
+                    try self.refuseOwnFile(url)
                     let data = try JSONEncoder().encode(changedRecords)
                     try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
                     
@@ -629,13 +664,20 @@ extension BlazeDBClient {
     }
 
     private func isIntactBackup(at url: URL) throws -> Bool {
-        if let problem = try problemOfBackup(at: url) {
-            BlazeLogger.warn("❌ Backup verification failed: \(problem)")
-            return false
+        do {
+            if let problem = try problemOfBackup(at: url) {
+                BlazeLogger.warn("❌ Backup verification failed: \(problem)")
+                return false
+            }
+        } catch let error as NoPlaceForACopy {
+            throw error.reason
         }
         BlazeLogger.info("✅ Backup verified")
         return true
     }
+
+    /// The disk is full, or there is no temporary folder that can be written.
+    private struct NoPlaceForACopy: Error { let reason: Error }
 
     /// Why `restore(from:)` would refuse this backup, or nil. It opens a copy, so nothing next to the backup changes.
     /// Throws when that copy cannot be made.
@@ -643,7 +685,11 @@ extension BlazeDBClient {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("blazedb-verify-\(UUID().uuidString)")
         // The catalog holds values of indexed fields, and others can read the temporary folder on Linux.
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            throw NoPlaceForACopy(reason: error)
+        }
         defer { BlazeAuthoritativeFileOps.removeItemIfExists(at: folder, context: "problemOfBackup") }
 
         let copy = folder.appendingPathComponent("backup.blazedb")
@@ -652,15 +698,16 @@ extension BlazeDBClient {
             guard fm.fileExists(atPath: source.path) else {
                 return BlazeDBError.corruptedData(location: "backup", reason: "\(source.lastPathComponent) is missing")
             }
-            try copyUnlocked(source, to: target)
+            do { try copyUnlocked(source, to: target) } catch where Self.isOutOfSpace(error) { throw NoPlaceForACopy(reason: error) }
         }
         do {
             try requireSameSalt(asBackupAt: url)
             _ = try StorageLayout.loadSecure(from: copyMeta, signingKey: encryptionKey, password: password, salt: kdfSalt)
-            let backup = try openCollection(at: copy, metaURL: copyMeta)
-            defer { try? backup.close() }
-            try backup.validateRestoredContents()
+            let backup = try openCollection(at: copy, metaURL: copyMeta, validating: true)
+            try? backup.close()
             return nil
+        } catch where Self.isOutOfSpace(error) {
+            throw NoPlaceForACopy(reason: error)
         } catch {
             return error
         }

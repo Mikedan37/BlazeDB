@@ -607,6 +607,82 @@ final class DamagedCatalogTests: XCTestCase {
         try reopened.close()
     }
 
+    /// Each of these calls replaces the file at the path it is given.
+    func testNothingIsWrittenOverTheFilesOfTheOpenDatabase() async throws {
+        let records = try seed()
+        let db = try open(url)
+        let backup: (URL) throws -> Void = { let _: BackupStats = try db.backup(to: $0) }
+        let export: (URL) throws -> Void = { try db.export(to: $0) }
+        func assertRefused(_ call: () async throws -> Void, _ what: String) async {
+            do { try await call(); XCTFail("\(what) worked") } catch {
+                guard case BlazeDBError.invalidInput = error else { return XCTFail("\(what): \(error)") }
+            }
+        }
+        // The last one would be right for the data file, and its catalog would replace the one that is open.
+        for name in ["app.blazedb", "app.meta", "app.salt", "app.wal", "app.bak"] {
+            await assertRefused({ try backup(self.dir.appendingPathComponent(name)) }, "backup(to: \(name))")
+        }
+        let link = dir.appendingPathComponent("link.blazedb")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+        for target in [url, dir.appendingPathComponent("app.meta"), link] {
+            await assertRefused({ try export(target) }, "export(to: \(target.lastPathComponent))")
+            await assertRefused({ _ = try await db.incrementalBackup(to: target, since: .distantPast) }, "incrementalBackup(to: \(target.lastPathComponent))")
+        }
+        // A backup can still replace an older one.
+        for _ in 0..<2 { try backup(dir.appendingPathComponent("backup.blazedb")) }
+        try await db.close()
+        let reopened = try open(url)
+        XCTAssertEqual(try sync { try reopened.fetchAll().count }, records.count)
+        try await reopened.close()
+    }
+
+    private func sync<T>(_ body: () throws -> T) rethrows -> T { try body() }
+
+    /// If another account opens the database through its group, it still can after a restore.
+    func testRestoreKeepsThePermissionsOfTheDatabase() throws {
+        try seed()
+        let db = try open(url)
+        let backup = dir.appendingPathComponent("backup.blazedb"), catalog = dir.appendingPathComponent("app.meta")
+        _ = try db.backup(to: backup) as BackupStats
+        for file in [url, catalog] { try FileManager.default.setAttributes([.posixPermissions: 0o660], ofItemAtPath: file.path) }
+        let restore: (URL) throws -> Void = db.restore
+        try restore(backup)
+        for file in [url, catalog] {
+            XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue, 0o660, file.lastPathComponent)
+        }
+        try db.close()
+    }
+
+    #if canImport(Darwin)
+    /// A container with a read-only root, for example. The backup is checked after it is in place then.
+    func testRestoreWorksWithoutATemporaryFolder() throws {
+        let records = try seed()
+        let db = try open(url)
+        let backup = dir.appendingPathComponent("backup.blazedb"), damaged = dir.appendingPathComponent("damaged.blazedb")
+        for target in [backup, damaged] { _ = try db.backup(to: target) as BackupStats }
+        let size = try Data(contentsOf: damaged).count
+        let handle = try FileHandle(forWritingTo: damaged)
+        try handle.truncate(atOffset: UInt64(size / 2))
+        try handle.close()
+
+        let folder = dir.appendingPathComponent("read-only")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+        let getter = try XCTUnwrap(class_getInstanceMethod(FileManager.self, #selector(getter: FileManager.temporaryDirectory)))
+        let original = method_getImplementation(getter)
+        let replacement: @convention(block) (AnyObject) -> NSURL = { _ in folder as NSURL }
+        method_setImplementation(getter, imp_implementationWithBlock(replacement))
+        defer { method_setImplementation(getter, original) }
+
+        let restore: (URL) throws -> Void = db.restore
+        _ = try db.insert(BlazeDataRecord(["value": .int(1)]))
+        XCTAssertThrowsError(try restore(damaged))
+        XCTAssertEqual(try db.fetchAll().count, records.count + 1)
+        XCTAssertNoThrow(try restore(backup))
+        XCTAssertEqual(try db.fetchAll().count, records.count)
+        try db.close()
+    }
+    #endif
+
     /// The drive with the backup is ejected after the check. Restore waits for the lock at that moment.
     func testABackupThatDisappearsIsNotTakenForAnEmptyDatabase() throws {
         let records = try seed()
@@ -666,10 +742,19 @@ final class DamagedCatalogTests: XCTestCase {
         try await db.close()
     }
 
-    /// With MVCC on, only the list of free pages is wrong. Inserts must not be given those pages.
+    /// With MVCC on, only the list of free pages is wrong. Inserts must not be given those pages, also when the process
+    /// is killed right after the restore.
     func testRestoreCorrectsAFreeListThatNamesPagesInUseWithMVCC() throws {
+        for killed in [false, true] {
+            try FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try checkThatRestoreCorrectsTheFreeList(killed: killed)
+        }
+    }
+
+    private func checkThatRestoreCorrectsTheFreeList(killed: Bool) throws {
         let records = try seed()
-        let db = try open(url)
+        var db = try open(url)
         db.setMVCCEnabled(true)
         let backup = dir.appendingPathComponent("backup.blazedb"), catalog = dir.appendingPathComponent("backup.meta")
         _ = try db.backup(to: backup)
@@ -679,6 +764,12 @@ final class DamagedCatalogTests: XCTestCase {
         try layout.saveSecure(to: catalog, signingKey: key)
         let restore: (URL) throws -> Void = db.restore
         try restore(backup)
+        if killed {
+            let dead = db
+            dead.collection.store.simulateCrashForTests()
+            db = try open(url)
+            db.setMVCCEnabled(true)
+        }
         for i in 0..<30 { XCTAssertNoThrow(try db.insert(BlazeDataRecord(["value": .int(500 + i)]))) }
         try db.close()
         let reopened = try open(url)
