@@ -70,8 +70,9 @@ final class UnifiedWALTornTailTests: XCTestCase {
         let transaction = shortEntry + pageEntry + shortEntry
         XCTAssertEqual(full.count, 3 * transaction)
 
-        // The second transaction again: its entries are intact, but their numbers go backwards.
-        assertIsRefused(files, log: full + full[transaction..<(2 * transaction)], "a repeated transaction")
+        // The page of the second transaction again, as the last entry: it is intact, but its number goes backwards.
+        let repeated = (transaction + shortEntry)..<(transaction + shortEntry + pageEntry)
+        assertIsRefused(files, log: full + full[repeated], "a repeated page entry at the end")
         // Behind the page of the last transaction there is only its commit.
         for index in 0..<3 {
             let entry = index * transaction + shortEntry
