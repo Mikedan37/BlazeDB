@@ -42,8 +42,8 @@ public class MVCCTransaction {
     private var pendingWrites: [(UUID, RecordVersion)] = []
     /// Records this transaction deleted. The version manager hears of them in `commit()`.
     private var pendingDeletes: Set<UUID> = []
-    /// This transaction appended page records that a later commit must not cover if we abort.
-    private var appendedWALPages = false
+    /// The encrypted pages of `pendingWrites`. The page store hears of them in `commit()`.
+    private var pendingPages: [PageStore.TransactionPage] = []
     
     // MARK: - Initialization
     
@@ -143,9 +143,9 @@ public class MVCCTransaction {
     
     /// Write a new version of a record.
     ///
-    /// Returns every page the record occupies, main page first. The write is
-    /// durable only after `commit()`, which flushes once. Flushing here as well
-    /// would fsync the same insert twice.
+    /// Returns every page the record occupies, main page first. No other
+    /// transaction gets these pages, but nothing is written to them before
+    /// `commit()`, which writes and flushes everything at once.
     @discardableResult
     public func write(recordID: UUID, record: BlazeDataRecord) throws -> [Int] {
         guard isActive else {
@@ -187,30 +187,14 @@ public class MVCCTransaction {
         // MVCC versions store the main page number. Large records may spill into
         // overflow pages, so use the overflow-aware writer here just like the
         // legacy insert path does.
-        var nextNewPage = try WriteProfileCollector.measure("page.alloc") {
-            try pageStore.nextAvailablePageIndex()
+        func allocatePage() throws -> Int {
+            try versionManager.pageGC.getFreePage() ?? pageStore.reservePageIndex()
         }
-        let pageNumber: Int
-        if let freePage = versionManager.pageGC.getFreePage() {
-            pageNumber = freePage
-        } else {
-            pageNumber = nextNewPage
-            nextNewPage += 1
-        }
-
-        appendedWALPages = true
-        let pageIndices = try pageStore.writePageWithOverflowUnsynchronized(
+        let pageNumber = try WriteProfileCollector.measure("page.alloc") { try allocatePage() }
+        let (pageIndices, pages) = try pageStore.transactionPages(
             index: pageNumber,
             plaintext: data,
-            allocatePage: {
-                if let freePage = self.versionManager.pageGC.getFreePage() {
-                    return freePage
-                }
-
-                let allocatedPage = nextNewPage
-                nextNewPage += 1
-                return allocatedPage
-            }
+            allocatePage: allocatePage
         )
         
         // Create new version
@@ -227,6 +211,7 @@ public class MVCCTransaction {
         
         // Track for commit/rollback
         pendingWrites.append((recordID, version))
+        pendingPages += pages
         return pageIndices
     }
     
@@ -267,6 +252,8 @@ public class MVCCTransaction {
     // MARK: - Transaction Control
     
     /// Commit the transaction (make writes visible)
+    ///
+    /// If it throws, the transaction stays open with all of its writes. Call it again, or roll back.
     public func commit() throws {
         guard isActive else {
             throw BlazeDBError.transactionFailed(
@@ -283,7 +270,7 @@ public class MVCCTransaction {
         }
         
         // Flush all pending writes to disk
-        try pageStore.synchronize()
+        try pageStore.synchronize(committing: pendingPages)
         
         // Before the writes: a record deleted and then written again keeps its new version.
         for recordID in pendingDeletes {
@@ -302,6 +289,7 @@ public class MVCCTransaction {
         
         pendingWrites.removeAll()
         pendingDeletes.removeAll()
+        pendingPages.removeAll()
         isActive = false
         
         BlazeLogger.debug("✅ Transaction \(transactionID) committed")
@@ -313,15 +301,11 @@ public class MVCCTransaction {
             return  // Already ended
         }
         
-        // Discard pending writes. Page bytes may already be in the WAL;
-        // aborting the open group keeps a later commit from covering them.
+        // Discard pending writes. The page store never heard of them.
         pendingWrites.removeAll()
         pendingDeletes.removeAll()
+        pendingPages.removeAll()
         isActive = false
-        if appendedWALPages {
-            pageStore?.abortUncommittedWALGroup()
-            appendedWALPages = false
-        }
         
         BlazeLogger.debug("⏪ Transaction \(transactionID) rolled back")
     }
