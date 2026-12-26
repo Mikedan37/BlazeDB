@@ -1759,6 +1759,18 @@ public final class DynamicCollection {
             }
         }
 
+        /// Removes the id from the secondary and B-tree indexes. Call it as a writer, before the record
+        /// leaves indexMap and its pages, which the fetch needs.
+        private func removeFromIndexes(id: UUID, record: BlazeDataRecord?) {
+            // `record` was read before this write, so the secondary indexes can have the id
+            // under newer values. With such indexes it is only the fallback for the stored record.
+            let known = secondaryIndexes.isEmpty ? record : nil
+            if let recordToDeindex = known ?? (try? _fetchNoSync(id: id)) ?? record {
+                removeFromSecondaryIndexes(id: id, record: recordToDeindex)
+                btreeIndexManager.deindexRecord(id: id, fields: recordToDeindex.storage)
+            }
+        }
+
         internal func _deleteNoSync(id: UUID, record: BlazeDataRecord? = nil) throws {
             // Capture a snapshot of indexMap to avoid concurrent modification issues
             // This prevents crashes when indexMap is being modified by other threads
@@ -1776,14 +1788,7 @@ public final class DynamicCollection {
             
             do {
                 // Remove from all indexes (persisting mutations)
-                // OPTIMIZATION: Only fetch record if we have indexes to update
-                let recordToUse = record ?? (try? _fetchNoSync(id: id))
-                
-                if let record = recordToUse {
-                    removeFromSecondaryIndexes(id: id, record: record)
-                    // Deindex from B-tree indexes
-                    btreeIndexManager.deindexRecord(id: id, fields: record.storage)
-                }
+                removeFromIndexes(id: id, record: record)
                 
                 // OPTIMIZATION: Batch delete all pages in a single sync block to reduce overhead
                 // Delete all pages in overflow chain
@@ -1880,14 +1885,7 @@ public final class DynamicCollection {
                     // Trigger automatic GC (Phase 4)
                     gcManager.onTransactionCommit()
                     
-                    // Remove from the indexes before removing from indexMap, which the fetch needs.
-                    // `record` was read before this write, so the secondary indexes can have the id
-                    // under newer values. With such indexes it is only the fallback for the stored record.
-                    let known = secondaryIndexes.isEmpty ? record : nil
-                    if let recordToDeindex = known ?? (try? _fetchNoSync(id: id)) ?? record {
-                        removeFromSecondaryIndexes(id: id, record: recordToDeindex)
-                        btreeIndexManager.deindexRecord(id: id, fields: recordToDeindex.storage)
-                    }
+                    removeFromIndexes(id: id, record: record)
                     
                     // Update indexMap (remove from index)
                     let removedPages = indexMap.removeValue(forKey: id)
