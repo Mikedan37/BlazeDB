@@ -329,6 +329,14 @@ public final class DynamicCollection {
         return (try? pages.allSatisfy { try store.isEmptyPage($0) }) ?? false
     }
 
+    /// Takes such records out of the catalog. Reads one page of each record from the file.
+    internal func removeLeftoversOfDeletes() throws {
+        let leftovers = queue.sync { indexMap.keys.filter(isLeftoverOfDelete) }
+        guard !leftovers.isEmpty else { return }
+        BlazeLogger.warn("The catalog still lists deleted records, removing them: \(leftovers.map(\.uuidString).joined(separator: ", "))")
+        for id in leftovers { try delete(id: id) }
+    }
+
     /// Call it when something other than an MVCC write changed the catalog. Stale versions would make reads
     /// miss records, and hand out pages that records use.
     internal func resyncMVCCWithCatalog() {
