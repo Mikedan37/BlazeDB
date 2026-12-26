@@ -12,7 +12,8 @@ import Android
 /// Replay policy:
 /// - Uncommitted transaction on recovery → discarded (no .commit record)
 /// - Committed transaction after crash before page flush → replayed by RecoveryManager
-/// - Unreadable end of the WAL, with no intact entry behind it → ignored (unfinished write)
+/// - Unreadable end of the WAL, with no intact entry behind it → ignored if one unfinished write can be that long
+/// - A longer one held confirmed writes → hard failure (BlazeDBError.corruptedData)
 /// - Unreadable entry with an intact one behind it → hard failure (WALError.midLogCorruption)
 /// - No committed write in the WAL → PageStore empties it on open
 public final class DurabilityManager: @unchecked Sendable {
@@ -27,6 +28,8 @@ public final class DurabilityManager: @unchecked Sendable {
 
     /// Minimum entry size: header (37) + trailer (4) = 41 bytes, with zero-length payload.
     private static let minEntrySize: Int = WALEntry.headerSize + WALEntry.trailerSize
+    /// The size of a page, and of a block of the disk.
+    private static let blockSize: Int = 4096
 
     // MARK: - Checkpoint thresholds
 
@@ -234,11 +237,12 @@ public final class DurabilityManager: @unchecked Sendable {
     /// - An entry fails, and fewer than 2 * minEntrySize bytes are left → stop, return what we have
     /// - An entry fails, and an intact one lies at or behind its position → throw `WALError.midLogCorruption`.
     ///   An entry whose LSN does not increase is intact, so it is refused here too.
+    /// - An entry fails, no intact one follows, and the rest is longer than one write → throw `BlazeDBError.corruptedData`
     /// - An entry fails, and no intact one follows → the unfinished end of a crash: stop, return what we have
     /// - A log of the legacy mode → throw `WALError.midLogCorruption`
     ///
-    /// If the disk loses confirmed writes up to the end of the log, that looks like an unfinished end, and they are
-    /// left out.
+    /// If the disk loses the last confirmed write, that looks like an unfinished end, and it is left out. A log that is
+    /// cut off exactly between two entries shows no damage at all.
     public static func scanEntries(from url: URL) throws -> [WALEntry] {
         let data = try Data(contentsOf: url)
         if data.isEmpty { return [] }
@@ -270,12 +274,47 @@ public final class DurabilityManager: @unchecked Sendable {
                 if WriteAheadLog.isLog(data) || containsIntactEntry(in: data, from: offset) {
                     throw WALError.midLogCorruption
                 }
+                let isInTransaction = entries.last.map { $0.operation != .commit } ?? false
+                // The disk can note the length of an unfinished write up to the end of any block, so a length like that
+                // says nothing. Lost confirmed writes are then left out too.
+                if data.count % blockSize != 0, isLongerThanOneWrite(remaining, isInTransaction: isInTransaction) {
+                    throw BlazeDBError.corruptedData(
+                        location: url.path,
+                        reason: "The log cannot be read from byte \(offset) on (\(remaining) bytes). That is more than one unfinished write, so confirmed writes may be missing. The log was not changed. If you move it away, the store opens with what its data file has"
+                    )
+                }
                 BlazeLogger.warn("WAL scan: unfinished end at offset \(offset), \(remaining) bytes left out")
                 break
             }
         }
 
         return entries
+    }
+
+    /// Whether an unreadable end of the log is longer than one unfinished write can be.
+    ///
+    /// Only the number of short entries (all but page entries) tells. Nothing is appended behind a commit before its
+    /// sync returned, so an unfinished write has a BEGIN, any number of pages and at most one COMMIT. Two confirmed
+    /// writes have at least four short entries. Three can be an unfinished write behind the BEGIN and pages of one that
+    /// `abortUncommittedWALGroup()` gave up, so they are not refused, although the last confirmed write and a waiting
+    /// page look the same.
+    ///
+    /// The length is not always right:
+    /// - 4,137 short entries are as long as 41 page entries, so 2,069 or 2,070 lost writes look like one.
+    /// - Two or more writes that were given up in front of an unfinished one are refused if all of them are unreadable.
+    ///   So are a few lengths that end within a page entry.
+    /// - DELETE and ABORT entries are short too. Only `BlazeTransaction` writes them, and no code of the library uses it.
+    ///
+    /// - Parameter isInTransaction: The last intact entry is not a COMMIT, so a BEGIN in front of the end belongs to it.
+    private static func isLongerThanOneWrite(_ length: Int, isInTransaction: Bool) -> Bool {
+        let pageEntrySize = minEntrySize + blockSize
+        for pages in stride(from: length / pageEntrySize, through: 1, by: -1) {
+            let rest = length - pages * pageEntrySize
+            guard rest % minEntrySize == 0 else { continue }
+            let shortEntries = rest / minEntrySize
+            return shortEntries + (isInTransaction ? 1 : 0) >= 4 && shortEntries <= 2 * pages + 2
+        }
+        return false
     }
 
     /// Searches every position, because a damaged length field hides where the next entry starts.
