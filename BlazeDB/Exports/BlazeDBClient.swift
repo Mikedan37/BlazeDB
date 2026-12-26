@@ -1361,6 +1361,8 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// - Saves metadata only once at the end
     /// - Syncs to disk only once at the end
     ///
+    /// Ids that are not in the database are skipped, and a repeated id counts once.
+    ///
     /// - Parameter ids: Array of UUIDs to delete
     /// - Returns: Number of records actually deleted
     ///
@@ -1385,13 +1387,14 @@ public final class BlazeDBClient: @unchecked Sendable {
             }
             var deletedCount = 0
             try performSafeWrite {
-                deletedCount = try collection.deleteBatch(allowedIDs)
+                let deletedIDs = try collection.deleteBatchReturningIDs(allowedIDs)
+                deletedCount = deletedIDs.count
                 
                 // Log to transaction log
-                for id in allowedIDs {
+                for id in deletedIDs {
                     legacyTransactionLogNoOp("delete", payload: ["id": .uuid(id)])
                 }
-                notifyBatchChanges(allowedIDs.map { DatabaseChange(type: .delete($0), collectionName: name) })
+                notifyBatchChanges(deletedIDs.map { DatabaseChange(type: .delete($0), collectionName: name) })
             }
             
             BlazeLogger.info("Deleted \(deletedCount) records in optimized batch")
