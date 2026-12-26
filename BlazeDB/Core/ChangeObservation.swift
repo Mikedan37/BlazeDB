@@ -162,16 +162,22 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         let rollbackClient: ObjectIdentifier?
         /// Whether the observer can have read rows that a rollback took back.
         let reads: UncommittedReads?
+        /// `observe` promises each change. A live query (it has a client) only has to hear that something changed.
+        var needsEachChange: Bool { rollbackClient == nil }
+    }
+
+    private struct Waiting {
+        let change: DatabaseChange
+        let since: DispatchTime
     }
 
     private var observers: [UUID: Registration] = [:]
     private let lock = NSLock()
-    private var pendingChanges: [DatabaseChange] = []
+    private var pendingChanges: [Waiting] = []
     /// The clients that rolled back, and whether all their live queries have to refresh.
     private var pendingRollbacks: [ObjectIdentifier: Bool] = [:]
     private var pendingFlushWorkItem: DispatchWorkItem?
-    /// When the main queue should have delivered what is pending.
-    private var pendingFlushDue: DispatchTime?
+    private var cleanupIsScheduled = false
     private let batchDelay: TimeInterval = 0.05  // 50ms batching
     
     /// Thread-safe singleton (caller must ensure thread safety)
@@ -201,6 +207,7 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     func unregisterObserver(id: UUID) {
         lock.lock()
         let removed = observers.removeValue(forKey: id)
+        scheduleCleanupLocked()
         lock.unlock()
         // Freed only now: the closure can own a client, and closing that client can take this lock again.
         withExtendedLifetime(removed) {}
@@ -213,16 +220,38 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         guard !changes.isEmpty else { return }
         
         lock.lock()
-        // Nobody observes and the flush is overdue, so the main queue does not run: a command line tool, or a main
-        // thread that is busy. Without this the list grew with every write, for the life of the process. Changes of
-        // the last `batchDelay` stay, so who registers right after a write hears of it as before.
-        if observers.isEmpty, let due = pendingFlushDue, DispatchTime.now() > due {
-            pendingChanges.removeAll()
-            pendingFlushDue = .now() + batchDelay
-        }
-        pendingChanges.append(contentsOf: changes)
+        let now = DispatchTime.now()
+        pendingChanges.append(contentsOf: changes.lazy.map { Waiting(change: $0, since: now) })
         scheduleFlushLocked()
+        scheduleCleanupLocked()
         lock.unlock()
+    }
+
+    /// Drop what nobody needs once it is older than `batchDelay`. The caller holds `lock`.
+    ///
+    /// Normally the main queue empties the list by then. In a command line tool, or while the main thread is busy, it
+    /// does not run, and the list grew with every write for the life of the process. Younger changes stay, so who
+    /// registers right after a write hears of it. With an observer that needs each change nothing is dropped.
+    private func scheduleCleanupLocked() {
+        let needed = observers.isEmpty ? 0 : 1      // one change is enough to refresh the live queries
+        guard !cleanupIsScheduled, pendingChanges.count > needed,
+              !observers.values.contains(where: { $0.needsEachChange }) else { return }
+        cleanupIsScheduled = true
+        let manager = self
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2 * batchDelay) {
+            manager.cleanUp()
+        }
+    }
+
+    private func cleanUp() {
+        lock.lock()
+        defer { lock.unlock() }
+        cleanupIsScheduled = false
+        guard !observers.values.contains(where: { $0.needsEachChange }) else { return }
+        let oldest = DispatchTime.now() - batchDelay
+        let kept = pendingChanges.filter { $0.since > oldest }
+        pendingChanges = kept.isEmpty && !observers.isEmpty ? Array(pendingChanges.suffix(1)) : kept
+        scheduleCleanupLocked()
     }
     
     /// Notify the observers registered for it that rows of `client` were taken back.
@@ -245,21 +274,18 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
             manager.flushPendingChanges()
         }
         pendingFlushWorkItem = workItem
-        let due = DispatchTime.now() + batchDelay
-        pendingFlushDue = due
-        DispatchQueue.main.asyncAfter(deadline: due, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + batchDelay, execute: workItem)
     }
     
     /// Immediately flush pending changes to observers
     private func flushPendingChanges() {
         lock.lock()
-        let changesToNotify = pendingChanges
+        let changesToNotify = pendingChanges.map { $0.change }
         let rollbacks = pendingRollbacks
         let currentObservers = observers
         pendingChanges.removeAll()
         pendingRollbacks.removeAll()
         pendingFlushWorkItem = nil
-        pendingFlushDue = nil
         lock.unlock()
         
         // Copy observers to avoid data race
@@ -362,6 +388,10 @@ extension BlazeDBClient {
     /// `purge()` are delivered after the last write of the call. If it throws half way, the changes that stay in
     /// the database are delivered. Records that a failed `upsertMany` had added are removed again outside a
     /// transaction, and are not delivered then.
+    ///
+    /// The main queue has to run. While it does not, for example in a command line tool that never runs
+    /// `RunLoop.main` or `dispatchMain()`, no change is delivered, and each one waits in memory (80 to 160 bytes)
+    /// until it is, or until the observer is gone. Closing the database does not end the wait.
     ///
     /// - Parameter observer: Closure called when changes occur
     /// - Returns: Token to manage observer lifetime

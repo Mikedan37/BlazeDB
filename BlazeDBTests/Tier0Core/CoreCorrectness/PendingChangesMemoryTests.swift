@@ -52,17 +52,73 @@ final class PendingChangesMemoryTests: XCTestCase {
         return (received, db.observe { received.add($0, of: name) })
     }
 
+    /// Waits, without letting the main queue run, until at most `most` changes wait for it.
+    private func waitingChanges(atMost most: Int) -> Int {
+        let end = Date().addingTimeInterval(5)
+        while manager.pendingChangeCount > most, Date() < end { Thread.sleep(forTimeInterval: 0.01) }
+        return manager.pendingChangeCount
+    }
+
     func testWritesWithoutObserversAreNotCollectedWhileTheMainQueueDoesNotRun() throws {
         XCTAssertEqual(manager.observerCount, 0, "the test needs a process without observers")
         let id = try insert(0)
-        for round in 1...10 {
+        for round in 1...4 {
             for n in 0..<50 { try db.updateFields(id: id, fields: ["n": .int(n)]) }
-            pastTheBatchDelay()
-            try db.updateFields(id: id, fields: ["n": .int(-round)])
-            XCTAssertEqual(manager.pendingChangeCount, 1, "round \(round): only what an observer registered now would still hear of")
+            XCTAssertEqual(waitingChanges(atMost: 0), 0, "round \(round)")
         }
+        _ = try db.insertMany((0..<500).map { BlazeDataRecord(["n": .int($0)]) })
+        XCTAssertEqual(waitingChanges(atMost: 0), 0, "one large write, and none after it")
+        _ = try insert(1)
         try db.close()
-        XCTAssertLessThanOrEqual(manager.pendingChangeCount, 1, "closing leaves nothing behind")
+        XCTAssertEqual(waitingChanges(atMost: 0), 0, "closing leaves nothing behind")
+    }
+
+    /// `observe` promises each change, so they wait: this is the one case that is not bounded.
+    func testAnObserverKeepsEachChangeUntilItIsGone() throws {
+        let (received, token) = observe()
+        for n in 0..<60 { _ = try insert(n) }
+        try db.close()
+        Thread.sleep(forTimeInterval: 0.25)
+        XCTAssertEqual(manager.pendingChangeCount, 60, "also after the database was closed")
+        token.invalidate()
+        XCTAssertEqual(waitingChanges(atMost: 0), 0, "released without another write")
+        letMainQueueRun()
+        XCTAssertEqual(received.all, [], "it unregistered before the main queue ran")
+    }
+
+    func testAnObserverThatReplacesAnotherHearsOfTheChangesThatWait() throws {
+        let (_, first) = observe()
+        let id = try insert(1)
+        Thread.sleep(forTimeInterval: 0.25)
+        first.invalidate()
+        let (received, second) = observe()
+        defer { second.invalidate() }
+        Thread.sleep(forTimeInterval: 0.25)
+        letMainQueueRun()
+        XCTAssertEqual(received.all, [id])
+    }
+
+    func testALiveQueryKeepsOneChangeAndRefreshes() throws {
+        final class Count: @unchecked Sendable { var refreshes = 0 }        // only used on the main thread
+        let count = Count()
+        let token = db.observeForRefresh { count.refreshes += 1 }
+        defer { token.invalidate() }
+        for n in 0..<60 { _ = try insert(n) }
+        XCTAssertEqual(waitingChanges(atMost: 1), 1)
+        Thread.sleep(forTimeInterval: 0.25)
+        XCTAssertEqual(manager.pendingChangeCount, 1, "the last one stays: it is what refreshes the query")
+        letMainQueueRun()
+        XCTAssertEqual(count.refreshes, 1)
+    }
+
+    func testALiveQueryDoesNotCostAnObserverItsChanges() throws {
+        let query = db.observeForRefresh {}
+        let (received, token) = observe()
+        defer { token.invalidate(); query.invalidate() }
+        let expected = try (0..<60).map { try insert($0) }
+        Thread.sleep(forTimeInterval: 0.25)
+        letMainQueueRun()
+        XCTAssertEqual(received.all, expected)
     }
 
     func testAnObserverRegisteredRightAfterAWriteHearsOfIt() throws {
