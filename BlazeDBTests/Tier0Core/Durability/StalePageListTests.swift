@@ -63,6 +63,36 @@ final class StalePageListTests: XCTestCase {
         }
     }
 
+    /// With MVCC, 2.8.2 listed only the first page of a large record. The page behind the last one it names is then not
+    /// free, although nothing in the catalog says so.
+    func testInsertsDoNotWriteOverPagesThatTheCatalogDoesNotName() throws {
+        for staleNext in [true, false] {
+            try FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let db = try open()
+            for i in 0..<4 {
+                _ = try db.insert(BlazeDataRecord(["v": .int(i), "s": .string(String(repeating: "x", count: i == 3 ? 9_000 : 10))]))
+            }
+            try db.persist()
+            let pages = try XCTUnwrap(db.collection.indexMap.values.first { $0.count > 1 })
+            XCTAssertEqual(pages.max(), db.collection.nextPageIndex - 1, "the large record has to be the last one")
+            var layout = db.collection.mutationLayoutFromMemory()
+            layout.indexMap = layout.indexMap.mapValues { [$0[0]] }
+            layout.nextPageIndex = staleNext ? 2 : pages[0] + 1
+            try db.close()
+            try layout.saveSecure(to: db.collection.metaURL, signingKey: db.collection.encryptionKey)
+
+            let reopened = try open()
+            for i in 100..<110 { XCTAssertNoThrow(try reopened.insert(BlazeDataRecord(["v": .int(i)])), "insert \(i)") }
+            try reopened.close()
+            // Only a new open reads the pages again.
+            let again = try open()
+            XCTAssertEqual(try values(again), Array(0..<4) + Array(100..<110), "next page \(staleNext ? "2" : "behind the last named one")")
+            XCTAssertEqual(try again.fetchAll().compactMap { $0.storage["s"]?.stringValue?.count }.max(), 9_000)
+            try again.close()
+        }
+    }
+
     /// The disk has no room for the record with its mark. That write threw, so the next one must not save parts of it.
     func testASoftDeleteThatThrewLeavesTheRecordAsItWas() throws {
         let db = try open()

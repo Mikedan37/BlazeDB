@@ -236,23 +236,26 @@ public final class DynamicCollection {
 
     /// A catalog of 2.8.2 can list pages of records as free after a rollback, and with MVCC name a next page that is
     /// in use. An insert would be given such a page, and refused. A page that is listed twice would be given to two.
-    private func keepRecordPagesOutOfReuse() {
+    ///
+    /// With MVCC, 2.8.2 listed only the first page of a large record. The others can be behind the highest page that
+    /// the catalog names, so new pages also start behind everything that is stored.
+    private func keepRecordPagesOutOfReuse() throws {
         var used = Set<Int>()
         for pages in indexMap.values { used.formUnion(pages) }
-        let next = max(nextPageIndex, (used.max() ?? -1) + 1)
         let free = cachedDeletedPages.filter { used.insert($0).inserted }
+        let next = max(nextPageIndex, (used.max() ?? -1) + 1, try store.nextAvailablePageIndex())
         guard free.count != cachedDeletedPages.count || next != nextPageIndex else { return }
         BlazeLogger.warn("The catalog offered pages for new records that are in use or listed twice: \(cachedDeletedPages.count - free.count) free pages, next page \(nextPageIndex) instead of \(next). Corrected.")
         cachedDeletedPages = free
         nextPageIndex = next
     }
 
-    internal func applyLayoutFromStorage(_ layout: StorageLayout) {
+    internal func applyLayoutFromStorage(_ layout: StorageLayout) throws {
         // StorageLayout.indexMap is already [UUID: [Int]], no conversion needed
         self.indexMap = layout.indexMap
         self.nextPageIndex = layout.nextPageIndex
         self.cachedDeletedPages = layout.deletedPages
-        keepRecordPagesOutOfReuse()
+        try keepRecordPagesOutOfReuse()
         self.secondaryIndexes = layout.toRuntimeIndexes()
         self.cachedSearchIndex = layout.searchIndex
         self.cachedSearchIndexedFields = layout.searchIndexedFields
@@ -437,7 +440,7 @@ public final class DynamicCollection {
                     // The format migration below reads the catalog from disk. The WAL stays until the end.
                     try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                 }
-                applyLayoutFromStorage(layout)
+                try applyLayoutFromStorage(layout)
                 
                 // Debug: Log loaded indexes
                 BlazeLogger.info("🔍 [INIT] Loaded \(self.secondaryIndexes.count) indexes from layout")

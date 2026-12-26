@@ -34,7 +34,7 @@ extension DynamicCollection {
     private func reloadLayout() throws {
         if FileManager.default.fileExists(atPath: metaURL.path) {
             // All of it, or the next save would write the old format marker back.
-            applyLayoutFromStorage(try StorageLayout.load(from: metaURL))
+            try applyLayoutFromStorage(StorageLayout.load(from: metaURL))
             BlazeLogger.debug("Layout reloaded after migration")
         }
     }
