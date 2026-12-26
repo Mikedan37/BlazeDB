@@ -16,6 +16,7 @@ import Android
 /// - A longer one held confirmed writes → hard failure (BlazeDBError.corruptedData)
 /// - Unreadable entry with an intact one behind it → hard failure (WALError.midLogCorruption)
 /// - No committed write in the WAL → PageStore empties it on open
+/// - Anything ignored at the end of the WAL → PageStore keeps that WAL under another name on open, and starts a new one
 public final class DurabilityManager: @unchecked Sendable {
 
     // MARK: - State
@@ -48,15 +49,7 @@ public final class DurabilityManager: @unchecked Sendable {
     public init(walURL: URL) throws {
         self.walURL = walURL
 
-        // Create file if it doesn't exist (owner-only on POSIX, #357).
-        // Do not chmod existing WALs — preserve prior deployment modes.
-        if !FileManager.default.fileExists(atPath: walURL.path) {
-            _ = SecureFileAttributes.createOwnerOnlyFile(at: walURL)
-        }
-
-        let fileHandle = try FileHandle(forUpdating: walURL)
-        self.fileHandle = fileHandle
-        durableOffset = lseek(fileHandle.fileDescriptor, 0, SEEK_END)
+        fileHandle = try openFile()
 
         // Recover lastCheckpointLSN from .wal-meta sibling file
         let metaURL = Self.metaURL(for: walURL)
@@ -73,6 +66,19 @@ public final class DurabilityManager: @unchecked Sendable {
             _currentLSN = lastEntry.lsn
         }
         entriesSinceCheckpoint = entries.count
+    }
+
+    /// Opens the file at `walURL`, and creates it if it does not exist.
+    private func openFile() throws -> FileHandle {
+        // Create file if it doesn't exist (owner-only on POSIX, #357).
+        // Do not chmod existing WALs — preserve prior deployment modes.
+        if !FileManager.default.fileExists(atPath: walURL.path) {
+            _ = SecureFileAttributes.createOwnerOnlyFile(at: walURL)
+        }
+
+        let handle = try FileHandle(forUpdating: walURL)
+        durableOffset = lseek(handle.fileDescriptor, 0, SEEK_END)
+        return handle
     }
 
     // MARK: - Append methods
@@ -227,7 +233,26 @@ public final class DurabilityManager: @unchecked Sendable {
         try Self.scanEntries(from: walURL)
     }
 
+    /// Reads the WAL for a recovery. Call it on open, with the lock on the database file.
+    ///
+    /// `init` runs before that lock. Since then, another process can have renamed the file it opened, and what is
+    /// written there would be lost.
+    internal func readForRecovery() throws -> WALScan {
+        lock.lock()
+        defer { lock.unlock() }
+        fileHandle?.compatClose()
+        fileHandle = nil
+        fileHandle = try openFile()
+        return try Self.scan(walURL)
+    }
+
     // MARK: - Scanner
+
+    /// The intact entries of a WAL, and the number of bytes behind them that were left out.
+    internal struct WALScan {
+        var entries: [WALEntry] = []
+        var bytesLeftOut = 0
+    }
 
     /// Static scanner that reads WAL file data and parses entries sequentially.
     ///
@@ -244,8 +269,13 @@ public final class DurabilityManager: @unchecked Sendable {
     /// If the disk loses the last confirmed write, that looks like an unfinished end, and it is left out. A log that is
     /// cut off exactly between two entries shows no damage at all.
     public static func scanEntries(from url: URL) throws -> [WALEntry] {
+        try scan(url).entries
+    }
+
+    /// `scanEntries(from:)`, and how much it left out.
+    private static func scan(_ url: URL) throws -> WALScan {
         let data = try Data(contentsOf: url)
-        if data.isEmpty { return [] }
+        if data.isEmpty { return WALScan() }
 
         var entries: [WALEntry] = []
         var offset = data.startIndex
@@ -288,7 +318,7 @@ public final class DurabilityManager: @unchecked Sendable {
             }
         }
 
-        return entries
+        return WALScan(entries: entries, bytesLeftOut: data.endIndex - offset)
     }
 
     /// Whether an unreadable end of the log is longer than one unfinished write can be.
@@ -335,6 +365,11 @@ public final class DurabilityManager: @unchecked Sendable {
     /// The checkpoint does NOT write a checkpoint record into the WAL being truncated —
     /// it would be immediately destroyed. The LSN is persisted to a sibling `.wal-meta` file instead.
     public func checkpoint() throws {
+        try checkpoint(keepingLog: false)
+    }
+
+    /// - Parameter keepingLog: Rename the WAL and start a new one, instead of truncating it.
+    internal func checkpoint(keepingLog: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
 
@@ -359,7 +394,7 @@ public final class DurabilityManager: @unchecked Sendable {
         }
         try Self.fsyncDirectory(at: metaURL.deletingLastPathComponent())
 
-        try truncateToZero(fh)
+        try keepingLog ? startNewLog(keeping: fh) : truncateToZero(fh)
 
         _lastCheckpointLSN = checkpointLSN
     }
@@ -368,7 +403,9 @@ public final class DurabilityManager: @unchecked Sendable {
     ///
     /// The next commit would land behind what a crash left, and a scan could not read past an unfinished entry.
     /// Unlike `checkpoint()`, this writes no `.wal-meta`, so it also works on a full disk.
-    internal func discardUncommittedEntries() throws {
+    ///
+    /// - Parameter keepingLog: Rename the WAL and start a new one, instead of truncating it.
+    internal func discardUncommittedEntries(keepingLog: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
 
@@ -376,7 +413,46 @@ public final class DurabilityManager: @unchecked Sendable {
             throw WALError.recoveryFailed("WAL file handle is closed")
         }
         guard lseek(fh.fileDescriptor, 0, SEEK_END) != 0 else { return }
-        try truncateToZero(fh)
+        try keepingLog ? startNewLog(keeping: fh) : truncateToZero(fh)
+    }
+
+    /// Renames the WAL to the first free `<name>.wal-kept-<n>` and starts an empty one. Caller must hold `lock`, and
+    /// the lock on the database file.
+    ///
+    /// It is not a copy, because a full disk has no room for one. The library never deletes a kept file. If this
+    /// throws, the WAL cannot be used until the store is opened again. That works with and without a file at `walURL`.
+    private func startNewLog(keeping fh: FileHandle) throws {
+        try Self.synchronize(fh)
+        var old = stat()
+        guard fstat(fh.fileDescriptor, &old) == 0 else {
+            throw WALError.recoveryFailed("fstat failed while setting the damaged WAL aside")
+        }
+        let base = walURL.deletingPathExtension()
+        var number = 1
+        while FileManager.default.fileExists(atPath: base.appendingPathExtension("wal-kept-\(number)").path) { number += 1 }
+        let kept = base.appendingPathExtension("wal-kept-\(number)")
+
+        fileHandle = nil
+        fh.compatClose()
+        durableOffset = 0
+        cutNeedsSync = false
+        entriesSinceCheckpoint = 0
+        #if DEBUG
+        let renamed = Self.renameFailsForTests ? -1 : rename(walURL.path, kept.path)
+        #else
+        let renamed = rename(walURL.path, kept.path)
+        #endif
+        guard renamed == 0 else {
+            throw WALError.recoveryFailed("could not set the damaged WAL aside: \(String(cString: strerror(errno)))")
+        }
+        BlazeLogger.warn("The end of the WAL could not be read and is left out. A confirmed write can be missing. The WAL is kept as \(kept.path)")
+
+        let new = try openFile()
+        guard fchmod(new.fileDescriptor, old.st_mode & 0o777) == 0 else {
+            throw WALError.recoveryFailed("could not set the permissions of the new WAL: \(String(cString: strerror(errno)))")
+        }
+        try Self.fsyncDirectory(at: walURL.deletingLastPathComponent())
+        fileHandle = new
     }
 
     /// Caller must hold `lock`.
@@ -477,6 +553,8 @@ public final class DurabilityManager: @unchecked Sendable {
     nonisolated(unsafe) private static var syncFailureForTests = false
     /// Test-only: entries cannot be cut off the WAL.
     nonisolated(unsafe) static var cutFailsForTests = false
+    /// Test-only: a damaged WAL cannot be renamed.
+    nonisolated(unsafe) static var renameFailsForTests = false
 
     /// Test-only: every WAL fsync fails.
     static func _setSyncFailureForTests(_ enabled: Bool) {

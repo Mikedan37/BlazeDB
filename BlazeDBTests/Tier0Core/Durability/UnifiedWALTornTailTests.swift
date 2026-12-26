@@ -27,6 +27,8 @@ final class UnifiedWALTornTailTests: XCTestCase {
 
     override func tearDown() {
         DurabilityManager._setSyncFailureForTests(false)
+        DurabilityManager.renameFailsForTests = false
+        PageStore._setReplayFsyncFailureForTests(false)
         try? FileManager.default.removeItem(at: tempDir)
         super.tearDown()
     }
@@ -234,6 +236,57 @@ final class UnifiedWALTornTailTests: XCTestCase {
             try open().simulateCrashForTests()
             XCTAssertEqual(try keptLogs(), [:], "waiting pages, \(isCheckpointed ? "no commit" : "a commit") in front")
         }
+    }
+
+    func testAnOpenThatCannotKeepTheLogThrows() throws {
+        let confirmed = withEmptyDataFile(try confirmedWrites([0...0, 1...1]))
+        try storeWithWaitingPages(1...1, isCheckpointed: true).simulateCrashForTests()
+        let waiting = try contents()
+        for (what, files) in [("a commit in the log", confirmed), ("no commit in the log", waiting)] {
+            let damaged = Data(try XCTUnwrap(files["app.wal"]).dropLast())
+            try place(files, log: damaged)
+            DurabilityManager.renameFailsForTests = true
+            XCTAssertThrowsError(try open(), what) { error in
+                guard case WALError.recoveryFailed = error else { return XCTFail("\(what): \(error)") }
+            }
+            DurabilityManager.renameFailsForTests = false
+            XCTAssertEqual(try Data(contentsOf: log), damaged, "\(what): the failed open changed the log")
+            XCTAssertEqual(try keptLogs(), [:], what)
+
+            try open().simulateCrashForTests()
+            XCTAssertEqual(try keptLogs(), ["app.wal-kept-1": damaged], what)
+            // A crash right behind the rename leaves no log. The data file has every commit by then.
+            try FileManager.default.removeItem(at: log)
+            let store = try open()
+            XCTAssertEqual(try store.readPage(index: 0), page(0), what)
+            XCTAssertNil(try store.readPage(index: 1), what)
+            store.simulateCrashForTests()
+        }
+    }
+
+    /// Until then, only the log has the confirmed writes for certain, and the next open does not read a kept one.
+    func testTheLogIsNotSetAsideBeforeTheDataFileIsSynced() throws {
+        let files = try confirmedWrites([0...0, 1...1])
+        let damaged = Data(try XCTUnwrap(files["app.wal"]).dropLast())
+        try place(files, log: damaged)
+        PageStore._setReplayFsyncFailureForTests(true)
+        XCTAssertThrowsError(try open())
+        XCTAssertEqual(try Data(contentsOf: log), damaged)
+        XCTAssertEqual(try keptLogs(), [:])
+    }
+
+    /// A store opens the log before it has the lock. The owner can set the log aside in between, and then close.
+    func testARecoveryDoesNotWriteToALogThatWasSetAside() throws {
+        let files = try confirmedWrites([0...0])
+        let full = try XCTUnwrap(files["app.wal"])
+        let manager = try DurabilityManager(walURL: log)
+        defer { try? manager.close() }
+        try FileManager.default.moveItem(at: log, to: tempDir.appendingPathComponent("app.wal-kept-1"))
+
+        XCTAssertEqual(try manager.readForRecovery().entries, [])
+        try manager.appendCommit(transactionID: UUID())
+        XCTAssertEqual(try keptLogs(), ["app.wal-kept-1": full])
+        XCTAssertEqual(try Data(contentsOf: log).count, shortEntry)
     }
 
     // MARK: - Entries without a commit
