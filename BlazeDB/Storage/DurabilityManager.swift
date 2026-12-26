@@ -113,7 +113,12 @@ public final class DurabilityManager: @unchecked Sendable {
     internal func makeCutDurable() throws {
         lock.lock()
         defer { lock.unlock() }
-        guard cutNeedsSync, let fh = fileHandle else { return }
+        guard cutNeedsSync else { return }
+        guard let fh = fileHandle else {
+            throw WALError.recoveryFailed(
+                "The WAL could not be cut off after a failed commit. Whether the transaction counts is open until the store is opened again"
+            )
+        }
         do {
             try Self.synchronize(fh)
         } catch {
