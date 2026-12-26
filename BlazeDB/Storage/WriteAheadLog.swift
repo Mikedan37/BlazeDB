@@ -491,8 +491,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     /// or missing. An intact log has no missing record, apart from the image of an emptied page.
     ///
     /// Confirmed writes that the disk loses again look the same if they fit this shape. That is always so for the
-    /// last one. Several have a commit record each, which gives the file a length that one write cannot have, unless
-    /// it happens to end where a block ends.
+    /// last one. Several have a commit record each, which gives the file a length that one write cannot have. Two
+    /// exceptions: the file ends where a block ends, or their commit records are as long as whole page records (1028).
     private func isUnfinishedWrite(fileSize: Int) throws -> Bool {
         let start = Int(committedEnd)
         let tail = try readExact(count: fileSize - start, at: committedEnd, operation: "wal_pread_magic")
@@ -522,16 +522,25 @@ internal final class WriteAheadLog: @unchecked Sendable {
                 guard isIntact || isMissing(record) else { return false }
                 position = record.upperBound
             }
-            // What is left is shorter than a page record: the commit record, or a record that was cut short.
+            // What is left is shorter than a page record.
             let rest = position..<bytes.count
-            guard rest.count >= walCommitRecordSize else { return true }
+            guard !rest.isEmpty else { return true }
+            // The start of another page record. A commit in it that is not the end of the file was followed by
+            // something, so it was confirmed.
+            if rest.count >= 4, word(position) == walEntryMagic { return !rest.contains(where: isIntactCommit) }
             if rest.count == walCommitRecordSize { return isIntactCommit(position) || isMissing(rest) }
-            // A commit in there that is not the end of the file was followed by something, so it was confirmed.
-            if word(position) == walEntryMagic { return !rest.contains(where: isIntactCommit) }
-            // The length of several writes: that many commit records, and at least one page record for each.
-            let commits = rest.count / walCommitRecordSize
-            if rest.count % walCommitRecordSize == 0, commits <= position / recordSize, fileSize % walBlockSize != 0 { return false }
-            return isMissing(rest)
+            if fileSize % walBlockSize != 0, isLengthOfSeveralWrites(bytes.count) { return false }
+            return rest.count < walCommitRecordSize || isMissing(rest)
+        }
+    }
+
+    /// Whether two or more complete writes can be this long: a commit record each, and at least one page record each.
+    private func isLengthOfSeveralWrites(_ length: Int) -> Bool {
+        let recordSize = walEntryHeaderSize + walBlockSize
+        guard length / recordSize >= 2 else { return false }
+        return (2...length / recordSize).contains { commits in
+            let pages = length - commits * walCommitRecordSize
+            return pages >= commits * recordSize && pages % recordSize == 0
         }
     }
 

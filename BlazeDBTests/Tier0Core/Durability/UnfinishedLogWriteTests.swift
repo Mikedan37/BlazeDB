@@ -123,7 +123,8 @@ final class UnfinishedLogWriteTests: XCTestCase {
     /// last of them were confirmed, so this is no unfinished write.
     func testSeveralMissingWritesAreStillRefused() throws {
         let key = SymmetricKey(size: .bits256)
-        for writes in 3...6 {
+        // 206 commit records are longer than a page record.
+        for writes in Array(3...6) + [206, 207, 208, 300, 412] {
             let (files, start) = try pageLog(confirmed: writes - 1, last: 1, key: key)
             let full = try XCTUnwrap(files["app.wal"])
             let first = start / (writes - 1)
@@ -133,6 +134,40 @@ final class UnfinishedLogWriteTests: XCTestCase {
                 guard case WALError.midLogCorruption = error else { return XCTFail("\(writes) writes: \(error)") }
             }
             XCTAssertEqual(try Data(contentsOf: log), damaged, "the refused open changed the log")
+        }
+    }
+
+    /// The file has the length that the disk noted last, which can be the end of any block. Behind these batches that is
+    /// 20 bytes into a page record, as long as a commit record, or 40, as long as two.
+    func testAnUnfinishedBatchCanEndWhereABlockEnds() throws {
+        let key = SymmetricKey(size: .bits256)
+        for (batches, left) in [([83, 83, 83], 20), ([125, 124], 40)] {
+            for url in [file, log] { try? FileManager.default.removeItem(at: url) }
+            let store = try PageStore(fileURL: file, key: key)
+            var page = 0, start = 0
+            for batch in batches + [4] {
+                start = try Data(contentsOf: log).count
+                for _ in 0..<batch {
+                    try store.writePageUnsynchronized(index: page, plaintext: Data("page \(page)".utf8))
+                    page += 1
+                }
+                try store.synchronize()
+            }
+            let files = try contents()
+            store.simulateCrashForTests()
+            let end = start + 2 * (16 + block) + left
+            XCTAssertEqual(end % block, 0)
+            let cut = try XCTUnwrap(files["app.wal"]).prefix(end)
+            for (kind, log) in [("complete", Data(cut)), ("first block missing", cut.replacing(start..<(start / block + 1) * block)),
+                                ("nothing arrived", cut.replacing(start..<end))] {
+                try place(files, log: log)
+                do {
+                    let reopened = try PageStore(fileURL: file, key: key)
+                    defer { reopened.close() }
+                    XCTAssertEqual(try reopened.readPage(index: page - 5), Data("page \(page - 5)".utf8), kind)
+                    XCTAssertNil(try reopened.readPage(index: page - 4), kind)
+                } catch { XCTFail("\(left) bytes of a record, \(kind): \(error)") }
+            }
         }
     }
 
