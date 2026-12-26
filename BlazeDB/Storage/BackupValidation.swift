@@ -23,19 +23,24 @@ extension DynamicCollection {
             var owners: [Int: UUID] = [:]
             var expectedEntries: [String: Int] = [:]
             var stale = Set<String>()
+            let definitions = secondaryIndexDefinitions.reduce(into: [String: [String]]()) {
+                $0[$1.key] = Self.fieldsInKeyOrder(of: $1.key, defined: $1.value)
+            }
             for (id, listed) in indexMap {
                 let report = RecordReadReport(reading: [id], with: _fetchNoSync)
                 recordCache.remove(id: id)
                 try report.throwIfInaccessible()
                 guard let record = report.records.first, let main = listed.first else {
-                    if !isLeftoverOfDelete(id) { damaged += 1 }
+                    // Also when its pages are empty. 2.8.2 can leave that behind when it is killed during a delete, but a
+                    // copy whose content never arrived looks the same.
+                    damaged += 1
                     continue
                 }
                 let pages = Set(listed).union(try store.pageChain(rootPageID: main))
                 if pages.contains(where: { owners[$0] != nil }) { damaged += 1 }
                 for page in pages { owners[page] = id }
 
-                for (name, fields) in secondaryIndexDefinitions where !fields.isEmpty {
+                for (name, fields) in definitions where !fields.isEmpty {
                     let key = Self.secondaryIndexKey(of: record.storage, fields: fields)
                     if secondaryIndexes[name]?[key]?.contains(id) == true {
                         expectedEntries[name, default: 0] += 1
@@ -47,17 +52,18 @@ extension DynamicCollection {
             guard damaged == 0 else {
                 throw BlazeDBError.corruptedData(
                     location: "records",
-                    reason: "\(damaged) of \(indexMap.count) records cannot be read or share a page with another record"
+                    reason: "\(damaged) of \(indexMap.count) records cannot be read or share a page with another record. recoverDatabase(at:password:to:) can save the others"
                 )
             }
             for name in secondaryIndexDefinitions.keys {
                 let entries = secondaryIndexes[name]?.values.reduce(0) { $0 + $1.count } ?? 0
                 if entries != expectedEntries[name, default: 0] { stale.insert(name) }
             }
-            staleIndexes = stale.compactMap { secondaryIndexDefinitions[$0] }.filter { !$0.isEmpty }
+            staleIndexes = stale.compactMap { definitions[$0] }.filter { !$0.isEmpty }
             for name in stale { secondaryIndexes[name] = [:] }
 
-            let free = cachedDeletedPages.filter { owners[$0] == nil }
+            var seen = Set<Int>()
+            let free = cachedDeletedPages.filter { owners[$0] == nil && seen.insert($0).inserted }
             let next = max(nextPageIndex, (owners.keys.max() ?? -1) + 1)
             guard free.count != cachedDeletedPages.count || next != nextPageIndex || !stale.isEmpty else { return false }
             BlazeLogger.warn("The catalog did not match the records. Correcting \(cachedDeletedPages.count - free.count) free pages and \(stale.count) indexes.")
@@ -69,6 +75,12 @@ extension DynamicCollection {
         guard repaired else { return }
         try queue.sync(flags: .barrier) { try saveLayout() }
         resyncMVCCWithCatalog()
+    }
+
+    /// A saved catalog lists the fields of an index in alphabetical order (#663). Its name has them in the order of its keys.
+    private static func fieldsInKeyOrder(of name: String, defined fields: [String]) -> [String] {
+        let named = name.components(separatedBy: "+")
+        return named.sorted() == fields.sorted() ? named : fields
     }
 
     /// The key under which `insert` and `createIndex(on:)` list a record.

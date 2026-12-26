@@ -369,6 +369,9 @@ final class DamagedCatalogTests: XCTestCase {
             ("empty", { _, _ in Data() }),
             ("one page overwritten", { file, _ in overwrite(20, in: file) }),
             ("last page of a large record overwritten", { file, last in overwrite(last, in: file) }),
+            // What a copy looks like when the file got its size and the content never arrived.
+            ("all zeros", { file, _ in Data(count: file.count) }),
+            ("second half zeros", { file, _ in file.prefix(file.count / 2) + Data(count: file.count - file.count / 2) }),
         ]
         for (name, damage) in damages {
             for mvcc in [false, true] {
@@ -442,15 +445,24 @@ final class DamagedCatalogTests: XCTestCase {
     /// Older versions could save stale index entries and list a page in use as free. The records are good, so
     /// restore takes them and corrects the rest.
     func testRestoreCorrectsACatalogThatDoesNotMatchItsRecords() async throws {
+        try await checkThatRestoreCorrectsTheCatalog(mvcc: false)
+        try FileManager.default.removeItem(at: dir)
+        try setUpWithError()
+        try await checkThatRestoreCorrectsTheCatalog(mvcc: true)
+    }
+
+    private func checkThatRestoreCorrectsTheCatalog(mvcc: Bool) async throws {
         let records = try seed()
         var db = try open(url)
+        db.setMVCCEnabled(mvcc)
         let backup = dir.appendingPathComponent("backup.blazedb")
         _ = try await db.backup(to: backup)
         let catalog = dir.appendingPathComponent("backup.meta")
         let key = db.collection.encryptionKey
         var layout = try StorageLayout.loadSecure(from: catalog, signingKey: key)
         let used = Set(layout.indexMap.values.joined())
-        layout.deletedPages = Array(used) + layout.deletedPages
+        // Every page in use, and one free page three times.
+        layout.deletedPages = Array(used) + layout.deletedPages + [500, 500, 500]
         layout.nextPageIndex = 0
         let status = try XCTUnwrap(layout.secondaryIndexes["status"])
         let first = try XCTUnwrap(status.first)
@@ -474,7 +486,94 @@ final class DamagedCatalogTests: XCTestCase {
             }
             try await db.close()
             db = try open(url)
+            db.setMVCCEnabled(mvcc)
         }
+        try await db.close()
+    }
+
+    /// After a reopen the catalog lists the fields of an index in alphabetical order. Its entries still use the order in
+    /// which it was created, so none of them is stale.
+    func testRestoreKeepsAnIndexWhoseFieldsAreNotInAlphabeticalOrder() async throws {
+        var db = try open(url)
+        for i in 0..<30 {
+            try await db.insert(BlazeDataRecord(["status": .string("s\(i % 3)"), "priority": .int(i % 2)]))
+        }
+        try db.collection.createIndex(on: ["status", "priority"])
+        try await db.close()
+        db = try open(url)
+        func found() throws -> Int { try db.collection.fetch(byIndexedFields: ["status", "priority"], values: ["s1", 1]).count }
+        XCTAssertEqual(try found(), 5)
+        let backup = dir.appendingPathComponent("backup.blazedb")
+        _ = try await db.backup(to: backup)
+        try await db.restore(from: backup)
+        XCTAssertEqual(try found(), 5)
+        XCTAssertEqual(Array(db.collection.secondaryIndexes.keys), ["status+priority"])
+        try await db.close()
+    }
+
+    /// The backup is checked before anything is closed, so whatever the open database had stays.
+    func testARefusedRestoreLeavesTheOpenDatabaseAlone() async throws {
+        let db = try open(url)
+        for i in 0..<20 {
+            try await db.insert(BlazeDataRecord(["value": .int(i), "lat": .double(37 + Double(i) * 0.001), "lon": .double(-122), "vec": .vector([Double(i), 1])]))
+        }
+        try db.collection.createRangeIndex(on: "value")
+        let backup = dir.appendingPathComponent("backup.blazedb")
+        _ = try await db.backup(to: backup)
+        try Data(contentsOf: backup).prefix(4096).write(to: backup)
+        #if !BLAZEDB_LINUX_CORE
+        try db.enableSpatialIndex(on: "lat", lonField: "lon")
+        try db.enableVectorIndex(fieldName: "vec")
+        func near() throws -> Int { try db.query().withinRadius(latitude: 37, longitude: -122, radiusMeters: 500).execute().records.count }
+        XCTAssertEqual(try near(), 5)
+        #endif
+        let collection = ObjectIdentifier(db.collection)
+        do { try await db.restore(from: backup); XCTFail("restored a damaged backup") } catch BlazeDBError.corruptedData {}
+        XCTAssertEqual(ObjectIdentifier(db.collection), collection)
+        XCTAssertTrue(db.collection.hasRangeIndex(for: "value"))
+        #if !BLAZEDB_LINUX_CORE
+        XCTAssertEqual(try near(), 5)
+        XCTAssertNotNil(db.collection.vectorIndex)
+        #endif
+        try await db.close()
+    }
+
+    /// verifyBackup says no to what restore refuses, and its copy does not stay behind.
+    func testVerifyBackupChecksTheSaltAndRemovesItsCopy() async throws {
+        try seed()
+        let db = try open(url)
+        let folder = dir.appendingPathComponent("backup")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let backup = folder.appendingPathComponent("backup.blazedb"), salt = folder.appendingPathComponent("backup.salt")
+        _ = try await db.backup(to: backup)
+        func copies() throws -> Set<String> {
+            Set(try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("blazedb-verify-") })
+        }
+        let before = try copies()
+        #if canImport(Darwin)
+        // The Finder calls this "Locked". A copy takes the lock over.
+        for file in [backup, folder.appendingPathComponent("backup.meta")] {
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file.path)
+        }
+        defer {
+            for file in [backup, folder.appendingPathComponent("backup.meta")] {
+                try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
+            }
+        }
+        #endif
+        var valid = try await db.verifyBackup(at: backup)
+        XCTAssertTrue(valid)
+        XCTAssertEqual(try copies(), before)
+        try await db.restore(from: backup)
+        try await db.insert(BlazeDataRecord(["value": .int(1)]))
+        let count = try await db.fetchAll().count
+        XCTAssertEqual(count, 27)
+
+        var other = try Data(contentsOf: salt)
+        other[0] ^= 1
+        try other.write(to: salt)
+        valid = try await db.verifyBackup(at: backup)
+        XCTAssertFalse(valid)
         try await db.close()
     }
 

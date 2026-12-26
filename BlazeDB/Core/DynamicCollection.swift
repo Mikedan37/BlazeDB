@@ -230,8 +230,9 @@ public final class DynamicCollection {
     /// miss records, and hand out pages that records use.
     internal func resyncMVCCWithCatalog() {
         guard mvccEnabled else { return }
-        versionManager.replaceVersions(with: indexMap)
+        // The free pages first, because replaceVersions then takes the ones that records use out of them.
         drainCachedDeletedPagesIntoMVCC()
+        versionManager.replaceVersions(with: indexMap)
     }
 
     internal func applyLayoutFromStorage(_ layout: StorageLayout) {

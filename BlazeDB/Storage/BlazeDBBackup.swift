@@ -195,6 +195,9 @@ extension BlazeDBClient {
     /// When a record of the backup cannot be read, restore throws and the current database stays as it is. To save
     /// what is left of a damaged backup, use ``recoverDatabase(at:password:to:)``.
     ///
+    /// A backup of a database that already had an unreadable record is refused for the same reason. ``verifyBackup(at:)``
+    /// tells you right after the backup, while the original is still there.
+    ///
     /// - Parameter url: URL of the backup file
     /// - Throws: BlazeDBError if restore fails (e.g., backup not found, wrong encryption key, database locked)
     ///
@@ -225,14 +228,18 @@ extension BlazeDBClient {
         }
         
         // Check the backup before touching this database: same key, and a catalog that loads.
-        let backupSaltURL = url.deletingPathExtension().appendingPathExtension("salt")
-        if let backupSalt = try? Data(contentsOf: backupSaltURL), backupSalt != kdfSalt {
-            throw BlazeDBError.invalidInput(reason: "The backup belongs to a database with a different .salt file, so its key differs. Open the backup directly instead.")
-        }
+        try requireSameSalt(asBackupAt: url)
         do {
             _ = try StorageLayout.loadSecure(from: backupMetaURL, signingKey: encryptionKey, password: password, salt: kdfSalt)
         } catch {
             throw StorageLayout.openFailure(for: error, metaURL: backupMetaURL)
+        }
+        // Then all of it, on a copy, so that a damaged backup is refused while this database is open and stays untouched.
+        do {
+            if let problem = try problemOfBackup(at: url) { throw problem }
+        } catch let error as CocoaError {
+            // No room for the copy, for example. The same check runs again below, before the old database is given up.
+            BlazeLogger.warn("Could not check a copy of the backup first: \(error.localizedDescription)")
         }
 
         writeLock.lock()
@@ -274,7 +281,7 @@ extension BlazeDBClient {
             let target = ext.map { fileURL.deletingPathExtension().appendingPathExtension($0) } ?? fileURL
             BlazeAuthoritativeFileOps.removeItemIfExists(at: target, context: "restore(replace)")
             guard FileManager.default.fileExists(atPath: source.path) else { continue }
-            try FileManager.default.copyItem(at: source, to: target)
+            try copyUnlocked(source, to: target)
             let handle = try FileHandle(forUpdating: target)
             defer { handle.compatClose() }
             try handle.compatSynchronize()
@@ -611,30 +618,54 @@ extension BlazeDBClient {
     }
 
     private func isIntactBackup(at url: URL) throws -> Bool {
+        if let problem = try problemOfBackup(at: url) {
+            BlazeLogger.warn("❌ Backup verification failed: \(problem)")
+            return false
+        }
+        BlazeLogger.info("✅ Backup verified")
+        return true
+    }
+
+    /// Why `restore(from:)` would refuse this backup, or nil. It opens a copy, so nothing next to the backup changes.
+    /// Throws when that copy cannot be made.
+    private func problemOfBackup(at url: URL) throws -> Error? {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("blazedb-verify-\(UUID().uuidString)")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: folder) }
+        defer { BlazeAuthoritativeFileOps.removeItemIfExists(at: folder, context: "problemOfBackup") }
 
         let copy = folder.appendingPathComponent("backup.blazedb")
         let copyMeta = folder.appendingPathComponent("backup.meta")
         for (source, target) in [(url, copy), (url.deletingPathExtension().appendingPathExtension("meta"), copyMeta)] {
             guard fm.fileExists(atPath: source.path) else {
-                BlazeLogger.warn("❌ Backup verification failed: \(source.lastPathComponent) is missing")
-                return false
+                return BlazeDBError.corruptedData(location: "backup", reason: "\(source.lastPathComponent) is missing")
             }
-            try fm.copyItem(at: source, to: target)
+            try copyUnlocked(source, to: target)
         }
         do {
+            try requireSameSalt(asBackupAt: url)
             _ = try StorageLayout.loadSecure(from: copyMeta, signingKey: encryptionKey, password: password, salt: kdfSalt)
             let backup = try openCollection(at: copy, metaURL: copyMeta)
             defer { try? backup.close() }
             try backup.validateRestoredContents()
-            BlazeLogger.info("✅ Backup verified")
-            return true
+            return nil
         } catch {
-            BlazeLogger.warn("❌ Backup verification failed: \(error)")
-            return false
+            return error
+        }
+    }
+
+    /// Without the lock that the Finder can put on a file. A locked copy could not be changed or removed again.
+    private func copyUnlocked(_ source: URL, to target: URL) throws {
+        try FileManager.default.copyItem(at: source, to: target)
+        #if canImport(Darwin)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: target.path)
+        #endif
+    }
+
+    private func requireSameSalt(asBackupAt url: URL) throws {
+        let backupSalt = try? Data(contentsOf: url.deletingPathExtension().appendingPathExtension("salt"))
+        if let backupSalt, backupSalt != kdfSalt {
+            throw BlazeDBError.invalidInput(reason: "The backup belongs to a database with a different .salt file, so its key differs. Open the backup directly instead.")
         }
     }
 }
