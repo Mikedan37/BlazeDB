@@ -15,6 +15,11 @@ import Glibc
 #elseif canImport(Android)
 import Android
 #endif
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 final class BlazeDBCBox {
     let client: BlazeDBClient
@@ -56,6 +61,10 @@ private func mapError(_ error: Error) -> Int32 {
         default:
             return 6 // BLAZEDB_INTERNAL_ERROR
         }
+    }
+    // The page does not match its tag, so it was changed: open has already checked the password.
+    if error is CryptoKitError {
+        return 3 // BLAZEDB_CORRUPT
     }
     let ns = error as NSError
     if ns.domain == NSCocoaErrorDomain || ns.domain == NSPOSIXErrorDomain {
