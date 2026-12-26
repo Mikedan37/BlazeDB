@@ -126,6 +126,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// Whether pages were appended that no commit record covers yet.
     var hasPendingGroup: Bool { !openGroupRaw.isEmpty }
+    /// How many bytes of the file those pages take.
+    var pendingGroupSize: Int { openGroupRaw.reduce(0) { $0 + $1.count } }
 
     /// Drop page records that were appended but not committed.
     /// Also undoes a commit whose sync failed, so an operation that threw does not take effect later.

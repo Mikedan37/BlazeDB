@@ -113,7 +113,14 @@ public final class DurabilityManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard cutNeedsSync, let fh = fileHandle else { return }
-        try Self.synchronize(fh)
+        do {
+            try Self.synchronize(fh)
+        } catch {
+            // The system may have dropped entries that still wait for their commit, and the sync of that commit would
+            // report success without them. Cut them off, so that they have to be appended again.
+            takeBackEntry(at: durableOffset, in: fh)
+            throw error
+        }
         cutNeedsSync = false
     }
 

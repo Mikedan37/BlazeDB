@@ -429,6 +429,7 @@ public final class PageStore: @unchecked Sendable {
     private func publishStagedWALPagesLocked() {
         for (index, image) in stagedPageImages {
             uncheckpointedPageImages[index] = image
+            pagesEmptiedInWALOnly.remove(index)
         }
         for (index, plaintext) in stagedPlaintext {
             uncheckpointedPlaintext[index] = plaintext
@@ -513,7 +514,9 @@ public final class PageStore: @unchecked Sendable {
     /// sync would report success without them. A crash would then lose them and every commit after them.
     private func _commitWALGroupLocked(_ wal: WriteAheadLog) throws {
         do {
-            if checkpointFailed, wal.hasPendingGroup, wal.getStats().logFileSize > Self.maxWALSizeAfterFailedCheckpoint {
+            // Without the pages of this commit, or a large batch would be refused for its own size.
+            if checkpointFailed, wal.hasPendingGroup,
+               Int(wal.getStats().logFileSize) - wal.pendingGroupSize > Self.maxWALSizeAfterFailedCheckpoint {
                 throw NSError(domain: "PageStore", code: 4006, userInfo: [
                     NSLocalizedDescriptionKey: "The database file cannot be written, and the write-ahead log has grown too long. "
                         + "Nothing that was confirmed is lost. Check the disk, then call persist() or open the database again."
@@ -541,6 +544,8 @@ public final class PageStore: @unchecked Sendable {
             uncheckpointedPlaintext.removeValue(forKey: page.index)
             uncheckpointedPageImages[page.index] = page.buffer
             logicalPageCount = max(logicalPageCount, page.index + 1)
+            // From now on an empty page in the WAL can be a real delete, which a checkpoint has to write.
+            pagesEmptiedInWALOnly.remove(page.index)
         }
         guard !mainFileSyncFailed else { return }
         do {
@@ -1112,9 +1117,8 @@ public final class PageStore: @unchecked Sendable {
         #endif
         return try queue.sync(flags: .barrier) {
             try ensureOpenLocked()
-            // Determine next page index from current file size.
-            let currentSize = try self.fileSize()
-            let nextIndex = max(0, currentSize / pageSize)
+            // Pages that are only in the WAL count too. After a failed write or sync the file does not grow.
+            let nextIndex = max(try self.fileSize() / pageSize, logicalPageCount)
             BlazeLogger.trace("Appending plaintext page at index \(nextIndex) with size \(data.count)")
             try _writePageLocked(index: nextIndex, plaintext: data)
             return nextIndex
@@ -1251,6 +1255,19 @@ public final class PageStore: @unchecked Sendable {
         try dm.appendCommit(transactionID: txID)
         committedUnifiedWrites += pendingUnifiedBufferedWrites
         pendingUnifiedBufferedWrites.removeAll(keepingCapacity: false)
+    }
+
+    /// Call before a unified transaction whose commit failed is reported as rolled back.
+    internal func makeUnifiedCutDurable() throws {
+        try queue.sync(flags: .barrier) {
+            do {
+                try durabilityManager?.makeCutDurable()
+            } catch {
+                // The WAL does not hold the pages that wait for a commit any more. The next try appends them again.
+                pendingUnifiedAutoTransactionID = nil
+                throw error
+            }
+        }
     }
 
     /// The transaction that `writePageUnsynchronized` adds to. Begins it if there is none, with the pages that

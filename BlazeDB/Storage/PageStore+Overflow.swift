@@ -1208,7 +1208,7 @@ extension PageStore {
             visited.insert(index)
             chainLength += 1
             do {
-                guard let next = try _readOverflowPage(index: index) else {
+                guard let next = try overflowPage(index) else {
                     return .truncatedChain(expectedBytes: bytesRead + 1, actualBytes: bytesRead)
                 }
                 bytesRead += next.data.count
@@ -1232,6 +1232,11 @@ extension PageStore {
         return .valid
     }
 
+    /// For callers that are not on `queue`. A write changes what `_readOverflowPage` looks at.
+    private func overflowPage(_ index: Int) throws -> (data: Data, nextPageIndex: UInt32)? {
+        try queue.sync { try _readOverflowPage(index: index) }
+    }
+
     /// The record's pages in chain order: its main page, then its overflow pages.
     /// Call only for a chain `validateOverflowChain` accepted.
     internal func pageChain(rootPageID: Int) throws -> [Int] {
@@ -1241,7 +1246,7 @@ extension PageStore {
         }
         var pages = [rootPageID]
         var next = Int(ref.firstOverflowPageIndex)
-        while next > 0, pages.count <= Int(ref.chainPageCount), let page = try _readOverflowPage(index: next) {
+        while next > 0, pages.count <= Int(ref.chainPageCount), let page = try overflowPage(next) {
             pages.append(next)
             next = Int(page.nextPageIndex)
         }
@@ -1298,7 +1303,7 @@ extension PageStore {
                 if seen.contains(idx) { break }
                 seen.insert(idx)
                 reachableOverflowPages.insert(idx)
-                guard let page = (try? _readOverflowPage(index: idx)) ?? nil else { break }
+                guard let page = (try? overflowPage(idx)) ?? nil else { break }
                 pointer = page.nextPageIndex
             }
         }

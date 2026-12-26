@@ -440,6 +440,119 @@ final class FailedSyncTests: XCTestCase {
         XCTAssertEqual(try pageAfterReopen(.unified), old)
     }
 
+    /// The sync that belongs to a rollback fails, and the system drops a page that waits for its commit. The commit of
+    /// that page must not count without it.
+    func testAPageThatWaitsDuringAFailedRollbackIsWrittenAgain() throws {
+        let store = try storeWithSyncedPage(.unified)
+        let transaction = BlazeTransaction(store: store)
+        try transaction.write(pageID: 5, data: newer)
+        DurabilityManager._setSyncFailureForTests(true)
+        XCTAssertThrowsError(try transaction.commit())
+        let synced = try Data(contentsOf: log)
+        try store.writePageUnsynchronized(index: 0, plaintext: new)
+        XCTAssertGreaterThan(try Data(contentsOf: log).count, synced.count)
+        XCTAssertThrowsError(try transaction.rollback())
+        DurabilityManager._setSyncFailureForTests(false)
+        // What the sync did not cover reads as zeros after a power loss, whatever a later sync reports.
+        let dropped = synced.count..<max(synced.count, try Data(contentsOf: log).count)
+        try store.synchronize()
+        store.simulateCrashForTests()
+        var bytes = try Data(contentsOf: log)
+        bytes.replaceSubrange(dropped, with: Data(count: dropped.count))
+        try bytes.write(to: log)
+        XCTAssertEqual(try pageAfterReopen(.unified), new)
+        XCTAssertNil(try pageAfterReopen(.unified, index: 5))
+    }
+
+    /// `write(_:)` appends a page. The data file does not grow while it cannot be written, or before a checkpoint.
+    func testAppendedPagesGetTheirOwnIndexWhileTheDataFileDoesNotGrow() throws {
+        for mode in [WALMode.legacy, .unified] {
+            let store = try storeWithSyncedPage(mode)
+            try store.writePageUnsynchronized(index: 1, plaintext: old)
+            try store.synchronize()
+            PageStore.mainFileWriteForTests = { throw Injected() }
+            var written: [Int: Data] = [:], confirmed = 0
+            for i in 0..<8 {
+                if i == 5 { PageStore.mainFileWriteForTests = nil }
+                let text = Data("appended \(i)".utf8)
+                if let index = try? store.write(text) { written[index] = text; confirmed += 1 }
+            }
+            XCTAssertGreaterThanOrEqual(confirmed, 3, "\(mode)")
+            XCTAssertEqual(written.count, confirmed, "\(mode): two pages got one index")
+            XCTAssertNil(written[0]); XCTAssertNil(written[1])
+            for (index, text) in written { XCTAssertEqual(try store.readPage(index: index), text, "\(mode)") }
+            XCTAssertEqual(try store.readPage(index: 1), old, "\(mode)")
+            store.close()
+        }
+    }
+
+    /// With MVCC on, a delete empties its page only in the log. A later delete of the record that reused the page is a
+    /// real one, and a checkpoint must not bring that record back into the data file.
+    func testADeletedRecordStaysDeletedAfterItsPageWasReusedWithMVCC() throws {
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+        let db = try freshClient()
+        db.setMVCCEnabled(true)
+        _ = try db.insert(BlazeDataRecord(["value": .int(1)]))
+        let first = try db.insert(BlazeDataRecord(["value": .int(2)]))
+        let page = db.collection.indexMap[first]
+        try db.delete(id: first)
+        let second = try db.insert(BlazeDataRecord(["value": .int(3)]))
+        XCTAssertEqual(db.collection.indexMap[second], page, "the page was not reused, so this test shows nothing")
+        XCTAssertEqual(try db.deleteMany(ids: [second]), 1)
+        try db.persist()
+        XCTAssertTrue(try db.collection.store.isEmptyPage(XCTUnwrap(page?.first)))
+        try db.close()
+    }
+
+    /// One checkpoint failed, then the disk works again. A batch must not be refused because of its own size.
+    func testALargeBatchIsAcceptedAfterOneFailedCheckpoint() throws {
+        let limit = PageStore.maxWALSizeAfterFailedCheckpoint
+        PageStore.maxWALSizeAfterFailedCheckpoint = 1_000_000
+        defer { PageStore.maxWALSizeAfterFailedCheckpoint = limit }
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+        let db = try freshClient()
+        _ = try db.insert(BlazeDataRecord(["value": .int(0)]))
+        var failed = 0
+        PageStore.mainFileSyncForTests = { _ in failed += 1; throw Injected() }
+        XCTAssertThrowsError(try db.persist())
+        PageStore.mainFileSyncForTests = nil
+        XCTAssertGreaterThan(failed, 0)
+        for _ in 0..<3 { XCTAssertNoThrow(try db.insertMany((0..<400).map { BlazeDataRecord(["value": .int($0)]) })) }
+        XCTAssertEqual(try db.fetchAll().count, 1_201)
+        try db.close()
+    }
+
+    /// Public checks of a record's pages, while another thread writes and empties the log.
+    func testPagesCanBeCheckedWhileAnotherThreadWrites() throws {
+        let store = try storeWithSyncedPage(.legacy)
+        defer { store.close() }
+        var next = 2
+        let large = Data((0..<80_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        _ = try store.writePageWithOverflow(index: 1, plaintext: large) { next += 1; return next - 1 }
+        try store.checkpoint()
+        let end = Date().addingTimeInterval(1.5), group = DispatchGroup(), lock = NSLock()
+        nonisolated(unsafe) var checks = 0, wrong = 0
+        for _ in 0..<4 {
+            DispatchQueue.global().async(group: group) {
+                while Date() < end {
+                    let valid = store.validateOverflowChain(rootPageID: 1) == .valid
+                    lock.withLock { checks += 1; if !valid { wrong += 1 } }
+                }
+            }
+        }
+        var writes = 0
+        while Date() < end {
+            try store.writePageUnsynchronized(index: 1_000 + writes % 400, plaintext: new)
+            writes += 1
+            if writes % 8 == 0 { try store.synchronize() }
+            if writes % 64 == 0 { try store.checkpoint() }
+        }
+        group.wait()
+        XCTAssertGreaterThan(checks, 10)
+        XCTAssertGreaterThan(writes, 64)
+        XCTAssertEqual(wrong, 0)
+    }
+
     /// The transaction is committed in the log. Writing its pages to the data file stops after the first one.
     func testACommittedTransactionIsNeverHalfVisible() throws {
         let store = try storeWithSyncedPage(.unified)
