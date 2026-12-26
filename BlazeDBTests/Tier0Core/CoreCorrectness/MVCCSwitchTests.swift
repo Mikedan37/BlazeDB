@@ -56,6 +56,37 @@ final class MVCCSwitchTests: XCTestCase {
         group.wait()
     }
 
+    /// The check of a unique index reads all records. While it saw only a part of them, it let a second one with the same
+    /// value in, and that one stayed.
+    func testAUniqueIndexAcceptsNoDuplicateWhileMVCCIsSwitched() throws {
+        let db = try open()
+        defer { try? db.close() }
+        try db.createUniqueIndex(on: "email")
+        let count = 500
+        _ = try db.insertMany((0..<count).map { BlazeDataRecord(["email": .string("\($0)@example.com")]) })
+        nonisolated(unsafe) let shared = db
+        let end = Date().addingTimeInterval(4)
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            while Date() < end {
+                shared.setMVCCEnabled(true)
+                usleep(3_000)
+                shared.setMVCCEnabled(false)
+            }
+        }
+        var tries = 0
+        while Date() < end {
+            tries += 1
+            // The last ones are listed last.
+            let email = "\(count - 1 - tries % 50)@example.com"
+            let stored = autoreleasepool { (try? db.insert(BlazeDataRecord(["email": .string(email)]))) != nil }
+            XCTAssertFalse(stored, "\(email) is there twice")
+        }
+        group.wait()
+        XCTAssertGreaterThan(tries, 20)
+        XCTAssertEqual(try db.fetchAll().count, count)
+    }
+
     /// An insert that began with MVCC off and was stored after the switch was in the file, but no read found it while
     /// MVCC stayed on, and `delete(id:)` did nothing without an error.
     func testAnInsertDuringTheSwitchIsFoundUpdatedAndDeleted() throws {
