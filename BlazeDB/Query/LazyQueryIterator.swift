@@ -28,7 +28,7 @@ public final class LazyQueryIterator: IteratorProtocol, Sequence {
     private var exhausted: Bool = false
 
     /// Why the iteration ended before the last record: the file could not be read, or the database
-    /// was closed or compacted meanwhile. Check it after the loop when a missing record matters.
+    /// was closed meanwhile. Check it after the loop when a missing record matters.
     /// Single damaged records are skipped and logged, as in `fetchAll()`.
     public private(set) var error: (any Error)?
 

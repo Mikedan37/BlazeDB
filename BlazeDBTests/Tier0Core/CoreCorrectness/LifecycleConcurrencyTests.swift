@@ -113,8 +113,9 @@ final class LifecycleConcurrencyTests: XCTestCase {
     }
 
     /// vacuum() closes the old file, and the system gives its descriptor number to the new one.
-    /// A read that still holds the old collection must not read the new file with the old catalog.
-    func testReplacedCollectionRefusesReads() throws {
+    /// A read that still holds the old collection must not read the new file with the old catalog. It goes on in the new
+    /// collection, and is refused when there is none.
+    func testReplacedCollectionNeverReadsTheNewFile() throws {
         for mvcc in [false, true] {
             db.setMVCCEnabled(mvcc)
             let ids = try db.insertMany((0..<20).map { BlazeDataRecord(["n": .int($0)]) })
@@ -125,6 +126,10 @@ final class LifecycleConcurrencyTests: XCTestCase {
             #if !BLAZEDB_LINUX_CORE
             replaced.clearFetchAllCache()
             #endif
+            XCTAssertEqual(try replaced.fetch(id: ids[7])?.storage["n"], .int(7))
+            XCTAssertEqual(Set(try replaced.fetchAll().compactMap { $0.storage["id"]?.uuidValue }), Set(try db.fetchAll().compactMap { $0.storage["id"]?.uuidValue }))
+            XCTAssertEqual(try replaced.fetchBatch(ids: ids).count, ids.count)
+            replaced.current = nil
             XCTAssertThrowsError(try replaced.fetch(id: ids[7]))
             XCTAssertThrowsError(try replaced.fetchAll())
             XCTAssertThrowsError(try replaced.fetchBatch(ids: ids))

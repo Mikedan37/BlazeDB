@@ -205,19 +205,13 @@ public final class BlazeDBClient: @unchecked Sendable {
     }
     /// `vacuum()` holds this while it runs, so that new readers wait for the new collection.
     internal let collectionLock = NSRecursiveLock()
-    private var currentCollection: DynamicCollection
+    private var currentCollection: DynamicCollection { didSet { linkCollection() } }
 
-    /// Runs a read, again if `vacuum()` replaced the collection after the read had picked it up.
-    internal func readCollection<T>(_ read: (DynamicCollection) throws -> T) throws -> T {
-        while true {
-            let used = collection
-            do {
-                return try read(used)
-            } catch {
-                guard collection !== used else { throw error }
-            }
-        }
+    /// Lets a read go on in the collection that took the place of the one it had picked up.
+    private func linkCollection() {
+        currentCollection.current = { [weak self] in self?.collection }
     }
+
     public let name: String
     
     // MARK: - Process session key storage (see DATABASE_SESSION_KEY_LIFECYCLE.md)
@@ -738,6 +732,7 @@ public final class BlazeDBClient: @unchecked Sendable {
                                       kdfSalt: kdfSalt)
             }
             self.currentCollection = collection
+            linkCollection()
             BlazeLogger.debug("✅ DynamicCollection created")
             
             // Validate format version after collection is initialized
@@ -1510,7 +1505,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let record = try readCollection { try $0.fetch(id: id) }
+            let record = try collection.fetch(id: id)
 
             // Filter out soft-deleted records
             if let record = record,
@@ -1566,7 +1561,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         let startTime = Date()
 
         do {
-            let visibleRecords = visible(try readCollection { try $0.fetchAll() })
+            let visibleRecords = visible(try collection.fetchAll())
 
             #if !BLAZEDB_LINUX_CORE
             // Track telemetry
@@ -1601,7 +1596,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// the current user may not see, because their contents are needed to decide that.
     public func readAll() throws -> RecordReadReport {
         try ensureNotClosed()
-        var report = try readCollection { try $0.readAll() }
+        var report = try collection.readAll()
         report.records = visible(report.records)
         return report
     }
@@ -1687,7 +1682,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     public func update(id: UUID, with data: BlazeDataRecord) throws {
         try ensureNotClosed()
         // Get existing record for triggers
-        guard let existingRecord = try readCollection({ try $0.fetch(id: id) }) else {
+        guard let existingRecord = try collection.fetch(id: id) else {
             throw BlazeDBError.recordNotFound(id: id)
         }
 
@@ -1795,7 +1790,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         do {
             // Get existing record for triggers and foreign keys
             // Delete is idempotent: if record doesn't exist, return silently
-            guard let existingRecord = try readCollection({ try $0.fetch(id: id) }) else {
+            guard let existingRecord = try collection.fetch(id: id) else {
                 // Record doesn't exist - delete is idempotent, so just return
                 #if !BLAZEDB_LINUX_CORE
                 let duration = Date().timeIntervalSince(startTime) * 1000
@@ -1860,7 +1855,7 @@ public final class BlazeDBClient: @unchecked Sendable {
     /// ```
     public func softDelete(id: UUID) throws {
         try ensureNotClosed()
-        guard let existingRecord = try readCollection({ try $0.fetch(id: id) }) else {
+        guard let existingRecord = try collection.fetch(id: id) else {
             throw BlazeDBError.recordNotFound(id: id)
         }
         try enforceRLS(.delete, record: existingRecord)
