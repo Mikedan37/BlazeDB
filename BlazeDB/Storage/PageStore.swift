@@ -1382,6 +1382,7 @@ public final class PageStore: @unchecked Sendable {
             }
             try dm.appendWrite(transactionID: txID, pageIndex: UInt32(index), data: buffer)
             pendingUnifiedBufferedWrites.append((index: index, buffer: buffer))
+            logicalPageCount = max(logicalPageCount, index + 1)
             return
         }
 
@@ -1621,7 +1622,7 @@ public final class PageStore: @unchecked Sendable {
     // MARK: - MVCC Support
     
     /// Get the next available page index for MVCC
-    /// This calculates based on current file size
+    /// Counts the pages in the data file and those that are only in the WAL, also before their commit
     public func nextAvailablePageIndex() throws -> Int {
         #if DEBUG
         dispatchPrecondition(condition: .notOnQueue(queue))
