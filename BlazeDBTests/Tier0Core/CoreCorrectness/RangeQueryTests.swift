@@ -115,7 +115,7 @@ final class RangeQueryTests: XCTestCase {
         let reads: [(name: String, read: (QueryBuilder) throws -> Void)] = [
             ("explainCost", { _ = try $0.explainCost() }),
             ("explain", { _ = try $0.explain() }),
-            ("executeOptimized", { _ = try $0.executeOptimized() }),
+            ("optimizer", { _ = try $0.getOptimizedPlan(collection: db.collection) }),
             ("lazy", { _ = try $0.lazy() }),
             ("plan", { _ = try QueryPlanner.plan(query: $0, collection: db.collection) }),
         ]
@@ -140,5 +140,56 @@ final class RangeQueryTests: XCTestCase {
             }
             group.wait()
         }
+    }
+
+    /// Everything here reads data that another thread changes at the same moment. All but the vector query crashed
+    /// in this test before.
+    func testReadingWhileAnotherThreadChangesTheSameData() throws {
+        func race(_ name: String, write: @escaping (BlazeDBClient) throws -> Void, read: @escaping (BlazeDBClient) throws -> Void) throws {
+            let db = try open(name)
+            defer { try? db.close() }
+            nonisolated(unsafe) let (shared, write, read) = (db, write, read)
+            let end = Date().addingTimeInterval(0.7)
+            let group = DispatchGroup()
+            DispatchQueue.global().async(group: group) {
+                while Date() < end { do { try write(shared) } catch { XCTFail("\(name), write: \(error)") } }
+            }
+            for _ in 0..<2 {
+                DispatchQueue.global().async(group: group) {
+                    while Date() < end { do { try read(shared) } catch { XCTFail("\(name), read: \(error)") } }
+                }
+            }
+            group.wait()
+        }
+        let id = UUID()
+        func addAndRemove(_ db: BlazeDBClient) throws {
+            let added = try (0..<4).map { _ in try db.insert(BlazeDataRecord(["value": .int(1)])) }
+            for id in added { try db.delete(id: id) }
+        }
+        try race("fetchAll with MVCC", write: {
+            if !$0.isMVCCEnabled() { $0.setMVCCEnabled(true) }
+            // Only an empty snapshot looks at the list of records.
+            try $0.delete(id: $0.insert(BlazeDataRecord(["value": .int(1)])))
+        }, read: { _ = try $0.fetchAll() })
+        #if !BLAZEDB_LINUX_CORE
+        try race("fetchLazy", write: addAndRemove, read: { _ = try $0.collection.fetchLazy(id: id, useLazy: true) })
+        try race("lazy fields", write: addAndRemove, read: { _ = try $0.collection.fetchLazyFieldRecord(id: id) })
+        func switchSpatialIndex(_ db: BlazeDBClient) throws {
+            try db.collection.enableSpatialIndex(on: "lat", lonField: "lon")
+            db.collection.disableSpatialIndex()
+        }
+        let here = SpatialPoint(latitude: 1, longitude: 1)
+        try race("spatial plan", write: switchSpatialIndex, read: {
+            _ = try QueryPlanner.plan(query: $0.query().nearest(to: here, limit: 3), collection: $0.collection)
+        })
+        try race("spatial query", write: switchSpatialIndex, read: {
+            _ = try $0.query().withinRadius(latitude: 1, longitude: 1, radiusMeters: 5).execute()
+            _ = try $0.query().withinBoundingBox(minLat: 0, maxLat: 2, minLon: 0, maxLon: 2).execute()
+        })
+        try race("vector query", write: {
+            try $0.collection.enableVectorIndex(fieldName: "v")
+            try $0.collection.disableVectorIndex()
+        }, read: { _ = try $0.query().vectorNearest(field: "v", to: [1, 2]).execute() })
+        #endif
     }
 }

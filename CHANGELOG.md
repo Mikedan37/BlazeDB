@@ -34,6 +34,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 
 ### Fixed
 
+- **Opening a database and saving its catalog no longer collect memory in programs without an autorelease pool**, such as command line tools or a long loop on the main thread. About five temporary objects per record stayed behind with every open, and three with every save of the catalog, until the caller's pool ended. 2.8.2 is affected as well.
 - **Typed queries work on iOS and tvOS 15.0 to 16.3 and on watchOS 8.0 to 9.3.** `where(\.title, equals:)`, `orderBy(\.title)` and the graph axes with key paths found nothing there, without an error, because those systems do not give the name of a key path.
 - **Dumps (`export(to:)`) that hold text like a UUID or a date can be restored, and the text stays the same.** `BlazeDBImporter` refused them with "Header hash mismatch - dump may be tampered", also in 2.8.2, although nothing was wrong with them. This includes dumps that 2.8.2 wrote. In untyped records, text spelled exactly as BlazeDB writes a UUID (`550E8400-E29B-41D4-A716-446655440000`) or a date (`2026-12-24T10:00:00Z`) still comes back as one.
 - Restoring a dump no longer changes numbers in arrays. In 2.8.2, `[1703371234567]` came back as an unrelated number.
@@ -72,7 +73,8 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - On Linux, reading with MVCC enabled while another thread writes no longer crashes. Writes did not exclude readers there.
 - An `insertMany` that throws no longer leaves its records in the secondary indexes. After such an id was inserted again with other values, a lookup by the old value returned it.
 - With MVCC enabled (experimental), `delete(id:)` and `deleteMany(where:)` remove the record from the secondary indexes. After a deleted id was inserted again with other values, `whereRange` on the old value returned it, also after a reopen ([#648](https://github.com/Mikedan37/BlazeDB/issues/648)). Opening the database does not remove an id that an earlier version left in an index; `vacuum()` does, because it rebuilds the indexes.
-- `explain()`, `explainCost()`, `executeOptimized()`, `lazy()` and `stats()` no longer read the indexes while another thread changes them. `explainCost()` could crash that way ([#681](https://github.com/Mikedan37/BlazeDB/issues/681)).
+- `explain()`, `explainCost()`, `lazy()` and `stats()` no longer read the indexes or the list of records while another thread changes them. `explainCost()` and `lazy()` could crash that way ([#681](https://github.com/Mikedan37/BlazeDB/issues/681)).
+- `fetchAll()` with MVCC on (experimental), `fetchLazy(id:)`, and spatial and vector queries no longer crash when another thread writes, or switches the spatial or vector index, at the same moment ([#690](https://github.com/Mikedan37/BlazeDB/issues/690)).
 - `insertMany` and `deleteMany(ids:)` are one commit on Linux and Android too, so a crash keeps the whole batch or none of it.
 - The whole package compiles for Android, including the C library `BlazeDBC` and the command line tools. Before, only `BlazeDBAndroidBridge` did.
 - Damaged records no longer hide healthy ones. After 16 damaged large records in one session, every record not yet in memory was reported as not found.
