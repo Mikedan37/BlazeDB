@@ -167,8 +167,8 @@ public struct DatabaseRecoveryReport: Sendable {
 extension BlazeDBClient {
     /// Copies every readable record of a database that will not open into a new database.
     ///
-    /// Use this when opening throws `BlazeDBError.corruptedData` for the `.meta` file and there is
-    /// no backup. The source files are only read. Open the new database with the same password.
+    /// Use this when opening throws `BlazeDBError.corruptedData` for the `.meta` file, or for a `.wal` file that is missing,
+    /// cut off or belongs to other files, and there is no backup. The source files are only read. Open the new database with the same password.
     ///
     /// The catalog is what says which records are current, and recovery works without it. The
     /// result can therefore include records that were deleted while MVCC was on, or by BlazeDB
@@ -250,7 +250,7 @@ extension BlazeDBClient {
             keys.append(SymmetricKey(data: derived))
         }
 
-        var skippedWAL = false
+        var skippedWAL = false, logIsCutOff = false
         for key in keys {
             let store: PageStore
             do {
@@ -261,6 +261,8 @@ extension BlazeDBClient {
                 store = try PageStore(fileURL: dataURL, key: key, enableWAL: false)
             }
             defer { store.close() }
+            // Only the first store sees it, also with a wrong key: it empties the log.
+            logIsCutOff = logIsCutOff || store.walWasIncomplete
 
             let scan = try PageScan(store)
             // No record at all means a wrong key or lost data, not an empty database.
@@ -291,7 +293,7 @@ extension BlazeDBClient {
                 unreadablePages: scan.unreadable,
                 recordsWithOlderVersions: scan.duplicated.sorted { $0.uuidString < $1.uuidString },
                 restoredIndexes: indexDefinitions.keys.sorted(),
-                skippedWriteAheadLog: skippedWAL || store.walWasIncomplete || logIsMissing
+                skippedWriteAheadLog: skippedWAL || logIsCutOff || logIsMissing
             )
         }
         throw BlazeDBError.corruptedData(

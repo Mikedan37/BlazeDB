@@ -106,6 +106,8 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private var catalog: (url: URL, makeRoom: () throws -> Void)?
     /// Whether the catalog on disk says that it needs this log.
     private(set) var isInCatalog = false
+    /// The catalog on disk may say so, because only the sync of the note failed.
+    private var mayBeInCatalog = false
     /// The id for the log after a rollback to a savepoint. It goes on for the one that was removed, because the copy that
     /// takes back the whole transaction names that one. Never in a later session: the writes in this log are not undone.
     private var undoneID: UUID?
@@ -154,6 +156,15 @@ internal final class WriteAheadLog: @unchecked Sendable {
         guard fileSize >= off_t(startSize) else { return nil }
         var bytes = [UInt8](repeating: 0, count: startSize)
         guard pread(fd, &bytes, startSize, 0) == startSize else { return nil }
+        return readStart(bytes)
+    }
+
+    /// Where the first record of a log file is, for code that reads such a file on its own.
+    static func firstRecord(in file: Data) -> Int {
+        file.count >= startSize && readStart([UInt8](file.prefix(startSize))) != nil ? startSize : 0
+    }
+
+    private static func readStart(_ bytes: [UInt8]) -> Start? {
         let name = idInBlock0(bytes)
         let mark = bytes[walBlockSize..<(walBlockSize + 32)]
         var markID: UUID?, confirmed: off_t?
@@ -228,9 +239,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
             try CatalogLog.needed(id).write(to: catalog.url, makeRoom: catalog.makeRoom)
             start = start ?? Start(id: id, confirmed: off_t(Self.startSize))
             isInCatalog = true
+            mayBeInCatalog = false
         } catch {
-            // The note was written, and only its sync failed. The start has to stay then, and this write must not go on.
-            if CatalogLog.read(from: catalog.url) == .needed(id) {
+            if error is CatalogLog.NotSynced { mayBeInCatalog = true }
+            if mayBeInCatalog {
+                // The start has to stay, and no write may go on before the note is certain. The next one tries again.
                 start = start ?? Start(id: id, confirmed: off_t(Self.startSize))
                 currentOffset = firstRecord
                 durableOffset = firstRecord
@@ -241,8 +254,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
             #if DEBUG
             if Self.cutFailsForTests { throw systemError("Could not remove the start of the WAL", EIO) }
             #endif
-            guard ftruncate(fd, 0) == 0, fsync(fd) == 0 else { throw systemError("Could not remove the start of the WAL", errno) }
+            guard ftruncate(fd, 0) == 0 else { throw systemError("Could not remove the start of the WAL", errno) }
             start = nil
+            currentOffset = 0
+            durableOffset = 0
+            guard fsync(fd) == 0 else { throw systemError("Could not remove the start of the WAL", errno) }
+            return
         }
         currentOffset = firstRecord
         durableOffset = firstRecord
@@ -253,6 +270,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
     func attach(toCatalog url: URL, afterRollback: Bool, makeRoom: @escaping () throws -> Void) {
         let note = CatalogLog.read(from: url)
         catalog = (url, makeRoom)
+        mayBeInCatalog = false
         isInCatalog = id.map { note == .needed($0) } ?? false
         undoneID = afterRollback && note?.state == .undone ? note?.id : nil
     }
@@ -968,6 +986,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
         #endif
         IOTraceSink.record(operation: "wal_close_end", path: logURL.path, fd: fd, resultCode: 0)
         fd = -1
+        catalog = nil  // It has the password.
     }
 
     deinit {

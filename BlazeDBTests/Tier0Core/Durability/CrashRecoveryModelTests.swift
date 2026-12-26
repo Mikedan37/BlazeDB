@@ -77,7 +77,8 @@ final class CrashRecoveryModelTests: XCTestCase {
         var model: Model = [:]
         for value in 0..<8 { model[try db.insert(record(value, large: value % 4 == 0))] = value }
         try db.collection.createIndex(on: "group")
-        try db.persist()
+        // As every 100 changes. The public one also takes the start off the log, and the next write would put it back.
+        try db.collection.persist(keepingLog: true)
         func walStart() -> Data { read("wal").prefix(WriteAheadLog.startSize) }
         XCTAssertEqual(read("wal").count, WriteAheadLog.startSize, "persist must leave no record in the WAL")
         var baseData = read("blazedb"), baseCatalog = read("meta")

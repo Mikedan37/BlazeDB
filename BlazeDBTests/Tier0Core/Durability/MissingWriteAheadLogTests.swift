@@ -159,8 +159,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
     /// the files, though: the first write after a checkpoint is in the log only.
     func testALogThatIsGoneIsRefusedAfterACheckpointToo() throws {
         let db = try open()
-        _ = try db.insert(record(1))
-        try db.persist()
+        for n in 0..<100 { _ = try db.insert(record(n)) }
         db.collection.store.simulateCrashForTests()
         try withExtendedLifetime(db) {
             var files = try self.files()
@@ -418,7 +417,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
             assertOpens(files, with: model, "catalog saved, mvcc \(mvcc)")
 
             let full = try XCTUnwrap(files["wal"])
-            try db.persist()
+            try db.collection.persist(keepingLog: true)
             files = try self.files()
             let emptied = try XCTUnwrap(files["wal"])
             XCTAssertEqual(emptied.count, start)
@@ -449,7 +448,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         let closed = try files()
         let db = try open()
         _ = try db.insert(record(6))
-        try db.persist()  // After it the log is as it was before its first record.
+        try db.collection.persist(keepingLog: true)  // After it the log is as it was before its first record.
         let log = try XCTUnwrap(try files()["wal"])
         try db.close()
         var files = closed
@@ -552,7 +551,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         try handle.seek(toOffset: 4_096)
         try handle.write(contentsOf: Data(mark))
         try handle.close()
-        try db.persist()
+        try db.collection.persist(keepingLog: true)
         XCTAssertEqual(try files()["wal"]?.count, start)
         assertOpens(try files(), with: model, "after the next one")
         try db.close()
@@ -561,7 +560,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
     func testACloseThatCannotSaveTheCatalogKeepsTheLogKnown() throws {
         let db = try open()
         _ = try db.insert(record(1))
-        try db.persist()
+        try db.collection.persist(keepingLog: true)
         let model = try values(db)
         setenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE", "1", 1)
         try db.close()
@@ -607,7 +606,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         _ = try db.insert(record(1))
         XCTAssertEqual(db.collection.store.walStats()?.logFileSize, 16 + 4_096 + 20)
         XCTAssertEqual(try db.stats().walSize, 16 + 4_096 + 20)
-        try db.persist()
+        try db.collection.persist(keepingLog: true)
         XCTAssertEqual(try db.stats().walSize, 0)
         XCTAssertEqual(try files()["wal"]?.count, start)
         try db.close()
@@ -649,7 +648,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         copy["wal"] = nil
         let db = try open()
         for n in 20..<30 { _ = try db.insert(record(n)) }
-        try db.persist()
+        try db.collection.persist(keepingLog: true)
         let emptied = try files()["wal"]
         _ = try db.insert(record(30))
         db.collection.store.simulateCrashForTests()
@@ -736,7 +735,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         }
         try db.collection.createIndex(on: "n")
         try db.collection.updateMeta(["mine": .int(1)])
-        try db.persist()
+        try db.collection.persist(keepingLog: true)
         XCTAssertEqual(CatalogLog.read(from: url("app", "meta")), .needed(try XCTUnwrap(db.collection.store.wal?.id)))
         try db.close()
         XCTAssertEqual(CatalogLog.read(from: url("app", "meta"))?.isNeeded, false)

@@ -94,7 +94,7 @@ extension BlazeDBClient {
         try persist()
 
         // What is there is removed below, and a folder would go with everything in it.
-        for target in [url] + ["meta", "indexes", "salt"].map(url.deletingPathExtension().appendingPathExtension) {
+        for target in [url] + ["meta", "indexes", "salt", "wal"].map(url.deletingPathExtension().appendingPathExtension) {
             try refuseOwnFile(target)
             var isFolder: ObjCBool = false
             if FileManager.default.fileExists(atPath: target.path, isDirectory: &isFolder), isFolder.boolValue {
@@ -110,6 +110,9 @@ extension BlazeDBClient {
             // Best-effort remove to avoid TOCTOU races in parallel test environments.
             BlazeAuthoritativeFileOps.removeItemIfExists(at: url, context: "backup(overwrite destination)")
         }
+        // Left when the backup before this one was opened and not closed. It does not belong to this one.
+        let oldWALURL = url.deletingPathExtension().appendingPathExtension("wal")
+        if FileManager.default.fileExists(atPath: oldWALURL.path) { try BlazeAuthoritativeFileOps.removeForGood(oldWALURL) }
         
         // Copy database file
         try BlazeAuthoritativeFileOps.copyFile(at: fileURL, to: url)
@@ -262,7 +265,7 @@ extension BlazeDBClient {
 
         // Keep the current database as a transaction backup until the restored one is open. After
         // a crash or an error in between, that backup is put back.
-        try persist()
+        try persist(keepingLog: true)
         // As in vacuum(): the emptied WAL has to be synced before the files are replaced.
         try collection.store.synchronize()
         try createDurableTransactionBackups()

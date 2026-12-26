@@ -96,7 +96,18 @@ struct CatalogLog: Equatable, Sendable {
         return start + catalog.dropFirst()
     }
 
-    /// Changes the note of a catalog, and syncs it. When this throws, `read(from:)` tells which one is there.
+    /// The note is in the file, but its sync failed. Nobody knows which one is there after a power loss.
+    struct NotSynced: LocalizedError {
+        let cause: Error
+        var errorDescription: String? { "The note about the log could not be saved in the catalog: \(cause.localizedDescription)" }
+    }
+
+    #if DEBUG
+    /// Test-only: runs after the note was written, in front of its sync.
+    nonisolated(unsafe) static var beforeSyncForTests: (() throws -> Void)?
+    #endif
+
+    /// Changes the note of a catalog, and syncs it. Throws `NotSynced` when the new note can be there all the same.
     /// - Parameter makeRoom: saves a catalog of an older version again, which gives it room for the note.
     func write(to catalog: URL, makeRoom: () throws -> Void) throws {
         #if DEBUG
@@ -104,13 +115,26 @@ struct CatalogLog: Equatable, Sendable {
         #endif
         if Self.start(of: catalog) == nil { try makeRoom() }
         guard Self.start(of: catalog) != nil else { throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: catalog.path]) }
+        try put(into: catalog)
+    }
+
+    private func put(into catalog: URL) throws {
         let handle = try FileHandle(forUpdating: catalog)
         defer { handle.compatClose() }
         // All of it is in the first block of the file, so a power loss leaves the old note or this one.
         let note = Data(text.utf8)
         let written = note.withUnsafeBytes { pwrite(handle.fileDescriptor, $0.baseAddress, note.count, off_t(Self.opening.count)) }
-        guard written == note.count else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: catalog.path]) }
-        try BlazeAuthoritativeFileOps.syncInOrder(handle.fileDescriptor)
+        let failure = CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: catalog.path])
+        guard written >= 0 else { throw failure }
+        do {
+            #if DEBUG
+            try Self.beforeSyncForTests?()
+            #endif
+            guard written == note.count else { throw failure }
+            try BlazeAuthoritativeFileOps.syncInOrder(handle.fileDescriptor)
+        } catch {
+            throw NotSynced(cause: error)
+        }
     }
 
     /// Copies the catalog of a database for a copy that is complete without a log.
@@ -120,6 +144,17 @@ struct CatalogLog: Equatable, Sendable {
         try BlazeAuthoritativeFileOps.copyFile(at: source, to: target)
         guard start(of: target) != nil else { return }
         let note = undoing ? read(from: source).map { CatalogLog(id: $0.id, state: .undone) } : nil
-        try (note ?? unused(UUID())).write(to: target, makeRoom: {})
+        do {
+            // A write protected catalog has a write protected copy.
+            let mode = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? NSNumber
+            let isProtected = mode.map { $0.intValue & 0o200 == 0 } ?? false
+            if isProtected { try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path) }
+            defer { if isProtected, let mode { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: target.path) } }
+            try (note ?? unused(UUID())).put(into: target)
+        } catch {
+            // With the note of the original it would ask for a log that the copy does not have.
+            BlazeAuthoritativeFileOps.removeItemIfExists(at: target, context: "copyCatalog(failed)")
+            throw error
+        }
     }
 }

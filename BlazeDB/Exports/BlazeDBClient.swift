@@ -1911,11 +1911,18 @@ public final class BlazeDBClient: @unchecked Sendable {
     
     /// Manually flush pending metadata changes to disk
     /// Useful when you need to ensure data is persisted before critical operations
+    ///
+    /// Outside a transaction, the `.blazedb`, `.meta` and `.salt` files are a complete copy after it, until the next write.
     public func persist() throws {
+        try persist(keepingLog: false)
+    }
+
+    /// - Parameter keepingLog: True when more follows at once, see `DynamicCollection.persist(keepingLog:)`.
+    internal func persist(keepingLog: Bool) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
         try ensureNotClosed()
-        try collection.persist()
+        try collection.persist(keepingLog: keepingLog || transactionIndexMapSnapshot != nil)
         
         // ✅ FIX: Delete transaction log after successful persist
         // This prevents replaying already-persisted operations on next open
@@ -2299,7 +2306,7 @@ public final class BlazeDBClient: @unchecked Sendable {
         }
 
         // Persist all in-memory changes before snapshotting
-        try persist()
+        try persist(keepingLog: true)
         try collection.store.synchronize()
         try collection.store.checkpoint()
 

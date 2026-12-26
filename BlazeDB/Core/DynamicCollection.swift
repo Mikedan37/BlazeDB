@@ -2022,7 +2022,14 @@ public final class DynamicCollection {
             }
         }
         
+        /// Saves everything. After it, a copy of the data file, the catalog and the salt is complete, until the next write.
         public func persist() throws {
+            try persist(keepingLog: false)
+        }
+
+        /// - Parameter keepingLog: True when more follows at once, as in a transaction. The log then keeps its start, which
+        ///   saves writing it again, and the other files still need it.
+        internal func persist(keepingLog: Bool) throws {
             try queue.sync(flags: .barrier) {
                 guard layoutSignatureVerified else {
                     let reason = "Cannot persist metadata: layout signature verification failed (read-only mode). Open the database with the correct password to persist changes."
@@ -2042,6 +2049,7 @@ public final class DynamicCollection {
                 unsavedChanges = 0
                 try store.checkpoint()
                 changesInLog = 0
+                if !keepingLog { store.finishWAL(catalog: metaURL) }
             }
         }
 
@@ -2058,9 +2066,7 @@ public final class DynamicCollection {
                     } catch { flushError = error }  // release first, surface after
                 }
 
-                let catalogNeedsNoLog = flushError == nil && layoutSignatureVerified && !needsReopen
-                    && store.completeWithoutWAL(catalog: metaURL)
-                store.close(keepingWAL: flushError != nil, catalogNeedsNoLog: catalogNeedsNoLog)
+                store.close(keepingWAL: flushError != nil, catalog: layoutSignatureVerified && !needsReopen ? metaURL : nil)
                 releaseCaches()
                 password = nil
                 closed = true

@@ -364,7 +364,8 @@ public final class PageStore: @unchecked Sendable {
 
         // Create the file if it doesn't exist (owner-only on POSIX, #357).
         // Do not chmod existing databases — deployments may intentionally share them.
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
+        let isNewFile = !FileManager.default.fileExists(atPath: fileURL.path)
+        if isNewFile {
             _ = SecureFileAttributes.createOwnerOnlyFile(at: fileURL)
         }
 
@@ -389,7 +390,14 @@ public final class PageStore: @unchecked Sendable {
                 // creates a missing one.
                 let metaURL = fileURL.deletingPathExtension().appendingPathExtension("meta")
                 let log = catalogOwnsWAL ? CatalogLog.read(from: metaURL) : nil
-                if catalogOwnsWAL, !CatalogLog.isDamaged(in: metaURL) { try WriteAheadLog.requireFile(at: walURL, for: log) }
+                if catalogOwnsWAL, !CatalogLog.isDamaged(in: metaURL) {
+                    do {
+                        try WriteAheadLog.requireFile(at: walURL, for: log)
+                    } catch {
+                        if isNewFile { try? FileManager.default.removeItem(at: fileURL) }
+                        throw error
+                    }
+                }
                 let wal = try WriteAheadLog(logURL: walURL)
                 self.wal = wal
                 if let log, log.state == .undone, wal.id == log.id { try wal.clearCompletely() }
@@ -1662,24 +1670,34 @@ public final class PageStore: @unchecked Sendable {
         try queue.sync(flags: .barrier) { try wal?.enterInCatalog() }
     }
 
-    /// For a close: has the catalog note that it needs no WAL, once everything is in the main file.
-    /// - Returns: Whether the WAL may be emptied completely. Otherwise it keeps its start, and nothing is lost.
-    internal func completeWithoutWAL(catalog url: URL) -> Bool {
+    /// After a checkpoint: has the catalog note that it needs no WAL, and empties the WAL with its start. The other files
+    /// are then a complete copy, until the next write.
+    internal func finishWAL(catalog url: URL) {
         queue.sync(flags: .barrier) {
-            guard !closed, let wal, wal.isInCatalog, let id = wal.id, CatalogLog.read(from: url) == .needed(id) else { return false }
+            // Pages of an open MVCC transaction are in the WAL again after a checkpoint.
+            guard !closed, let wal, wal.getStats().logFileSize == 0, stagedPageImages.isEmpty, recoveredCommits.isEmpty,
+                  _noteWALUnusedLocked(catalog: url) else { return }
             do {
-                _ = try _applyCommittedLegacyWALLocked()
-                try _makeUncheckpointedPagesDurableLocked()
-                try _syncMainFileLocked()
-                // Or a power loss could bring back an earlier catalog, which still needs the WAL.
-                try BlazeAuthoritativeFileOps.syncFolder(of: url)
-                try BlazeAuthoritativeFileOps.syncInOrder(fd)
-                try CatalogLog.unused(id).write(to: url, makeRoom: {})
-                return true
+                try wal.clearCompletely()
             } catch {
-                BlazeLogger.warn("The catalog still needs the WAL, which stays: \(error.localizedDescription)")
-                return false
+                BlazeLogger.warn("The WAL is empty, but not its file: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Call it only when the catalog is saved, and everything in the WAL is in the main file and synced.
+    /// - Returns: Whether the WAL may be emptied with its start. Otherwise the start has to stay, and nothing is lost.
+    private func _noteWALUnusedLocked(catalog url: URL) -> Bool {
+        guard let wal, wal.isInCatalog, let id = wal.id, CatalogLog.read(from: url) == .needed(id) else { return false }
+        do {
+            // Or a power loss could bring back an earlier catalog, which still needs the WAL.
+            try BlazeAuthoritativeFileOps.syncFolder(of: url)
+            try BlazeAuthoritativeFileOps.syncInOrder(fd)
+            try CatalogLog.unused(id).write(to: url, makeRoom: {})
+            return true
+        } catch {
+            BlazeLogger.warn("The catalog still needs the WAL, whose start stays: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -1716,7 +1734,8 @@ public final class PageStore: @unchecked Sendable {
     
     /// Get WAL statistics
     public func walStats() -> WALStats? {
-        return wal?.getStats()
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return wal?.getStats() }
+        return queue.sync { wal?.getStats() }
     }
 
     #if DEBUG
@@ -1745,8 +1764,8 @@ public final class PageStore: @unchecked Sendable {
     /// - Parameters:
     ///   - keepingWAL: True when the catalog could not be saved. The WAL is then the only
     ///     record of the latest changes, and the next open replays it.
-    ///   - catalogNeedsNoLog: True when the catalog on disk says so.
-    internal func close(keepingWAL: Bool, catalogNeedsNoLog: Bool = false) {
+    ///   - catalog: The saved catalog of this WAL. It notes that it needs the WAL no more.
+    internal func close(keepingWAL: Bool, catalog: URL? = nil) {
         queue.sync(flags: .barrier) {
             guard !closed else { return }
             // An open that failed before it saved the recovered catalog ends here too.
@@ -1773,7 +1792,7 @@ public final class PageStore: @unchecked Sendable {
                         BlazeLogger.warn("📜 WAL preserved because the catalog was not saved")
                     } else if mainSyncSucceeded {
                         do {
-                            if catalogNeedsNoLog { try wal.clearCompletely() } else { try wal.clear() }
+                            if let catalog, _noteWALUnusedLocked(catalog: catalog) { try wal.clearCompletely() } else { try wal.clear() }
                         } catch {
                             BlazeLogger.error("📜 WAL clear failed during close: \(error.localizedDescription)")
                         }
