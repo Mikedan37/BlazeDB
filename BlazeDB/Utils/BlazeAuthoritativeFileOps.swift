@@ -31,32 +31,47 @@ enum BlazeAuthoritativeFileOps {
     }
 
     /// Syncs, and has the drive keep the order: what is written after this must not get there before it.
-    static func syncInOrder(_ fd: Int32) throws {
+    ///
+    /// On Apple's systems `fsync` does neither that, nor does it save the new length of a file that grew. After a power
+    /// loss, what was appended is then not there, and what was written in place later is. This call hands over both. It
+    /// does not wait until the drive has emptied its own cache.
+    ///
+    /// - Parameter orCompletely: What to do on a file system that does not know the ordered sync. True empties the cache
+    ///   of the drive instead, which is slow. False only calls `fsync`.
+    /// - Returns: Whether the order is certain.
+    @discardableResult
+    static func syncInOrder(_ fd: Int32, orCompletely: Bool = true) throws -> Bool {
+        // After any other failure the system may have dropped what it could not write, and a second sync would report
+        // success without it.
+        let unknownCall = [ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY]
+        var isInOrder = true
         #if canImport(Darwin)
-        // `fsync` leaves the order to the drive here.
         var code = fcntl(fd, F_BARRIERFSYNC) == -1 ? errno : 0
         #else
         var code = fsync(fd) == 0 ? 0 : errno
         #endif
         #if DEBUG
-        if let failure = nextOrderedSyncFailsForTests {
-            nextOrderedSyncFailsForTests = nil
-            code = failure
-        }
+        if let failure = orderedSyncForTests?(fd) { code = failure }
         #endif
-        // Some file systems do not know that call. After any other failure the system may have dropped what it could not
-        // write, and a second sync would report success without it.
-        if [ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY].contains(code) { code = fsync(fd) == 0 ? 0 : errno }
+        #if canImport(Darwin)
+        if orCompletely, unknownCall.contains(code) { code = fcntl(fd, F_FULLFSYNC) == -1 ? errno : 0 }
+        #endif
+        if unknownCall.contains(code) {
+            isInOrder = false
+            code = fsync(fd) == 0 ? 0 : errno
+        }
         guard code == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
                 NSLocalizedDescriptionKey: "Sync failed: \(String(cString: strerror(code)))"
             ])
         }
+        return isInOrder
     }
 
     #if DEBUG
-    /// Test-only: the error of the next sync that has to keep the order.
-    nonisolated(unsafe) static var nextOrderedSyncFailsForTests: Int32?
+    /// Test-only: called with the file at every sync that has to keep the order. The error it returns is the result of
+    /// that sync, nil leaves the real one.
+    nonisolated(unsafe) static var orderedSyncForTests: ((Int32) -> Int32?)?
     #endif
 
     private static func syncAndClose(_ handle: FileHandle, _ url: URL) throws {
