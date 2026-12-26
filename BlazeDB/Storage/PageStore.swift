@@ -1275,13 +1275,15 @@ public final class PageStore: @unchecked Sendable {
         for entry in committedUnifiedWrites {
             logicalPageCount = max(logicalPageCount, entry.index + 1)
             pageCache.remove(entry.index)
-            // For reads until the main file is synced. All of them first, so a write that fails below cannot leave
-            // a transaction half visible.
-            uncheckpointedPageImages[entry.index] = entry.buffer
+            // Several pages show up together, so a write that fails below cannot leave a transaction half visible.
+            // A single page that cannot be written keeps its old content until the next try.
+            if committedUnifiedWrites.count > 1 { uncheckpointedPageImages[entry.index] = entry.buffer }
         }
         for entry in committedUnifiedWrites {
             try atomicWrite(offset: off_t(entry.index * pageSize), data: entry.buffer)
         }
+        // Kept until the main file is synced.
+        for entry in committedUnifiedWrites { uncheckpointedPageImages[entry.index] = entry.buffer }
         committedUnifiedWrites.removeAll(keepingCapacity: false)
     }
 
