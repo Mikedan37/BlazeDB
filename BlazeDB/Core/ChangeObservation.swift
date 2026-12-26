@@ -170,6 +170,8 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
     /// The clients that rolled back, and whether all their live queries have to refresh.
     private var pendingRollbacks: [ObjectIdentifier: Bool] = [:]
     private var pendingFlushWorkItem: DispatchWorkItem?
+    /// When the main queue should have delivered what is pending.
+    private var pendingFlushDue: DispatchTime?
     private let batchDelay: TimeInterval = 0.05  // 50ms batching
     
     /// Thread-safe singleton (caller must ensure thread safety)
@@ -211,6 +213,13 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         guard !changes.isEmpty else { return }
         
         lock.lock()
+        // Nobody observes and the flush is overdue, so the main queue does not run: a command line tool, or a main
+        // thread that is busy. Without this the list grew with every write, for the life of the process. Changes of
+        // the last `batchDelay` stay, so who registers right after a write hears of it as before.
+        if observers.isEmpty, let due = pendingFlushDue, DispatchTime.now() > due {
+            pendingChanges.removeAll()
+            pendingFlushDue = .now() + batchDelay
+        }
         pendingChanges.append(contentsOf: changes)
         scheduleFlushLocked()
         lock.unlock()
@@ -236,7 +245,9 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
             manager.flushPendingChanges()
         }
         pendingFlushWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + batchDelay, execute: workItem)
+        let due = DispatchTime.now() + batchDelay
+        pendingFlushDue = due
+        DispatchQueue.main.asyncAfter(deadline: due, execute: workItem)
     }
     
     /// Immediately flush pending changes to observers
@@ -248,6 +259,7 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         pendingChanges.removeAll()
         pendingRollbacks.removeAll()
         pendingFlushWorkItem = nil
+        pendingFlushDue = nil
         lock.unlock()
         
         // Copy observers to avoid data race
@@ -272,6 +284,13 @@ internal final class ChangeNotificationManager: @unchecked Sendable {
         }
     }
     
+    /// Changes that wait for the main queue (for testing)
+    var pendingChangeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingChanges.count
+    }
+
     /// Get observer count (for testing)
     var observerCount: Int {
         lock.lock()
