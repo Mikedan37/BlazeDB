@@ -1,0 +1,184 @@
+import Foundation
+import XCTest
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+@testable import BlazeDBCore
+
+/// The power goes while a write is saved to the write-ahead log. The disk takes its blocks in any order, and the new
+/// length of the file before any of them. What did not arrive reads as zeros. The write was not confirmed, so the
+/// database has to open with everything before it.
+final class UnfinishedLogWriteTests: XCTestCase {
+    private var tempDir: URL!
+    private var file: URL { tempDir.appendingPathComponent("app.blazedb") }
+    private var log: URL { tempDir.appendingPathComponent("app.wal") }
+    private let block = 4096
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        KeyManager.setTestPBKDF2IterationsOverride(1_000)
+        tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("unfinished-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        KeyManager.setTestPBKDF2IterationsOverride(nil)
+        BlazeDBClient.clearCachedKey()
+        try? FileManager.default.removeItem(at: tempDir)
+        super.tearDown()
+    }
+
+    /// Every combination of blocks that did not arrive, for a last write of one, two and three pages, behind logs of
+    /// different lengths, so that the blocks cut the records in different places.
+    func testEveryPartOfTheLastWriteCanBeMissing() throws {
+        let key = SymmetricKey(size: .bits256)
+        for confirmedPages in [0, 1, 3] {
+            for lastPages in 1...3 {
+                let (files, start) = try pageLog(confirmed: confirmedPages, last: lastPages, key: key)
+                let full = try XCTUnwrap(files["app.wal"])
+                let blocks = Array(start / block...(full.count - 1) / block)
+                for missing in 1..<(1 << blocks.count) {
+                    var damaged = full
+                    for (n, number) in blocks.enumerated() where missing & (1 << n) != 0 {
+                        let range = max(start, number * block)..<min(full.count, (number + 1) * block)
+                        damaged.replaceSubrange(range, with: Data(count: range.count))
+                    }
+                    let what = "\(confirmedPages) confirmed, \(lastPages) in the last write, missing \(String(missing, radix: 2))"
+                    try place(files, log: damaged)
+                    let store: PageStore
+                    do { store = try PageStore(fileURL: file, key: key) } catch { XCTFail("\(what): \(error)"); continue }
+                    for page in 0..<confirmedPages {
+                        XCTAssertEqual(try store.readPage(index: page), Data("confirmed \(page)".utf8), what)
+                    }
+                    // All of the last write or nothing, and it can be written again.
+                    for page in 0..<lastPages { XCTAssertNil(try store.readPage(index: confirmedPages + page), what) }
+                    try store.writePage(index: confirmedPages, plaintext: Data("again".utf8))
+                    store.simulateCrashForTests()
+                    let reopened = try PageStore(fileURL: file, key: key)
+                    XCTAssertEqual(try reopened.readPage(index: confirmedPages), Data("again".utf8), what)
+                    reopened.close()
+                }
+            }
+        }
+    }
+
+    /// The same length without the content, at every length: also a log that ends within a record or a commit.
+    func testTheLastWriteCanBeCutOffAnywhere() throws {
+        let key = SymmetricKey(size: .bits256)
+        let (files, start) = try pageLog(confirmed: 2, last: 2, key: key)
+        let full = try XCTUnwrap(files["app.wal"])
+        for arrived in stride(from: start, to: full.count, by: 61) {
+            for zeros in [0, 1, 20, 4_000, full.count - arrived] {
+                try place(files, log: full.prefix(arrived) + Data(count: min(zeros, full.count - arrived)))
+                let what = "\(arrived - start) bytes arrived, then \(zeros) zeros"
+                // Zeros that begin within a block are only possible at the end of what arrived.
+                guard zeros == 0 || arrived % block == 0 || arrived == start else { continue }
+                do {
+                    let store = try PageStore(fileURL: file, key: key)
+                    XCTAssertEqual(try store.readPage(index: 1), Data("confirmed 1".utf8), what)
+                    XCTAssertNil(try store.readPage(index: 2), what)
+                    store.close()
+                } catch { XCTFail("\(what): \(error)") }
+            }
+        }
+    }
+
+    /// A block of zeros in front of a later commit is damage to confirmed writes. It must not cost them without an error.
+    func testAMissingBlockBeforeALaterCommitIsStillRefused() throws {
+        let key = SymmetricKey(size: .bits256)
+        let (files, start) = try pageLog(confirmed: 4, last: 2, key: key)
+        let full = try XCTUnwrap(files["app.wal"])
+        for number in 0..<(start / block) {
+            var damaged = full
+            damaged.replaceSubrange(number * block..<(number + 1) * block, with: Data(count: block))
+            try place(files, log: damaged)
+            XCTAssertThrowsError(try PageStore(fileURL: file, key: key), "block \(number)") { error in
+                guard case WALError.midLogCorruption = error else { return XCTFail("block \(number): \(error)") }
+            }
+            XCTAssertEqual(try Data(contentsOf: log), damaged, "the refused open changed the log")
+        }
+    }
+
+    /// A changed byte in the last write is no missing block. It is handled as before: nothing wrong is ever read.
+    func testAChangedByteInTheLastWriteIsNotTakenForAMissingBlock() throws {
+        let key = SymmetricKey(size: .bits256)
+        let (files, start) = try pageLog(confirmed: 1, last: 2, key: key)
+        let full = try XCTUnwrap(files["app.wal"])
+        for offset in stride(from: start, to: start + 16 + block, by: 37) {
+            var damaged = full
+            damaged[offset] ^= 0x40
+            try place(files, log: damaged)
+            XCTAssertThrowsError(try PageStore(fileURL: file, key: key), "byte \(offset - start)")
+        }
+    }
+
+    /// Through the client: the second insert is not confirmed yet when the power goes.
+    func testTheDatabaseOpensAfterAPowerLossDuringAnInsert() throws {
+        for size in [10, 6_000] {
+            for (name, arrived) in [("nothing arrived", 0), ("only the end arrived", 1)] {
+                try FileManager.default.removeItem(at: tempDir)
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                func open() throws -> BlazeDBClient {
+                    try BlazeDBClient(name: "app", fileURL: file, password: "Unfinished-Write-2026!")
+                }
+                let db = try open()
+                _ = try db.insert(BlazeDataRecord(["value": .int(1)]))
+                let start = try Data(contentsOf: log).count
+                XCTAssertGreaterThan(start, 0)
+                let text = String(repeating: "x", count: size)
+                _ = try db.insert(BlazeDataRecord(["value": .int(2), "text": .string(text)]))
+                var files = try contents()
+                let full = try XCTUnwrap(files["app.wal"])
+                try db.close()
+                let lastBlock = max(start, (full.count - 1) / block * block)
+                files["app.wal"] = full.prefix(start) + (arrived == 0
+                    ? Data(count: full.count - start)
+                    : Data(count: lastBlock - start) + full.suffix(full.count - lastBlock))
+                try place(files, log: files["app.wal"]!)
+
+                let reopened = try open()
+                defer { try? reopened.close() }
+                let what = "\(size) characters, \(name)"
+                XCTAssertEqual(try reopened.fetchAll().compactMap { $0.storage["value"]?.intValue }, [1], what)
+                _ = try reopened.insert(BlazeDataRecord(["value": .int(3)]))
+                XCTAssertEqual(try reopened.fetchAll().count, 2, what)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    /// A log with one commit per confirmed page, then one commit with several pages. Returns where the last one starts.
+    private func pageLog(confirmed: Int, last: Int, key: SymmetricKey) throws -> (files: [String: Data], start: Int) {
+        for url in [file, log] { try? FileManager.default.removeItem(at: url) }
+        let store = try PageStore(fileURL: file, key: key)
+        for page in 0..<confirmed {
+            try store.writePageUnsynchronized(index: page, plaintext: Data("confirmed \(page)".utf8))
+            try store.synchronize()
+        }
+        let start = try Data(contentsOf: log).count
+        for page in 0..<last {
+            try store.writePageUnsynchronized(index: confirmed + page, plaintext: Data("last \(page)".utf8))
+        }
+        try store.synchronize()
+        let files = try contents()
+        store.simulateCrashForTests()
+        XCTAssertEqual(files["app.wal"]?.count, start + last * (16 + block) + WriteAheadLog.commitRecordSize)
+        return (files, start)
+    }
+
+    private func contents() throws -> [String: Data] {
+        try FileManager.default.contentsOfDirectory(atPath: tempDir.path).reduce(into: [:]) {
+            $0[$1] = try Data(contentsOf: tempDir.appendingPathComponent($1))
+        }
+    }
+
+    private func place(_ files: [String: Data], log: Data) throws {
+        for name in try FileManager.default.contentsOfDirectory(atPath: tempDir.path) {
+            try FileManager.default.removeItem(at: tempDir.appendingPathComponent(name))
+        }
+        for (name, data) in files { try (name == "app.wal" ? log : data).write(to: tempDir.appendingPathComponent(name)) }
+    }
+}

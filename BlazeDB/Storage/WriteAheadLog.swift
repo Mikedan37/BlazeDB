@@ -39,6 +39,8 @@ private let walEntryMagic: UInt32 = 0x57414C45  // "WALE" in ASCII (big-endian r
 private let walCommitMagic: UInt32 = 0x57414C43  // "WALC" in ASCII (big-endian reading)
 private let walEntryHeaderSize = 16
 private let walCommitRecordSize = 20
+/// File systems write whole blocks. Larger ones are multiples of this. A page has the same size.
+private let walBlockSize = 4096
 
 // MARK: - WriteAheadLog
 
@@ -376,7 +378,7 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
             guard magic == walEntryMagic.littleEndian else {
                 let remaining = fileSize - offset
-                if remaining > walEntryHeaderSize {
+                if remaining > walEntryHeaderSize, try !isUnfinishedWrite(fileSize: fileSize) {
                     BlazeLogger.error("WAL replay: invalid magic at offset \(offset) with \(remaining) bytes remaining")
                     throw WALError.midLogCorruption
                 }
@@ -415,6 +417,49 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return committed
     }
 
+    /// Whether everything behind the last complete commit is one write that a power loss interrupted before its sync
+    /// returned, so nothing in it was confirmed.
+    ///
+    /// The disk can take the blocks of such a write in any order, and the new length of the file before any of them.
+    /// Blocks that did not arrive read as zeros. The next write only starts after the sync, so nothing follows this
+    /// one. Every record in it has to be intact or touch a block of zeros. An intact log has no such block, apart
+    /// from the image of an emptied page. Anything else is damage to what was confirmed.
+    private func isUnfinishedWrite(fileSize: Int) throws -> Bool {
+        let start = Int(committedEnd)
+        let tail = try readExact(count: fileSize - start, at: committedEnd, operation: "wal_pread_magic")
+        return tail.withUnsafeBytes { bytes in
+            func word(_ position: Int) -> UInt32 {
+                bytes.loadUnaligned(fromByteOffset: position, as: UInt32.self).littleEndian
+            }
+            func isZero(_ range: Range<Int>) -> Bool { bytes[range].allSatisfy { $0 == 0 } }
+            func touchesAMissingBlock(_ record: Range<Int>) -> Bool {
+                let blocks = (start + record.lowerBound) / walBlockSize...(start + record.upperBound - 1) / walBlockSize
+                return blocks.contains { block in
+                    isZero(max(0, block * walBlockSize - start)..<min(bytes.count, (block + 1) * walBlockSize - start))
+                }
+            }
+            func isIntactCommit(_ position: Int) -> Bool {
+                position + walCommitRecordSize <= bytes.count && word(position) == walCommitMagic
+                    && crc32Checksum(Data(bytes[position..<(position + 16)])) == word(position + 16)
+            }
+            let recordSize = walEntryHeaderSize + walBlockSize
+            var position = 0
+            while bytes.count - position >= recordSize {
+                let record = position..<(position + recordSize)
+                let isIntact = word(position) == walEntryMagic && Int(word(position + 8)) == walBlockSize
+                    && crc32Checksum(Data(bytes[(position + walEntryHeaderSize)..<record.upperBound])) == word(position + 12)
+                guard isIntact || touchesAMissingBlock(record) else { return false }
+                position = record.upperBound
+            }
+            // What is left is shorter than a page record: the commit record, or a record that was cut short.
+            // A commit in there that is not the end of the file was followed by something, so it was confirmed.
+            let rest = position..<bytes.count
+            guard !rest.isEmpty else { return true }
+            if rest.count == walCommitRecordSize { return isIntactCommit(position) || touchesAMissingBlock(rest) }
+            return touchesAMissingBlock(rest) || (word(position) == walEntryMagic && !rest.contains(where: isIntactCommit))
+        }
+    }
+
     /// Cuts off what a crash left behind the last complete commit. Call it after a replay that did not throw,
     /// before anything is appended: a commit behind a torn record would make it look like damage in the middle.
     func cutTornTail() throws {
@@ -429,11 +474,12 @@ internal final class WriteAheadLog: @unchecked Sendable {
         durableOffset = committedEnd
     }
 
-    /// A failure is a torn tail when no later page record exists. A later page record
-    /// means the failure is in the middle of the log: `offset` is the record that failed,
-    /// `next` is where the following one starts if its length is right.
+    /// A failure is a torn tail when no later page record exists, or when it is part of an unfinished write.
+    /// Any other later page record means the failure is in the middle of the log: `offset` is the record that
+    /// failed, `next` is where the following one starts if its length is right.
     private func stopOrThrowMidLog(fileSize: Int, failedAt offset: Int, next: Int, reason: String) throws {
-        if try containsLaterPageRecord(fileSize: fileSize, from: next) || containsIntactRecord(fileSize: fileSize, from: offset) {
+        if try !isUnfinishedWrite(fileSize: fileSize),
+           try containsIntactRecord(fileSize: fileSize, from: offset) || containsLaterPageRecord(fileSize: fileSize, from: next) {
             BlazeLogger.error("WAL replay: \(reason) with later page records")
             throw WALError.midLogCorruption
         }
