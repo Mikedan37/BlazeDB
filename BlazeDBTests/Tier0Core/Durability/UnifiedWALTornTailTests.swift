@@ -59,7 +59,76 @@ final class UnifiedWALTornTailTests: XCTestCase {
         }
     }
 
+    /// The size of a write has no limit, so the size of the damage alone says nothing.
+    func testALostUnfinishedWriteOfAnySizeIsLeftOut() throws {
+        for isCheckpointed in [false, true] {
+            for count in [1, 3, 100] {
+                let store = try storeWithWaitingPages(1...count, isCheckpointed: isCheckpointed)
+                let files = try contents()
+                try store.synchronize()
+                let withCommit = try Data(contentsOf: log)
+                store.simulateCrashForTests()
+                let withoutCommit = try XCTUnwrap(files["app.wal"])
+                let begin = withoutCommit.count - count * pageEntry - shortEntry
+                for full in [withoutCommit, withCommit] {
+                    for start in [begin, begin + shortEntry] {
+                        assertOpensWithoutTheEnd(files, log: full.replacing(start..<full.count), missing: 1...count,
+                                                 "\(count) pages, zeros from \(start) to \(full.count)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// A write that was given up leaves its pages in the log without a commit. The next one lies behind them.
+    func testAWriteThatWasGivenUpInFrontOfAnUnfinishedOneIsLeftOut() throws {
+        let store = try storeWithWaitingPages(1...1, isCheckpointed: false)
+        store.abortUncommittedWALGroup()
+        try store.writePageUnsynchronized(index: 2, plaintext: page(2))
+        let files = try contents()
+        try store.synchronize()
+        let full = try Data(contentsOf: log)
+        store.simulateCrashForTests()
+        let begin = full.count - 2 * (shortEntry + pageEntry) - shortEntry
+        for start in [begin, begin + shortEntry] {
+            assertOpensWithoutTheEnd(files, log: full.replacing(start..<full.count), missing: 1...2,
+                                     "zeros from \(start) on")
+        }
+    }
+
+    /// The disk noted the length of a large write only up to the end of a block. This length is also that of 1365 page
+    /// entries and 2731 short ones, but nothing here was confirmed.
+    func testALogThatStopsAtTheEndOfABlockIsNotTakenForSeveralWrites() throws {
+        try storeWithWaitingPages(1...1, isCheckpointed: true).simulateCrashForTests()
+        let files = try contents()
+        let length = 1406 * block
+        XCTAssertEqual(length, 1365 * pageEntry + 2731 * shortEntry)
+        let begin = try XCTUnwrap(files["app.wal"]).prefix(shortEntry)
+        assertOpensWithoutTheEnd(files, log: begin + Data(count: length - shortEntry), missing: 1...1, "zeros behind BEGIN")
+    }
+
     // MARK: - Damage
+
+    /// One unfinished write has one BEGIN and at most one COMMIT. A longer end held confirmed writes, whatever the data
+    /// file still has of them.
+    func testSeveralLostWritesAreRefused() throws {
+        let eight = try confirmedWrites((0..<8).map { $0...$0 })
+        let two = try confirmedWrites([0...1, 2...4])
+        let waiting = try confirmedWrites([0...0, 1...1], waiting: 2...2)
+        let cases: [(String, [String: Data], (Data) -> Int)] = [
+            ("the last 16 KiB of eight writes", eight, { $0.count - 16 * 1024 }),
+            ("eight writes from byte 200 on", eight, { _ in 200 }),
+            ("two writes of two and three pages", two, { _ in 0 }),
+            ("two writes of two and three pages behind the first BEGIN", two, { _ in self.shortEntry }),
+            ("two writes and a waiting page", waiting, { _ in self.shortEntry }),
+        ]
+        for (what, files, start) in cases {
+            let full = try XCTUnwrap(files["app.wal"])
+            let damaged = full.replacing(start(full)..<full.count)
+            assertIsRefused(files, log: damaged, asLostWrites: true, "\(what), data file as it was")
+            assertIsRefused(withEmptyDataFile(files), log: damaged, asLostWrites: true, "\(what), data file empty")
+        }
+    }
 
     func testDamageInFrontOfIntactEntriesIsStillRefused() throws {
         let store = try open()
@@ -100,6 +169,71 @@ final class UnifiedWALTornTailTests: XCTestCase {
         let reopened = try PageStore(fileURL: file, key: key)
         defer { reopened.close() }
         XCTAssertEqual(try reopened.readPage(index: 0), page(0))
+    }
+
+    // MARK: - The kept log
+
+    /// The end that is left out can be a confirmed write, and only the log shows it.
+    func testTheOriginalLogIsKept() throws {
+        let eight = try confirmedWrites((0..<8).map { $0...$0 })
+        let full = try XCTUnwrap(eight["app.wal"])
+        let damages: [(String, Data)] = [
+            ("the last 4 KiB are zeros", full.replacing((full.count - 4 * 1024)..<full.count)),
+            ("40 bytes of the last COMMIT", Data(full.prefix(full.count - 1))),
+            ("the last COMMIT is zeros", full.replacing((full.count - shortEntry)..<full.count)),
+        ]
+        for (what, damaged) in damages {
+            assertOpensWithoutTheEnd(eight, log: damaged, confirmed: 0...7, missing: 8...8, keepsLog: true,
+                                     "\(what), data file as it was")
+            assertOpensWithoutTheEnd(withEmptyDataFile(eight), log: damaged, confirmed: 0...6, missing: 7...7,
+                                     keepsLog: true, "\(what), data file empty")
+        }
+
+        // Without a commit in the log.
+        let store = try storeWithWaitingPages(1...1, isCheckpointed: true)
+        let files = try contents()
+        try store.synchronize()
+        let single = try Data(contentsOf: log)
+        store.simulateCrashForTests()
+        let logs: [(String, Data)] = [
+            ("40 bytes of the page", Data(single.prefix(shortEntry + 40))),
+            ("the page is zeros", single.replacing(shortEntry..<single.count)),
+            ("the only COMMIT is zeros", single.replacing((single.count - shortEntry)..<single.count)),
+        ]
+        for (what, damaged) in logs {
+            assertOpensWithoutTheEnd(files, log: damaged, missing: 1...1, keepsLog: true, what)
+        }
+    }
+
+    func testASecondCrashDoesNotReplaceTheKeptLog() throws {
+        let files = try confirmedWrites([0...0, 1...1])
+        let first = Data(try XCTUnwrap(files["app.wal"]).dropLast())
+        try place(files, log: first)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: log.path)
+
+        let store = try open()
+        let permissions = try FileManager.default.attributesOfItem(atPath: log.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(permissions?.intValue, 0o640, "the new log has other permissions")
+        try store.writePage(index: 2, plaintext: page(2))
+        store.simulateCrashForTests()
+        let second = Data(try Data(contentsOf: log).dropLast())
+        try second.write(to: log)
+
+        try open().simulateCrashForTests()
+        XCTAssertEqual(try keptLogs(), ["app.wal-kept-1": first, "app.wal-kept-2": second])
+    }
+
+    /// Whole entries that wait for a commit were never confirmed, so nothing is lost with them.
+    func testALogWithoutDamageIsNotKept() throws {
+        let confirmed = try confirmedWrites([0...0, 1...1])
+        try place(confirmed, log: try XCTUnwrap(confirmed["app.wal"]))
+        try open().simulateCrashForTests()
+        XCTAssertEqual(try keptLogs(), [:], "confirmed writes")
+        for isCheckpointed in [false, true] {
+            try storeWithWaitingPages(1...3, isCheckpointed: isCheckpointed).simulateCrashForTests()
+            try open().simulateCrashForTests()
+            XCTAssertEqual(try keptLogs(), [:], "waiting pages, \(isCheckpointed ? "no commit" : "a commit") in front")
+        }
     }
 
     // MARK: - Entries without a commit
@@ -161,6 +295,29 @@ final class UnifiedWALTornTailTests: XCTestCase {
         return store
     }
 
+    /// The files after a crash behind these writes. Every range of pages is one confirmed write; the pages in `waiting`
+    /// are in the log without a commit.
+    private func confirmedWrites(_ writes: [ClosedRange<Int>], waiting: ClosedRange<Int>? = nil) throws -> [String: Data] {
+        try place([:], log: Data())
+        let store = try open()
+        for pages in writes {
+            for index in pages { try store.writePageUnsynchronized(index: index, plaintext: page(index)) }
+            try store.synchronize()
+        }
+        if let waiting {
+            for index in waiting { try store.writePageUnsynchronized(index: index, plaintext: page(index)) }
+        }
+        store.simulateCrashForTests()
+        return try contents()
+    }
+
+    /// Nothing that was written to the data file had reached the disk.
+    private func withEmptyDataFile(_ files: [String: Data]) -> [String: Data] {
+        var files = files
+        files["app.blazedb"] = Data()
+        return files
+    }
+
     private func assertOpensWithEveryPartOfTheLastEntry(waiting: ClosedRange<Int>) throws {
         for isCheckpointed in [false, true] {
             try storeWithWaitingPages(waiting, isCheckpointed: isCheckpointed).simulateCrashForTests()
@@ -177,14 +334,16 @@ final class UnifiedWALTornTailTests: XCTestCase {
         }
     }
 
-    /// The store opens with page 0 and without the `missing` ones, and what is written next survives another crash.
+    /// The store opens with the `confirmed` pages and without the `missing` ones, and what is written next survives another
+    /// crash. With `keepsLog`, the first open sets the damaged log aside, and the second one has nothing to set aside.
     private func assertOpensWithoutTheEnd(
-        _ files: [String: Data], log damaged: Data, missing: ClosedRange<Int>, _ what: String
+        _ files: [String: Data], log damaged: Data, confirmed: ClosedRange<Int> = 0...0, missing: ClosedRange<Int>,
+        keepsLog: Bool = false, _ what: String
     ) {
         do {
             try place(files, log: damaged)
             let store = try open()
-            XCTAssertEqual(try store.readPage(index: 0), page(0), what)
+            for index in confirmed { XCTAssertEqual(try store.readPage(index: index), page(index), what) }
             for index in missing { XCTAssertNil(try store.readPage(index: index), what) }
             try store.writePage(index: 1, plaintext: page(9))
             store.simulateCrashForTests()
@@ -192,17 +351,37 @@ final class UnifiedWALTornTailTests: XCTestCase {
             defer { reopened.close() }
             XCTAssertEqual(try reopened.readPage(index: 0), page(0), what)
             XCTAssertEqual(try reopened.readPage(index: 1), page(9), what)
+            if keepsLog { XCTAssertEqual(try keptLogs(), ["app.wal-kept-1": damaged], what) }
         } catch { XCTFail("\(what): \(error)") }
     }
 
-    private func assertIsRefused(_ files: [String: Data], log damaged: Data, _ what: String) {
+    /// Every open is refused, not only the first. With `asLostWrites`, the error is the one for confirmed writes that
+    /// may be missing, and it names the log.
+    private func assertIsRefused(
+        _ files: [String: Data], log damaged: Data, asLostWrites: Bool = false, _ what: String
+    ) {
         do {
             try place(files, log: damaged)
-            XCTAssertThrowsError(try open(), what) { error in
-                guard case WALError.midLogCorruption = error else { return XCTFail("\(what): \(error)") }
+            for _ in 1...2 {
+                XCTAssertThrowsError(try open(), what) { error in
+                    if asLostWrites {
+                        guard case BlazeDBError.corruptedData(let location, let reason) = error else {
+                            return XCTFail("\(what): \(error)")
+                        }
+                        XCTAssertEqual(location, log.path, what)
+                        XCTAssertTrue(reason.contains("confirmed"), "\(what): \(reason)")
+                    } else {
+                        guard case WALError.midLogCorruption = error else { return XCTFail("\(what): \(error)") }
+                    }
+                }
+                XCTAssertEqual(try Data(contentsOf: log), damaged, "\(what): the refused open changed the log")
             }
-            XCTAssertEqual(try Data(contentsOf: log), damaged, "\(what): the refused open changed the log")
+            XCTAssertEqual(try keptLogs(), [:], what)
         } catch { XCTFail("\(what): \(error)") }
+    }
+
+    private func keptLogs() throws -> [String: Data] {
+        try contents().filter { $0.key.contains(".wal-kept-") }
     }
 
     private func contents() throws -> [String: Data] {
