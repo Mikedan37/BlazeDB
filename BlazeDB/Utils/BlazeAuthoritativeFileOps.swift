@@ -30,6 +30,35 @@ enum BlazeAuthoritativeFileOps {
         try DurabilityManager.fsyncDirectory(at: folder)
     }
 
+    /// Syncs, and has the drive keep the order: what is written after this must not get there before it.
+    static func syncInOrder(_ fd: Int32) throws {
+        #if canImport(Darwin)
+        // `fsync` leaves the order to the drive here.
+        var code = fcntl(fd, F_BARRIERFSYNC) == -1 ? errno : 0
+        #else
+        var code = fsync(fd) == 0 ? 0 : errno
+        #endif
+        #if DEBUG
+        if let failure = nextOrderedSyncFailsForTests {
+            nextOrderedSyncFailsForTests = nil
+            code = failure
+        }
+        #endif
+        // Some file systems do not know that call. After any other failure the system may have dropped what it could not
+        // write, and a second sync would report success without it.
+        if [ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY].contains(code) { code = fsync(fd) == 0 ? 0 : errno }
+        guard code == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+                NSLocalizedDescriptionKey: "Sync failed: \(String(cString: strerror(code)))"
+            ])
+        }
+    }
+
+    #if DEBUG
+    /// Test-only: the error of the next sync that has to keep the order.
+    nonisolated(unsafe) static var nextOrderedSyncFailsForTests: Int32?
+    #endif
+
     private static func syncAndClose(_ handle: FileHandle, _ url: URL) throws {
         defer { handle.compatClose() }
         #if DEBUG

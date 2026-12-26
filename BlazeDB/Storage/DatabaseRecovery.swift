@@ -61,12 +61,12 @@ extension BlazeDBError {
         let log = url.lastPathComponent
         return .corruptedData(
             location: url.path,
-            reason: "\(found), so writes that were confirmed can be missing; no file was changed. This happens when the files "
+            reason: "\(found), so writes that were confirmed can be missing; no data was changed. This happens when the files "
                 + "are copied without \(log) while the database is open or was not closed, and after some power losses. "
                 + (isComplete ? "If you put an older copy of the database here, it is complete: move \(log) away. Otherwise, put"
                     : "Put")
-                + " the \(log) back that belongs to these files, use a backup, or copy what is left into a new database with "
-                + "BlazeDBClient.recoverDatabase(at:password:to:)"
+                + " back the \(log) from the same moment as these files (one from an earlier copy can open, with wrong data), "
+                + "use a backup, or copy what is left into a new database with BlazeDBClient.recoverDatabase(at:password:to:)"
         )
     }
 }
@@ -159,8 +159,8 @@ public struct DatabaseRecoveryReport: Sendable {
     public let recordsWithOlderVersions: [UUID]
     /// Index definitions carried over from the damaged catalog. Create any others again.
     public let restoredIndexes: [String]
-    /// True when the write-ahead log was missing, cut off, damaged or could not be read, so writes that were only there
-    /// are missing.
+    /// True when the write-ahead log was missing, cut off, damaged or could not be read, or was left out because it
+    /// belongs to other files. Writes that were only in the right one are missing.
     public let skippedWriteAheadLog: Bool
 }
 
@@ -202,9 +202,12 @@ extension BlazeDBClient {
             // The catalog is written last, so an interrupted recovery leaves a copy that will not open.
             let swapLock = try FileSwapLock(for: source, operation: "recover database")
             defer { swapLock.release() }
+            var leavesOutLog = false
             try PageStore.withExclusiveAccess(to: source) {
                 try BlazeAuthoritativeFileOps.copyFile(at: source, to: destination)
-                for ext in ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
+                // Open refuses a log of other files, and sends people here. Its records would replace good ones.
+                leavesOutLog = WriteAheadLog.isForeign(at: file(source, "wal"), to: file(source, "meta"))
+                for ext in leavesOutLog ? ["salt"] : ["wal", "salt"] where fm.fileExists(atPath: file(source, ext).path) {
                     try BlazeAuthoritativeFileOps.copyFile(at: file(source, ext), to: file(destination, ext))
                 }
             }
@@ -215,7 +218,7 @@ extension BlazeDBClient {
                 password: password,
                 salt: (try? Data(contentsOf: file(destination, "salt"))) ?? KeyManager.legacyPasswordSalt,
                 damagedCatalog: decodeWithoutVerifying(file(source, "meta")),
-                logIsMissing: CatalogLog.read(from: file(source, "meta")).map {
+                logIsMissing: leavesOutLog || CatalogLog.read(from: file(source, "meta")).map {
                     (try? WriteAheadLog.requireFile(at: file(source, "wal"), for: $0)) == nil
                 } ?? false
             )

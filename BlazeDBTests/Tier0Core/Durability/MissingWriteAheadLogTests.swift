@@ -22,7 +22,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         unsetenv("BLAZEDB_FORCE_LAYOUT_SAVE_FAILURE")
         PageStore._setCheckpointFsyncFailureForTests(false)
         WriteAheadLog.cutFailsForTests = false
-        WriteAheadLog.nextOrderedSyncFailsForTests = nil
+        BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = nil
         BlazeAuthoritativeFileOps.beforeStepForTests = nil
         KeyManager.setTestPBKDF2IterationsOverride(nil)
         BlazeDBClient.clearCachedKey()
@@ -118,7 +118,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
                 }
                 XCTAssertTrue(location.hasSuffix(".wal"), location, line: line)
                 XCTAssertTrue(reason.contains(expected), "\(what): \(reason)", line: line)
-                XCTAssertTrue(reason.contains("no file was changed") && reason.contains("recoverDatabase"), reason, line: line)
+                XCTAssertTrue(reason.contains("no data was changed") && reason.contains("recoverDatabase"), reason, line: line)
             }
             XCTAssertEqual(try self.files("copy"), files, "\(what) changed a file at open \(time)", line: line)
         }
@@ -335,6 +335,30 @@ final class MissingWriteAheadLogTests: XCTestCase {
         }
     }
 
+    /// The files of a database whose interrupted transaction was undone are copied, and put back later. The log that is
+    /// there by then has confirmed writes, not undone ones.
+    func testALaterLogIsNotTakenForTheUndoneOne() throws {
+        let db = try open()
+        for n in 0..<10 { _ = try db.insert(record(n)) }
+        try db.beginTransaction()
+        for n in 20..<24 { _ = try db.insert(record(n)) }
+        db.collection.store.simulateCrashForTests()
+        let copy = try withExtendedLifetime(db) {
+            try open().close()
+            return try files()
+        }
+        let later = try open()
+        for n in 100..<140 { _ = try later.insert(record(n)) }
+        let model = try values(later)
+        later.collection.store.simulateCrashForTests()
+        try withExtendedLifetime(later) {
+            assertOpens(try files(), with: model, "with its own catalog")
+            var mixed = copy
+            mixed["wal"] = try files()["wal"]
+            try assertRefused(mixed, "the older files next to the later log", saying: "belongs to other files")
+        }
+    }
+
     func testARolledBackAndACommittedTransactionSurviveAKill() throws {
         for commits in [false, true] {
             try place([:], as: "app")
@@ -489,7 +513,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         for what in ["blocks", "folder"] {
             let db = try open()
             if what == "blocks" {
-                WriteAheadLog.nextOrderedSyncFailsForTests = EIO
+                BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = EIO
             } else {
                 BlazeAuthoritativeFileOps.beforeStepForTests = { step, _ in if step == .syncFolder { throw POSIXError(.EIO) } }
             }
@@ -507,7 +531,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         }
         // A file system that does not know the ordered sync gets the ordinary one.
         let db = try open()
-        WriteAheadLog.nextOrderedSyncFailsForTests = ENOTSUP
+        BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = ENOTSUP
         _ = try db.insert(record(3))
         XCTAssertNotNil(db.collection.store.wal?.id)
         try db.close()
@@ -520,7 +544,7 @@ final class MissingWriteAheadLogTests: XCTestCase {
         for n in 0..<5 { _ = try db.insert(record(n)) }
         let model = try values(db)
         let mark = try XCTUnwrap(try files()["wal"])[4_096..<start]
-        WriteAheadLog.nextOrderedSyncFailsForTests = EIO
+        BlazeAuthoritativeFileOps.nextOrderedSyncFailsForTests = EIO
         XCTAssertThrowsError(try db.persist())
         assertOpens(try files(), with: model, "after the failed checkpoint")
         // What the drive still has, once the system dropped the block it could not write.

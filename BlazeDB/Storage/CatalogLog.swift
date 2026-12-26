@@ -12,7 +12,8 @@
 //    unused   After a clean close, which leaves everything in the other files, and in a backup. A log can be missing. One
 //             with another id belongs to other files, and must not be replayed over these.
 //    undone   In the copies that a rollback puts back. What the log with this id holds was undone. This version removes
-//             the log when it puts the copy back. 2.8.2 does not, and then refuses the log.
+//             the log when it puts the copy back. 2.8.2 does not, and then refuses the log. No later session writes to a
+//             log with this id.
 //
 //  It is at the start of the catalog file and always has the same length, so it is changed in place. Saving the
 //  catalog for it would take time that grows with the database.
@@ -109,7 +110,7 @@ struct CatalogLog: Equatable, Sendable {
         let note = Data(text.utf8)
         let written = note.withUnsafeBytes { pwrite(handle.fileDescriptor, $0.baseAddress, note.count, off_t(Self.opening.count)) }
         guard written == note.count else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: catalog.path]) }
-        try handle.compatSynchronize()
+        try BlazeAuthoritativeFileOps.syncInOrder(handle.fileDescriptor)
     }
 
     /// Copies the catalog of a database for a copy that is complete without a log.

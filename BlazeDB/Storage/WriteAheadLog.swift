@@ -106,6 +106,9 @@ internal final class WriteAheadLog: @unchecked Sendable {
     private var catalog: (url: URL, makeRoom: () throws -> Void)?
     /// Whether the catalog on disk says that it needs this log.
     private(set) var isInCatalog = false
+    /// The id for the log after a rollback to a savepoint. It goes on for the one that was removed, because the copy that
+    /// takes back the whole transaction names that one. Never in a later session: the writes in this log are not undone.
+    private var undoneID: UUID?
 
     /// Open (or create) the WAL file.
     init(logURL: URL) throws {
@@ -205,48 +208,20 @@ internal final class WriteAheadLog: @unchecked Sendable {
         ])
     }
 
-    /// Syncs, and has the drive keep the order: what is written after this must not get there before it.
-    private func syncInOrder() throws {
-        #if canImport(Darwin)
-        // `fsync` leaves the order to the drive here.
-        var code = fcntl(fd, F_BARRIERFSYNC) == -1 ? errno : 0
-        #else
-        var code = fsync(fd) == 0 ? 0 : errno
-        #endif
-        #if DEBUG
-        if let failure = Self.nextOrderedSyncFailsForTests {
-            Self.nextOrderedSyncFailsForTests = nil
-            code = failure
-        }
-        #endif
-        // Some file systems do not know that call. After any other failure the system may have dropped what it could not
-        // write, and a second sync would report success without it.
-        if [ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY].contains(code) { code = fsync(fd) == 0 ? 0 : errno }
-        guard code == 0 else { throw systemError("WAL fsync failed", code) }
-    }
-
-    #if DEBUG
-    /// Test-only: the error of the next sync that has to keep the order.
-    nonisolated(unsafe) static var nextOrderedSyncFailsForTests: Int32?
-    #endif
-
     /// Before the first record: gives the log its id, and has the catalog say that it needs the log.
     ///
     /// The id is on the disk first, so the catalog never needs a log that is not there. When the catalog cannot be
     /// changed (a locked iPhone), the log goes on without an id, as in a database without a catalog.
     func enterInCatalog() throws {
         guard let catalog, !isInCatalog, currentOffset == firstRecord else { return }
-        // After a rollback to a savepoint, this log goes on for the one that was removed. The copy that takes back the
-        // whole transaction names that one.
-        let undone = CatalogLog.read(from: catalog.url).flatMap { $0.state == .undone ? $0.id : nil }
-        let id = start?.id ?? undone ?? UUID()
+        let id = start?.id ?? undoneID ?? UUID()
         do {
             if start == nil {
                 var blocks = Self.block0(id: id)
                 blocks += Data(count: walBlockSize - blocks.count) + Self.mark(id: id, confirmed: off_t(Self.startSize))
                 blocks += Data(count: Self.startSize - blocks.count)
                 try overwrite(blocks, at: 0)
-                try syncInOrder()
+                try BlazeAuthoritativeFileOps.syncInOrder(fd)
                 // The file can be new, and must not be gone after a power loss when the catalog needs it.
                 try BlazeAuthoritativeFileOps.syncFolder(of: logURL)
             }
@@ -275,9 +250,17 @@ internal final class WriteAheadLog: @unchecked Sendable {
 
     /// From now on, the first record has the catalog note that it needs this log. Often it does already, because the last
     /// session was killed.
-    func attach(toCatalog url: URL, makeRoom: @escaping () throws -> Void) {
+    func attach(toCatalog url: URL, afterRollback: Bool, makeRoom: @escaping () throws -> Void) {
+        let note = CatalogLog.read(from: url)
         catalog = (url, makeRoom)
-        isInCatalog = id.map { CatalogLog.read(from: url) == .needed($0) } ?? false
+        isInCatalog = id.map { note == .needed($0) } ?? false
+        undoneID = afterRollback && note?.state == .undone ? note?.id : nil
+    }
+
+    /// The files next to this log are about to be replaced, and it must not change the note in the new ones.
+    func detachFromCatalog() {
+        catalog = nil
+        isInCatalog = false
     }
 
     /// Notes how far everything is confirmed. Not synced: the next commit does that, so after a power loss the note can
@@ -306,10 +289,24 @@ internal final class WriteAheadLog: @unchecked Sendable {
         return Int64(size) - (readStart(fd, fileSize: size) == nil ? 0 : Int64(startSize))
     }
 
+    /// Whether the records in a log must not be written over the files with this catalog: they belong to other files, or
+    /// they were undone. Without a catalog, or with a note that cannot be read, nobody can tell.
+    static func isForeign(at url: URL, to catalog: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: catalog.path), !CatalogLog.isDamaged(in: catalog),
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { handle.compatClose() }
+        let size = lseek(handle.fileDescriptor, 0, SEEK_END)
+        guard size > off_t(startSize), let start = readStart(handle.fileDescriptor, fileSize: size) else { return false }
+        let note = CatalogLog.read(from: catalog)
+        return note?.id != start.id || note?.state == .undone
+    }
+
     /// Refuses a log that is not the one the catalog needs. Only reads. Call it with the lock on the database, before
     /// anything opens the log, because that creates a missing one.
     /// - Parameter log: Nil when the catalog says nothing about a log. A log with an id has records only once its catalog
     ///   says so, and then belongs to other files.
+    ///
+    /// Not noticed: a log of the same database from an earlier moment. It keeps its id when the process is killed.
     static func requireFile(at url: URL, for log: CatalogLog?) throws {
         let isNeeded = log?.isNeeded ?? false
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -893,9 +890,11 @@ internal final class WriteAheadLog: @unchecked Sendable {
         guard fd >= 0 else { return }
         let end = firstRecord
         if let start, start.confirmed != end {
-            // First, and in this order: a log that is shorter than its mark looks cut off.
+            // First, and in this order: a log that is shorter than its mark looks cut off. After a kill right here, a log
+            // that then also loses its end is not noticed. The catalog and the main file have everything by now, but
+            // replaying only a part of the log puts older versions of some pages back.
             try overwrite(Self.mark(id: start.id, confirmed: end), at: off_t(walBlockSize))
-            try syncInOrder()
+            try BlazeAuthoritativeFileOps.syncInOrder(fd)
             // Not before the sync: when it fails, the next try has to do all of this again.
             self.start?.confirmed = end
         }

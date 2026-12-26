@@ -255,6 +255,7 @@ extension BlazeDBClient {
         // whole transaction is good then: refuse everything until the next open restores it.
         var reloaded = false
         defer { if !reloaded { requireReopen() } }
+        oldCollection.store.detachFromCatalog()
         try FileManager.default.removeItem(at: fileURL)
         try FileManager.default.copyItem(at: savepointURL, to: fileURL)
         // The savepoint was taken with an empty WAL. What is in it now came later, and replaying

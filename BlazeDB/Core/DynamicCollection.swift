@@ -547,7 +547,7 @@ public final class DynamicCollection {
                     }
                 }
                 BlazeLogger.debug("Layout loaded and verified successfully")
-                try attachToLog()
+                try attachToLog(afterRollback: false)
                 layoutSignatureVerified = true
                 let recovered = !store.recoveredCommits.isEmpty
                 if recovered {
@@ -741,11 +741,11 @@ public final class DynamicCollection {
                 self.cachedSearchIndex = nil
                 self.cachedSearchIndexedFields = []
                 try saveLayout()
-                try attachToLog()
+                try attachToLog(afterRollback: false)
             }
         }
         
-        /// Initializes a DynamicCollection using a preloaded StorageLayout.
+        /// Initializes a DynamicCollection using a preloaded StorageLayout, after a rollback to a savepoint.
         internal init(
             store: PageStore,
             layout: StorageLayout,
@@ -793,7 +793,7 @@ public final class DynamicCollection {
             // Cache search index (stored property)
             self.cachedSearchIndex = layout.searchIndex
             self.cachedSearchIndexedFields = layout.searchIndexedFields
-            do { try attachToLog() } catch { layoutSignatureVerified = false; throw error }
+            do { try attachToLog(afterRollback: true) } catch { layoutSignatureVerified = false; throw error }
             
             // Now we can access computed properties (spatial and vector indexes)
             // Cache spatial index (computed property via extension)
@@ -2142,8 +2142,8 @@ public final class DynamicCollection {
 
         /// Has the first record of the log noted in the catalog. That happens in the middle of a write, whose changes are
         /// in memory and not confirmed yet, so a catalog that has to be saved for it is the one from the disk.
-        private func attachToLog() throws {
-            try store.attachCatalog(at: metaURL) { [metaURL, encryptionKey, password, kdfSalt] in
+        private func attachToLog(afterRollback: Bool) throws {
+            try store.attachCatalog(at: metaURL, afterRollback: afterRollback) { [metaURL, encryptionKey, password, kdfSalt] in
                 let layout = try StorageLayout.loadSecure(from: metaURL, signingKey: encryptionKey, password: password, salt: kdfSalt)
                 try layout.saveSecure(to: metaURL, signingKey: encryptionKey)
                 do {
