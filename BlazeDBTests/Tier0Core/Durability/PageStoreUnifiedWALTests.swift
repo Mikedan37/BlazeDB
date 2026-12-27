@@ -303,8 +303,8 @@ final class PageStoreUnifiedWALTests: XCTestCase {
 
     private var walURL: URL { tempDir.appendingPathComponent("test.wal") }
 
-    private func openStore() throws -> PageStore {
-        try PageStore(fileURL: tempDir.appendingPathComponent("test.db"), key: testKey, walMode: .unified)
+    private func openStore(_ name: String = "test", mode: WALMode = .unified) throws -> PageStore {
+        try PageStore(fileURL: tempDir.appendingPathComponent("\(name).db"), key: testKey, walMode: mode)
     }
 
     func testCloseKeepsCommittedPageWhoseWriteFailed() throws {
@@ -543,6 +543,62 @@ final class PageStoreUnifiedWALTests: XCTestCase {
         let reopened = try openStore()
         defer { reopened.close() }
         XCTAssertEqual(try reopened.readPage(index: 0), old, "close() must not carry out a delete that failed")
+    }
+
+    // MARK: - Indexes of waiting pages
+
+    func testNextAvailablePageIndexCountsWaitingPage() throws {
+        for waiting in [[0], [3, 0]] {
+            let store = try openStore("next-\(waiting.count)")
+            let pages = waiting.map { (index: $0, plaintext: Data(repeating: 0xB0 + UInt8($0), count: 100)) }
+            for page in pages { try store.writePageUnsynchronized(index: page.index, plaintext: page.plaintext) }
+            let next = try store.nextAvailablePageIndex()
+            XCTAssertEqual(next, (waiting.max() ?? 0) + 1, "The indexes of waiting pages \(waiting) are taken")
+            try store.writePageUnsynchronized(index: next, plaintext: second)
+            try store.synchronize()
+            try assertPages(pages + [(index: next, plaintext: second)], in: store, "waiting pages \(waiting)")
+        }
+    }
+
+    func testAppendedPageDoesNotReplaceUnsynchronizedPage() throws {
+        for mode in [WALMode.legacy, .unified] {
+            for synchronizes in [false, true] {
+                let name = "append-\(mode)-\(synchronizes ? "synchronized" : "waiting")"
+                let store = try openStore(name, mode: mode)
+                try store.writePageUnsynchronized(index: 0, plaintext: first)
+                if synchronizes { try store.synchronize() }
+                let appended = try store.write(second)
+                XCTAssertEqual(appended, 1, name)
+                try assertPages([(0, first), (appended, second)], in: store, name)
+            }
+        }
+    }
+
+    func testRecordsOfOneMVCCTransactionGetDifferentPages() throws {
+        let store = try openStore()
+        defer { store.close() }
+        let versionManager = VersionManager()
+        let (firstID, secondID) = (UUID(), UUID())
+        let tx = MVCCTransaction(versionManager: versionManager, pageStore: store)
+        let firstPages = try tx.write(recordID: firstID, record: BlazeDataRecord(["value": .int(1)]))
+        let secondPages = try tx.write(recordID: secondID, record: BlazeDataRecord(["value": .int(2)]))
+        XCTAssertNotEqual(firstPages, secondPages)
+        try tx.commit()
+
+        let reader = MVCCTransaction(versionManager: versionManager, pageStore: store)
+        XCTAssertEqual(try reader.read(recordID: firstID)?.storage["value"]?.intValue, 1)
+        XCTAssertEqual(try reader.read(recordID: secondID)?.storage["value"]?.intValue, 2)
+    }
+
+    /// Checks the committed pages, then crashes the store, reopens it and checks them again.
+    private func assertPages(_ pages: [(index: Int, plaintext: Data)], in store: PageStore, _ message: String) throws {
+        for page in pages { XCTAssertEqual(try store.readPage(index: page.index), page.plaintext, message) }
+        store.simulateCrashForTests()
+        let reopened = try PageStore(fileURL: store.fileURL, key: testKey, walMode: store.walMode)
+        defer { reopened.close() }
+        for page in pages {
+            XCTAssertEqual(try reopened.readPage(index: page.index), page.plaintext, "\(message), after a reopen")
+        }
     }
 
     // MARK: - Legacy mode still works
