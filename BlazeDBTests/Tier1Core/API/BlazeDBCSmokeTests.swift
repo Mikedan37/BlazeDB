@@ -129,7 +129,7 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
     // MARK: - Last open error
 
     /// A closed database with one value, alone in its directory.
-    private func makeClosedDatabase() throws -> URL {
+    private func makeClosedDatabase(value: [UInt8] = [1]) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("c-abi-last-error-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -137,7 +137,7 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
 
         let url = directory.appendingPathComponent("app.blazedb")
         let db = try openDatabase(at: url)
-        XCTAssertEqual(putValue(db, "key", [1]), 0)
+        XCTAssertEqual(putValue(db, "key", value), 0)
         blazedb_close(db)
         return url
     }
@@ -274,6 +274,53 @@ final class BlazeDBCSmokeTests: NonCryptoKDFHarness {
             PageStore._setReadFailureForTests(nil)
             XCTAssertEqual(getValue(db, "key").value, [1], "get must work once the page can be read again")
         }
+    }
+
+    /// Inverts one byte of the data file, in which the first record starts at page 0.
+    private func invertByte(at offset: Int, of url: URL) throws {
+        var data = try Data(contentsOf: url)
+        data[offset] ^= 0xFF
+        try data.write(to: url)
+    }
+
+    func testGetPutAndDeleteReportAChangedPage() throws {
+        let largeValue = [UInt8](repeating: 7, count: 5000) // needs one overflow page, which is page 1
+        let cases: [(cause: String, value: [UInt8], offset: Int)] = [
+            ("magic", [1], 0),
+            ("length", [1], 8),
+            ("nonce", [1], 9),
+            ("tag", [1], 21),
+            ("ciphertext", [1], 37),
+            ("ciphertext of an overflow page", largeValue, 4096 + 44)
+        ]
+
+        for (cause, value, offset) in cases {
+            let url = try makeClosedDatabase(value: value)
+            try invertByte(at: offset, of: url)
+            let db = try openDatabase(at: url)
+            defer { blazedb_close(db) }
+
+            XCTAssertEqual(getValue(db, "key").code, 3, "get, changed \(cause): BLAZEDB_CORRUPT")
+            XCTAssertEqual(putValue(db, "key", [2]), 3, "put, changed \(cause): BLAZEDB_CORRUPT")
+            XCTAssertEqual(deleteValue(db, "key"), 3, "delete, changed \(cause): BLAZEDB_CORRUPT")
+        }
+    }
+
+    func testLastErrorReportsWrongPasswordDespiteAChangedPage() throws {
+        let url = try makeClosedDatabase()
+        try invertByte(at: 37, of: url)
+        BlazeDBClient.clearSessionKeys() // as in a new process
+        assertOpenFails(url.path, password: "WrongPass456!", code: 5, "wrong password for a database with a changed page")
+    }
+
+    func testGetReportsAnUnknownPageVersionAsAnInternalError() throws {
+        let url = try makeClosedDatabase()
+        try invertByte(at: 4, of: url) // 0x02 becomes 0xFD
+        let db = try openDatabase(at: url)
+        defer { blazedb_close(db) }
+
+        // A newer release may have written the page, so the version does not prove damage.
+        XCTAssertEqual(getValue(db, "key").code, 6, "BLAZEDB_INTERNAL_ERROR")
     }
 
     func testLastErrorReportsDatabaseInUse() throws {
