@@ -25,6 +25,7 @@ Use this table for day-to-day expectations.
 | PR Gate (push / pull request) | Catch obvious breakage quickly | `pull_request`, `push` | Yes | `ci.yml` |
 | Nightly Confidence (daily) | Broad daily cross-platform confidence with independent jobs | Daily + manual | Yes | `nightly.yml` |
 | Deep Validation (weekly) | **Delta-only** long-tail tiers (not PR/nightly) | Weekly + manual | No | `deep-validation.yml` |
+| Full-size tests | Heavy tests at full size, one process per test | Weekly (Sunday 09:00 UTC), pushes to `main` that touch storage, transactions, MVCC or encryption, before a release, manual | Release gate | `full-size.yml` |
 | Release Validation & Publish (tags / manual) | Validate tagged releases | `v*` tag + manual | Release-only | `release.yml` |
 | Legacy Tag Probe (manual) | Check older tags still build | Manual | No | `tag-probe.yml` |
 
@@ -115,15 +116,21 @@ In short: the nightly workflow optimizes for coverage visibility and time-to-sig
 - Jobs in `nightly.yml` are root-owned and do not depend on `BlazeDBExtraTests`.
 - **Operational policy:** nightly failures are triaged within 24–48 hours.
 
-### Tier 3 profiling: CI vs local (do not “restore rigor” on runners)
+### Test sizes: small by default, full size on request
 
-Treat CI as a **constrained environment that must produce trustworthy signal**, not a place where every XCTest metric runs at maximum intensity. More metrics on a hosted runner often means **benchmarking the runner dying** (process exit without assertion failures, OOM, or cumulative profiling load), not BlazeDB.
+The heavy tests have two sizes. **Small is the default everywhere, on GitHub and on a developer's Mac.** It checks the same behaviour on less data, so it shows a regression quickly. Until 2026-12 full size was the local default, and an ordinary local run could need many GB.
 
-**Why CI is lighter (not taste):** Tier3 jobs were failing when XCTest `measure` used **multiple iterations** plus **`XCTMemoryMetric`** on large fixtures—logs showed extreme reported memory peaks followed immediately by the test process exiting with a non-zero code and **no** `XCTAssert` failure. That is the failure mode this policy prevents.
+| Size | When | How |
+|---|---|---|
+| Small | every normal run | nothing to set |
+| Medium | the weekly GitHub suites, for `BlazeDBStressTests` | `RUN_HEAVY_STRESS=1` in `deep-validation.yml` |
+| Full | every Sunday, before a release, and after a change to storage, transactions, MVCC, encryption or these tests | `full-size.yml`, which runs `./Scripts/run-tier3-full-size.sh`; `release.yml` publishes only after it passes |
 
-**Do not “fix” CI by increasing iterations or re-enabling full metrics for “rigor.”** That sentence is wrong here: rigor for profiling belongs on **local or manual runs**, where **`GITHUB_ACTIONS` is unset** and Tier3 sources keep **full `measure` iteration counts and full metric sets** (including memory where appropriate). If you change CI back toward heavier profiling, you must treat it as a **deliberate policy change**: re-measure runner memory and job duration, update this section with evidence, and expect red Tier3 CI lanes again in **weekly** `deep-validation.yml` (Linux Tier3 runs only in that weekly delta job, not nightly).
+The switch is in `BlazeDBTests/Tier3Heavy/Helpers/TestSize.swift`. A new heavy test takes its size from `TestSize.isFull`, never from `GITHUB_ACTIONS`, and its suite is added to the list in `run-tier3-full-size.sh`.
 
-**What `GITHUB_ACTIONS=1` does in Tier3 perf sources (summary):** one `measure` iteration on CI, omit or replace `XCTMemoryMetric` where it amplified peaks, smaller fixtures on the heaviest baselines (tighter still on Linux CI), clock-only where memory measurement was hostile—**local stays full-fat.** Linux weekly Tier3 heavy is also **split** across stress/fuzz vs baseline/profile jobs so the suite fits the 6h GitHub-hosted cap.
+**Why full size runs one test per process:** whole suites at full size in one process ran out of memory on GitHub's machines (7 GB on macOS, 16 GB on Linux). The process ended without any failed assertion. One process per test keeps memory from adding up, and the script prints each test's peak. Do not set `BLAZEDB_FULL_SIZE=1` for a whole suite. If a single test comes near the machine's memory, make the test need less memory; do not skip it.
+
+**What small means in the Tier3 performance sources:** one `measure` iteration, no `XCTMemoryMetric` where it raised the peak, smaller fixtures for the heaviest baselines (smaller still on Linux). Performance numbers from different sizes are not comparable, so `BaselinePerformanceTests` keeps a history file for each size.
 
 ### Tier3 placement (nightly vs weekly/deep)
 
@@ -149,7 +156,7 @@ Treat CI as a **constrained environment that must produce trustworthy signal**, 
 - `.github/workflows/deep-validation.yml`
 - Trigger: **weekly schedule** (Sundays 03:00 UTC) and **manual** (`workflow_dispatch`)
 - **Delta-only weekly validation** — does **not** repeat Tier0/Tier1/macOS Tier2 strict or Linux Tier0/Tier1/Tier2 core (those are **`ci.yml`** and **`nightly.yml`**). Jobs:
-  - **`deep-macos-tier3-heavy-destructive`:** `swift test` **`BlazeDB_Tier3_Heavy`** (+ `RUN_HEAVY_STRESS`) + **`BlazeDB_Tier3_Heavy_Perf`**, then **`./Scripts/run-tier3.sh`** (destructive / fault-injection). No Tier0–Tier2 steps.
+  - **`deep-macos-tier3-heavy-destructive`:** `swift test` **`BlazeDB_Tier3_Heavy`** (+ `RUN_HEAVY_STRESS`) + **`BlazeDB_Tier3_Heavy_Perf`**, then **`./Scripts/run-tier3.sh`** (destructive / fault-injection). The steps do not depend on each other: a failed test in one does not skip the next. No Tier0–Tier2 steps.
   - **`deep-macos-tsan-tier1`:** ThreadSanitizer on **`BlazeDB_Tier1` only** (nightly **`nightly-macos-tsan-tier0`** already covers Tier0 TSan).
   - **`deep-linux-tier2-extended`:** **`BlazeDB_Tier2_Extended`** only.
   - **`deep-linux-tier3-heavy`:** **`BlazeDB_Tier3_Heavy`** stress/fuzz, skipping `BaselinePerformanceTests` + `PerformanceProfilingTests` (those run in the profile job so the suite fits the 6h GitHub-hosted cap).
@@ -159,7 +166,7 @@ Treat CI as a **constrained environment that must produce trustworthy signal**, 
 - `.github/workflows/release.yml`
 - Trigger: tag push `v*`
 - Behavior:
-- Run `BlazeDB_Tier0` and `BlazeDB_Tier1` (publish gate). Optional manual `run_deep_validation` adds Tier3 heavy + Tier0 TSan.
+- Run `BlazeDB_Tier0`, `BlazeDB_Tier1` and the full-size tests (`full-size.yml`): the publish gate. Optional manual `run_deep_validation` adds Tier3 heavy + Tier0 TSan.
 - Does **not** run `BlazeDB_Tier2` or `BlazeDB_Tier2_Extended` (Nightly / Deep Validation own those).
 - Build release artifact
 - Generate release notes
@@ -371,6 +378,7 @@ All other `Tier1Core` directories and files (Aggregation, API, Query, Integratio
 - `./Scripts/run-tier2-tier3-companions.sh` — local runner for `BlazeDB_Tier2` + `BlazeDB_Tier2_Extended` + `BlazeDB_Tier3_Heavy` + `BlazeDB_Tier3_Heavy_Perf` (weekly CI runs only the **delta** subset: extended + Tier3; use this script for a full local companion sweep)
 - `./Scripts/run-tier2.sh`
 - `./Scripts/run-tier3.sh`
+- `./Scripts/run-tier3-full-size.sh [regular expression]` — the heavy tests at full size, one process each, with their memory peaks
 
 - KMM runtime proof (PR gate + local):
 - `./Scripts/build-kmm-ios-bridge.sh` — static Swift bridge for iOS device + simulator

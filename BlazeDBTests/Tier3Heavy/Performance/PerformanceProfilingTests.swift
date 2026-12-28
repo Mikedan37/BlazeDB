@@ -43,15 +43,15 @@ final class PerformanceProfilingTests: XCTestCase {
     // MARK: - Profiling Infrastructure
     
     /// Profile with all metrics (Apple XCTest metrics; Linux runs the workload once without XCTMetric APIs)
-    private func profileWithMetrics(name: String, block: () throws -> Void) rethrows {
+    private func profileWithMetrics(name: String, fullSizeIterations: Int = 5, block: () throws -> Void) rethrows {
         #if os(Linux)
         try block()
         #else
-        // On GitHub Actions, XCTMemoryMetric + repeated `measure` iterations has produced multi‑GB
+        // XCTMemoryMetric + repeated `measure` iterations has produced multi‑GB
         // "peak physical" reports and subsequent runner exits (OOM / killed) between disk I/O tests.
         // Keep wall clock, CPU, and storage; shrink iteration count to reduce cumulative load.
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
-        let metrics: [XCTMetric] = runningOnCI
+        let small = !TestSize.isFull
+        let metrics: [XCTMetric] = small
             ? [XCTClockMetric(), XCTCPUMetric(), XCTStorageMetric()]
             : [
                 XCTClockMetric(),
@@ -61,7 +61,7 @@ final class PerformanceProfilingTests: XCTestCase {
             ]
 
         let options = XCTMeasureOptions()
-        options.iterationCount = runningOnCI ? 1 : 5
+        options.iterationCount = small ? 1 : fullSizeIterations
 
         measure(metrics: metrics, options: options) {
             try? block()
@@ -118,11 +118,11 @@ final class PerformanceProfilingTests: XCTestCase {
         }
     }
     
-    /// PROFILE: Fetch all (10,000 records; smaller on Linux CI — hosted runners are ~10–20× slower)
+    /// PROFILE: Fetch all (10,000 records at full size)
     func testProfile_FetchAll10000() throws {
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+        let small = !TestSize.isFull
         #if os(Linux)
-        let count = runningOnCI ? 2_500 : 10_000
+        let count = small ? 2_500 : 10_000
         #else
         let count = 10_000
         #endif
@@ -160,9 +160,9 @@ final class PerformanceProfilingTests: XCTestCase {
     
     /// PROFILE: Complex query with multiple filters
     func testProfile_ComplexQuery() throws {
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+        let small = !TestSize.isFull
         #if os(Linux)
-        let setupCount = runningOnCI ? 1_500 : 5_000
+        let setupCount = small ? 1_500 : 5_000
         #else
         let setupCount = 5_000
         #endif
@@ -208,9 +208,9 @@ final class PerformanceProfilingTests: XCTestCase {
     
     /// PROFILE: Grouped aggregation
     func testProfile_GroupedAggregation() throws {
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+        let small = !TestSize.isFull
         #if os(Linux)
-        let count = runningOnCI ? 2_500 : 10_000
+        let count = small ? 2_500 : 10_000
         #else
         let count = 10_000
         #endif
@@ -390,14 +390,16 @@ final class PerformanceProfilingTests: XCTestCase {
     
     /// PROFILE: Memory usage during large batch insert
     func testProfile_MemoryUsage() throws {
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+        let small = !TestSize.isFull
         #if os(Linux)
-        // Linux CI: keep this under ~10–15 min so the weekly Tier3 heavy job fits the 6h cap.
-        let count = runningOnCI ? 2_500 : 50_000
+        // Small size on Linux: keep this under ~10–15 min so the weekly Tier3 heavy job fits the 6h cap.
+        let count = small ? 2_500 : 50_000
         #else
-        let count = runningOnCI ? 10_000 : 50_000
+        let count = small ? 10_000 : 50_000
         #endif
-        try profileWithMetrics(name: "Memory Usage Large Batch") {
+        // One iteration: each one adds its records to the same database, and insertMany compares every new record with
+        // all the others. Five iterations (250,000 records) had not finished after 40 minutes.
+        try profileWithMetrics(name: "Memory Usage Large Batch", fullSizeIterations: 1) {
             let records = (0..<count).map { i in
                 BlazeDataRecord([
                     "index": .int(i),
@@ -411,10 +413,10 @@ final class PerformanceProfilingTests: XCTestCase {
     
     // MARK: - Disk I/O Profiling
     
-    /// PROFILE: Disk writes (10,000 small records; smaller on CI to avoid runner memory limits)
+    /// PROFILE: Disk writes (10,000 small records at full size)
     func testProfile_DiskWrites() throws {
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
-        let n = runningOnCI ? 2_500 : 10_000
+        let small = !TestSize.isFull
+        let n = small ? 2_500 : 10_000
         try profileWithMetrics(name: "Disk Writes \(n)") {
             for i in 0..<n {
                 try? db.insert(BlazeDataRecord(["i": .int(i)]))
@@ -424,8 +426,8 @@ final class PerformanceProfilingTests: XCTestCase {
     
     /// PROFILE: Disk reads (fetch all)
     func testProfile_DiskReads() throws {
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
-        let n = runningOnCI ? 2_500 : 10_000
+        let small = !TestSize.isFull
+        let n = small ? 2_500 : 10_000
         // Setup
         for i in 0..<n {
             try! db.insert(BlazeDataRecord(["i": .int(i)]))
@@ -448,9 +450,8 @@ final class PerformanceProfilingTests: XCTestCase {
     
     /// PROFILE: CPU-intensive query (complex filters)
     func testProfile_CPUIntensiveQuery() throws {
-        // CI uses a smaller fixture to avoid nightly runtime spikes; local keeps more volume.
-        let runningOnCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
-        let recordCount = runningOnCI ? 1_000 : 2_000
+        let small = !TestSize.isFull
+        let recordCount = small ? 1_000 : 2_000
         let lowerBound = recordCount / 4
         let upperBound = (recordCount * 3) / 4
         let matchingRange = (lowerBound + 1)..<upperBound

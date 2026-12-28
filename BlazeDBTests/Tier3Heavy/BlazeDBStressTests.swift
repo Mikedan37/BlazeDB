@@ -79,12 +79,12 @@ final class BlazeDBStressTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempURL.deletingPathExtension().appendingPathExtension("meta.indexes"))
     }
 
-    /// Scale stress counts for weekly CI: full `RUN_HEAVY_STRESS` locally, capped on shared runners.
+    /// Small by default, medium in the weekly GitHub suites (`RUN_HEAVY_STRESS=1` there), full on request (see `TestSize`).
     private func stressRecordCount(heavy: Int, default defaultCount: Int, ciHeavy: Int) -> Int {
         guard ProcessInfo.processInfo.environment["RUN_HEAVY_STRESS"] == "1" else {
             return defaultCount
         }
-        return CICDDetection.isRunningInCI ? ciHeavy : heavy
+        return TestSize.isFull ? heavy : ciHeavy
     }
     
     // MARK: - Scale Tests

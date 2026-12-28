@@ -114,6 +114,11 @@ jobs:
         run: |
           echo "All tests passed. Release validated."
 
+  # The tests that run small everywhere else, at full size (heavy fixtures, one process per test).
+  full-size:
+    name: Full-size tests
+    uses: ./.github/workflows/full-size.yml
+
   # ═══════════════════════════════════════════════════════════
   # JOB 2: Build Release
   # ═══════════════════════════════════════════════════════════
@@ -237,7 +242,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-22.04
-    needs: [validate, build, release-notes]
+    needs: [validate, full-size, build, release-notes]
     timeout-minutes: 10
     permissions:
       contents: write

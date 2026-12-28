@@ -1,0 +1,69 @@
+# The heavy tests run small by default, on GitHub and on a developer's Mac. This workflow runs them at full size, one
+# process per test: every week, before a release (release.yml calls it), and after a change to the code whose guarantees
+# they check. See Docs/Testing/CI_AND_TEST_TIERS.md.
+name: Full-size tests
+
+on:
+  schedule:
+    - cron: "0 9 * * 0" # Sundays 09:00 UTC, after Deep Validation
+  push:
+    branches: [main]
+    paths:
+      - "BlazeDB/Storage/**"
+      - "BlazeDB/Transactions/**"
+      - "BlazeDB/Crypto/**"
+      - "BlazeDB/Core/**"
+      - "BlazeDBTests/Tier3Heavy/**"
+      - "BlazeDBTests/Tier1Extended/GarbageCollection/**"
+      - "Scripts/run-tier3-full-size.sh"
+      - ".github/workflows/full-size.yml"
+  pull_request: # a change to the full-size setup itself must prove that it works
+    paths:
+      - "BlazeDBTests/Tier3Heavy/Helpers/TestSize.swift"
+      - "Scripts/run-tier3-full-size.sh"
+      - ".github/workflows/full-size.yml"
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  # One run at a time and the newest change waits: a series of merges cannot keep a run from finishing.
+  group: full-size-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  full-size:
+    name: macOS 15, full size, one process per test
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache SwiftPM build
+        uses: actions/cache@v5
+        with:
+          path: .build
+          key: full-size-${{ runner.os }}-spm-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            deep-${{ runner.os }}-spm-
+            ${{ runner.os }}-spm-
+
+      - name: Toolchain and machine
+        run: |
+          swift --version
+          sysctl -n hw.memsize hw.ncpu
+
+      - name: Run the tests at full size
+        run: ./Scripts/run-tier3-full-size.sh
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: full-size-logs
+          path: .logs/
+          if-no-files-found: ignore
+          retention-days: 7
