@@ -2762,7 +2762,11 @@ public final class DynamicCollection {
         ) throws -> [BlazeDataRecord] {
             // Inner and left joins on `id` can only emit right rows a left row references. Any other join needs
             // every right row: `primaryKey` may be any field, and right/full joins emit unreferenced right rows.
-            guard primaryKey == "id", type == .inner || type == .left else { return try fetchAll() }
+            guard primaryKey == "id", type == .inner || type == .left else {
+                // `fetchAll()` is not reentrant, and a join can be called from code that is already on this queue.
+                if DispatchQueue.getSpecific(key: queueKey) != nil { return try _fetchAllNoSync() }
+                return try fetchAll()
+            }
             let referencedIDs = Set(leftRecords.compactMap { $0.storage[foreignKey]?.uuidValue })
             return Array(try fetchBatch(ids: Array(referencedIDs)).values)
         }
