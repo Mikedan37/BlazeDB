@@ -45,6 +45,7 @@ Embeddable **C ABI** ships in the same **2.x** version stream as the Swift packa
 - `export` in every format throws when a record cannot be read, instead of leaving it out, and an export that fails keeps the file that was there before.
 - A damaged dump or JSON file with a number that is out of range, such as `[1e999]`, is refused. Reading it never ended and used more and more memory.
 - **Date queries on typed models find their rows.** `where(\.due, greaterThan: date)` returned nothing, because typed models store dates to the second and only text with fractions of a second was read as a date. `dateValue` reads both now.
+- `DynamicCollection.join(with:on:equals:type:)` matches on the field given as `equals:`. It always looked for a record id, so a join on any other field found no pairs, without an error. In 2.8.2, `query().join` did the same.
 - Embeddings given as `.vector` are added to the vector index.
 - `incrementalBackup(to:since:)` holds the new and changed records. It looked for fields named `created_at` and `updated_at`, while BlazeDB sets `createdAt` and `updatedAt`, so **earlier incremental backups may lack records**, or be empty.
 - `get(_:)` with a plain UUID returns `nil` for a row of another type, like the other typed reads. A renamed type needs its old name in `previousTypeNames` here, too.

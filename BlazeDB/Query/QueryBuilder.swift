@@ -857,15 +857,9 @@ public final class QueryBuilder: @unchecked Sendable {
     }
     
     private func performJoin(records: [BlazeDataRecord], operation: JoinOperation) throws -> [JoinedRecord] {
-        // Inner and left joins on `id` can only emit right rows a left row references. Any other join needs
-        // every right row: `primaryKey` may be any field, and right/full joins emit unreferenced right rows.
-        let loadedRecords: [BlazeDataRecord]
-        if operation.primaryKey == "id", operation.type == .inner || operation.type == .left {
-            let referencedIDs = Set(records.compactMap { $0.storage[operation.foreignKey]?.uuidValue })
-            loadedRecords = Array(try operation.collection.fetchBatch(ids: Array(referencedIDs)).values)
-        } else {
-            loadedRecords = try operation.collection.fetchAll()
-        }
+        let loadedRecords = try operation.collection.recordsForJoin(
+            with: records, on: operation.foreignKey, equals: operation.primaryKey, type: operation.type
+        )
         let rightRecords = visibleRecords(loadedRecords)
         BlazeLogger.debug("Loaded \(rightRecords.count) records from right collection")
 
