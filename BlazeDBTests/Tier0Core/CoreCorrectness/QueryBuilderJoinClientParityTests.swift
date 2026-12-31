@@ -5,6 +5,7 @@ import XCTest
 /// `QueryBuilder.join(_:on:equals:type:)` must return the same rows as
 /// `BlazeDBClient.join(with:on:equals:type:)` on the same data: it honours `equals:`
 /// and, for right and full joins, emits right rows that no left row references.
+/// So must `DynamicCollection.join(with:on:equals:type:)`.
 final class QueryBuilderJoinClientParityTests: XCTestCase {
     private let databaseName = "query_builder_join_client_parity"
     private let password = "QueryBuilderJoinParity-Test-2026!"
@@ -116,6 +117,22 @@ final class QueryBuilderJoinClientParityTests: XCTestCase {
 
     func testJoinOnEmailWithDuplicateRightKeysMatchesClient() throws {
         try assertBuilderMatchesClient(emailDuplicateScenario())
+    }
+
+    // MARK: - The join of two collections
+
+    func testCollectionJoinMatchesClient() throws {
+        for scenario in [idOrphanScenario(), emailMatchedScenario(), emailOrphanScenario(), emailDuplicateScenario()] {
+            try withDatabases(scenario) { left, right, scenario in
+                for type in [JoinType.inner, .left, .right, .full] {
+                    let rows = try left.collection.join(
+                        with: right.collection, on: scenario.foreignKey, equals: scenario.primaryKey, type: type
+                    )
+                    XCTAssertEqual(canonical(rows), try clientRows(left, right, scenario, type: type),
+                                   "[\(scenario.name), \(type) join] DynamicCollection.join rows differ from BlazeDBClient.join")
+                }
+            }
+        }
     }
 
     // MARK: - The reported instances, read directly
